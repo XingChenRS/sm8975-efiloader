@@ -1,0 +1,4736 @@
+diff --git a/submodules/uefi/edk2/BaseTools/Source/Python/AutoGen/GenMake.py b/submodules/uefi/edk2/BaseTools/Source/Python/AutoGen/GenMake.py
+index bbb3c29..15238e9 100755
+--- a/submodules/uefi/edk2/BaseTools/Source/Python/AutoGen/GenMake.py
++++ b/submodules/uefi/edk2/BaseTools/Source/Python/AutoGen/GenMake.py
+@@ -626,9 +626,12 @@ cleanlib:
+         for ListFileMacro in self.ListFileMacros:
+             ListFileName = os.path.join(MyAgo.OutputDir, "%s.lst" % ListFileMacro.lower()[:len(ListFileMacro) - 5])
+             FileMacroList.append("%s = %s" % (ListFileMacro, ListFileName))
++            ListFileContent = "\n".join(self.ListFileMacros[ListFileMacro])
++            if self._AutoGenObject.ToolChainFamily == "GCC":
++                ListFileContent = ListFileContent.replace("\\", "/")
+             SaveFileOnChange(
+                 ListFileName,
+-                "\n".join(self.ListFileMacros[ListFileMacro]),
++                ListFileContent,
+                 False
+                 )
+ 
+diff --git a/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/LinuxLoader.c b/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/LinuxLoader.c
+index a808661..2f5a649 100644
+--- a/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/LinuxLoader.c
++++ b/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/LinuxLoader.c
+@@ -1,344 +1,363 @@
+-/*
+- * Copyright (c) 2009, Google Inc.
+- * All rights reserved.
+- *
+- * Copyright (c) 2009-2021, The Linux Foundation. All rights reserved.
+- *
+- * Redistribution and use in source and binary forms, with or without
+- * modification, are permitted provided that the following conditions are met:
+- *     * Redistributions of source code must retain the above copyright
+- *       notice, this list of conditions and the following disclaimer.
+- *     * Redistributions in binary form must reproduce the above copyright
+- *       notice, this list of conditions and the following disclaimer in the
+- *       documentation and/or materials provided with the distribution.
+- *     * Neither the name of The Linux Foundation nor
+- *       the names of its contributors may be used to endorse or promote
+- *       products derived from this software without specific prior written
+- *       permission.
+- *
+- * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+- * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+- * IMPLIED WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+- * NON-INFRINGEMENT ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+- * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+- * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+- * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS;
+- * OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+- * WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
+- * OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF
+- * ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+- *
+- */
+-
+-/*
+- *  Changes from Qualcomm Innovation Center are provided under the following license:
+- *
+- *  Copyright (c) 2022 - 2025 Qualcomm Innovation Center, Inc. All rights
+- *  reserved.
+- *
+- *  Redistribution and use in source and binary forms, with or without
+- *  modification, are permitted (subject to the limitations in the
+- *  disclaimer below) provided that the following conditions are met:
++/**
++ * @file LinuxLoader.c
++ * Unified single-image SM8975/Qcom EFI Loader (BootMenu.efi).
+  *
+- *      * Redistributions of source code must retain the above copyright
+- *        notice, this list of conditions and the following disclaimer.
++ * Replaces the previous two-stage BootMenu.efi -> BDS.efi chain with a single
++ * EDK2 UEFI application supporting two compile-time profiles:
+  *
+- *      * Redistributions in binary form must reproduce the above
+- *        copyright notice, this list of conditions and the following
+- *        disclaimer in the documentation and/or other materials provided
+- *        with the distribution.
++ *   - FULL profile (SFB_MINIMAL_BUILD == 0, default for development & rescue):
++ *       Normal boot (no Vol-Down): silently arms resident \efisp\MemPatchDrv.efi
++ *         and returns EFI_WARN_STALE_DATA to hand off to stock abl LinuxLoader.
++ *       Vol-Down held: opens unified large-font GOP Rescue Menu (signature:
++ *         "mistyluna&sd nw group") with:
++ *           1. Superfastboot (SM8975 fastboot: getvar/flash/erase/fetch/boot)
++ *           2. No Patch (Native Android fallback, clean teardown)
++ *           3. USB Mass Storage (Export Partition / Export LUN)
++ *           4. Volumes & EFI Browser (FAT + read-only EXT4 + SfbMemFixup)
++ *           5. LogFS View & Dump (\UefiLog_last.txt -> \UEFILOG.DUMP)
++ *           6. Power & Reboot (Normal / Fastboot / Recovery / EDL / Power Off)
+  *
+- *      * Neither the name of Qualcomm Innovation Center, Inc. nor the names of its
+- *        contributors may be used to endorse or promote products derived
+- *        from this software without specific prior written permission.
++ *   - MINIMAL profile (SFB_MINIMAL_BUILD == 1, release-only, NOT for dev):
++ *       Normal boot: arms resident \efisp\MemPatchDrv.efi -> EFI_WARN_STALE_DATA.
++ *       Vol-Down held: minimal 2-item GOP menu (Superfastboot / No Patch).
++ *       MSC, Volumes/Browser, Ext4, SfbMemFixup, LogFS, and Power submenu are
++ *       completely excluded from compilation and linking.
+  *
+- *  NO EXPRESS OR IMPLIED LICENSES TO ANY PARTY'S PATENT RIGHTS ARE
+- *  GRANTED BY THIS LICENSE. THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT
+- *  HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED
+- *  WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
+- *  MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+- *  IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+- *  ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+- *  DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE
+- *  GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+- *  HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+- *  LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+- *  OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH
+- *  DAMAGE.
++ * Optional compile-time flags:
++ *   - ENABLE_PMIC_WDOG_DISABLE (0/1): Disable Qualcomm PMIC PON watchdog.
++ *   - ENABLE_NVRAM_PERSIST     (0/1): Reserved hook for Phase-2 RPMB persistence.
+  */
+ 
+ #include "AutoGen.h"
+ #include "LinuxLoaderLib.h"
++#include "PmicWdog.h"
++#include "UiGop.h"
++
+ #include <FastbootLib/FastbootMain.h>
++#include <Guid/FileInfo.h>
++#include <Library/DevicePathLib.h>
+ #include <Library/MemoryAllocationLib.h>
+ #include <Library/PartitionTableUpdate.h>
++#include <Library/PrintLib.h>
+ #include <Library/ShutdownServices.h>
+ #include <Library/StackCanary.h>
+-#include "Library/ThreadStack.h"
+-#include <Protocol/EFICardInfo.h>
+-#include <Protocol/SimpleTextIn.h>
++#include <Library/ThreadStack.h>
++#include <Protocol/LoadedImage.h>
++#include <Protocol/SimpleFileSystem.h>
++
++#if !defined(SFB_MINIMAL_BUILD) || (SFB_MINIMAL_BUILD == 0)
++#include "SfbLogFs.h"
+ #include "SuperFbMenu.h"
+-#include <Library/SfbConfigStore.h>
+ #include <Library/SfbMemFixup.h>
+-#include <Library/SfbSecurity.h>
+-
+-#define MAX_APP_STR_LEN 64
+-#define MAX_NUM_FS 10
+-#define DEFAULT_STACK_CHK_GUARD 0xc0c0c0c0
++#endif
+ 
+-/**
+-  Linux Loader Application EntryPoint
++#define DEFAULT_STACK_CHK_GUARD   0xc0c0c0c0
++#define VOL_DOWN_WINDOW_MS        1000
++#define RESIDENT_DRIVER_PATH      L"\\efisp\\MemPatchDrv.efi"
+ 
+-  @param[in] ImageHandle    The firmware allocated handle for the EFI image.
+-  @param[in] SystemTable    A pointer to the EFI System Table.
++/* Returning EFI_WARN_STALE_DATA tells Qualcomm BDS to continue to native abl
++ * LinuxLoader rather than dropping into the firmware Boot Manager Menu. */
++#define NATIVE_FALLBACK_STATUS    EFI_WARN_STALE_DATA
+ 
+-  @retval EFI_SUCCESS       The entry point is executed successfully.
+-  @retval other             Some error occurs when executing this entry point.
++STATIC BOOLEAN  mPartitionsEnumerated = FALSE;
+ 
+- **/
+-/*
+- * 开机时扫描音量上键（WaitForVolumeDownKey 的镜像）。
+- *
+- * 先清空输入缓冲区，再用 WaitForEvent 在超时窗口内等待一次真正的音量上键。
+- * 关键在于：非目标按键（尤其是开机时按住、随后松开的电源键）会被跳过并继续
+- * 等待，而不是结束扫描——所以电源键既不会被误当成输入，也不会遮挡音量键。
+- *
+- * @param TimeoutMs   扫描窗口（毫秒）
+- * @return TRUE(1)     检测到音量上键
+- * @return FALSE(0)    超时未检测到
+- */
+-STATIC UINT8
+-WaitForVolumeUpKey (IN UINT32 TimeoutMs)
++VOID
++SfbEnsurePartitionsEnumerated (
++  VOID
++  )
+ {
+-  EFI_STATUS    Status;
+-  EFI_EVENT     TimerEvent;
+-  EFI_EVENT     WaitList[2];
+-  UINTN         EventIndex;
+-  EFI_INPUT_KEY Key;
+-  UINT8         KeyDetected = 0;
+-
+-  /* 先清空输入缓冲区 */
+-  gST->ConIn->Reset (gST->ConIn, FALSE);
+-
+-  /* 创建定时器事件 */
+-  Status = gBS->CreateEvent (
+-                  EVT_TIMER,
+-                  TPL_CALLBACK,
+-                  NULL,
+-                  NULL,
+-                  &TimerEvent
+-                  );
+-  if (EFI_ERROR (Status)) {
+-    DEBUG ((EFI_D_ERROR, "CreateEvent Timer failed: %r\n", Status));
+-    return FALSE;
+-  }
++  EFI_STATUS  Status;
+ 
+-  /* 设置定时器：一次性触发，单位为 100ns */
+-  Status = gBS->SetTimer (
+-                  TimerEvent,
+-                  TimerRelative,
+-                  (UINT64)TimeoutMs * 10000   /* ms -> 100ns */
+-                  );
++  if (mPartitionsEnumerated) {
++    return;
++  }
++  Status = EnumeratePartitions ();
+   if (EFI_ERROR (Status)) {
+-    DEBUG ((EFI_D_ERROR, "SetTimer failed: %r\n", Status));
+-    gBS->CloseEvent (TimerEvent);
+-    return FALSE;
++    DEBUG ((EFI_D_ERROR, "EnumeratePartitions failed: %r\n", Status));
++  } else {
++    UpdatePartitionEntries ();
++    mPartitionsEnumerated = TRUE;
+   }
++}
+ 
+-  /* 等待事件列表：按键事件 或 定时器超时 */
+-  WaitList[0] = gST->ConIn->WaitForKey;
+-  WaitList[1] = TimerEvent;
++/**
++ * Load and start the target resident driver (\efisp\MemPatchDrv.efi) from the
++ * same FAT volume (qmcs) this loader was launched from, leaving it resident.
++ * Uses FileDevicePath (with FromBuffer + FilePath fallback) to satisfy SM8975
++ * CoreLoadImage non-NULL DevicePath requirements.
++ */
++STATIC
++VOID
++ArmResidentDriver (
++  IN EFI_HANDLE  ImageHandle
++  )
++{
++  EFI_STATUS                       Status;
++  EFI_LOADED_IMAGE_PROTOCOL        *Li = NULL;
++  EFI_DEVICE_PATH_PROTOCOL         *Dp = NULL;
++  EFI_HANDLE                       DrvHandle = NULL;
++  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Sfs = NULL;
++  EFI_FILE_PROTOCOL                *Root = NULL;
++  EFI_FILE_PROTOCOL                *File = NULL;
++  EFI_FILE_INFO                    *Info = NULL;
++  UINTN                            InfoSize;
++  VOID                             *Buf = NULL;
++  UINTN                            ReadSize;
++
++  Status = gBS->HandleProtocol (ImageHandle, &gEfiLoadedImageProtocolGuid,
++                                (VOID **)&Li);
++  if (EFI_ERROR (Status) || Li == NULL || Li->DeviceHandle == NULL) {
++    return;
++  }
+ 
+-  while (TRUE) {
+-    Status = gBS->WaitForEvent (2, WaitList, &EventIndex);
+-    if (EFI_ERROR (Status)) {
+-      DEBUG ((EFI_D_ERROR, "WaitForEvent failed: %r\n", Status));
+-      break;
+-    }
++  Dp = FileDevicePath (Li->DeviceHandle, RESIDENT_DRIVER_PATH);
++  if (Dp == NULL) {
++    return;
++  }
+ 
+-    if (EventIndex == 0) {
+-      /* 按键事件触发 */
+-      Status = gST->ConIn->ReadKeyStroke (gST->ConIn, &Key);
+-      if (!EFI_ERROR (Status)) {
+-        DEBUG ((EFI_D_INFO, "Key detected: ScanCode=0x%x, UnicodeChar=0x%x\n",
+-                Key.ScanCode, Key.UnicodeChar));
+-
+-        if (Key.ScanCode == SCAN_UP) { /* recovery / boot menu key */
+-          /* 检测到音量上键 */
+-          KeyDetected = 1;
+-          break;
++  Status = gBS->LoadImage (FALSE, ImageHandle, Dp, NULL, 0, &DrvHandle);
++  if (EFI_ERROR (Status)) {
++    /* Fallback: read file into buffer while keeping non-NULL DevicePath */
++    if (!EFI_ERROR (gBS->HandleProtocol (Li->DeviceHandle,
++                                         &gEfiSimpleFileSystemProtocolGuid,
++                                         (VOID **)&Sfs)) &&
++        Sfs != NULL &&
++        !EFI_ERROR (Sfs->OpenVolume (Sfs, &Root)) && Root != NULL) {
++      if (!EFI_ERROR (Root->Open (Root, &File, RESIDENT_DRIVER_PATH,
++                                  EFI_FILE_MODE_READ, 0)) && File != NULL) {
++        InfoSize = SIZE_OF_EFI_FILE_INFO + 256;
++        Info = AllocateZeroPool (InfoSize);
++        if (Info != NULL &&
++            !EFI_ERROR (File->GetInfo (File, &gEfiFileInfoGuid, &InfoSize, Info)) &&
++            Info->FileSize > 0 && Info->FileSize <= (4 * 1024 * 1024)) {
++          ReadSize = (UINTN)Info->FileSize;
++          Buf = AllocatePool (ReadSize);
++          if (Buf != NULL && !EFI_ERROR (File->Read (File, &ReadSize, Buf))) {
++            Status = gBS->LoadImage (FALSE, ImageHandle, Dp, Buf, ReadSize,
++                                     &DrvHandle);
++          }
++          if (Buf != NULL) {
++            FreePool (Buf);
++          }
++        }
++        if (Info != NULL) {
++          FreePool (Info);
+         }
+-        /* 不是目标按键（电源键/音量下键等），忽略并继续等待 */
+-        DEBUG ((EFI_D_INFO, "Not volume up key, continue waiting...\n"));
++        File->Close (File);
+       }
+-    } else {
+-      /* 定时器超时 */
+-      DEBUG ((EFI_D_INFO, "Timeout: %d ms expired, no volume up key\n",
+-              TimeoutMs));
+-      break;
++      Root->Close (Root);
+     }
+   }
+ 
+-  /* 清理定时器事件 */
+-  gBS->CloseEvent (TimerEvent);
++  FreePool (Dp);
+ 
+-  return KeyDetected;
++  if (!EFI_ERROR (Status) && DrvHandle != NULL) {
++    /* Deliberately kept resident; do not unload on success. */
++    Status = gBS->StartImage (DrvHandle, NULL, NULL);
++    if (EFI_ERROR (Status)) {
++      DEBUG ((EFI_D_ERROR, "Resident driver start failed: %r\n", Status));
++      (VOID)gBS->UnloadImage (DrvHandle);
++    }
++  }
+ }
+ 
+-EFI_STATUS EFIAPI  __attribute__ ( (no_sanitize ("safe-stack")))
+-LinuxLoaderEntry (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
++STATIC
++VOID
++RunSuperfastbootSession (
++  VOID
++  )
+ {
++  EFI_STATUS    Status;
++  CHAR16        ProdLine[64];
++  CONST CHAR16  *Lines[4];
+ 
+-  EFI_STATUS Status;
++  UiDrawStatusScreen (UiAccentCyan, L"SUPERFASTBOOT",
++                      L"Initializing UFS partition table...",
++                      NULL, 0, L"PLEASE WAIT...");
+ 
+-   /* Update stack check guard with random value for better security */
+-  /* SilentMode Boot */
+-  /* MultiSlot Boot */
+-  /* Flashless Boot */
+-  /* set ROT, BootState and VBH only once per boot*/
++  SfbEnsurePartitionsEnumerated ();
+ 
+-  /* RED = entry point reached */
++  UnicodeSPrint (ProdLine, sizeof (ProdLine),
++                 L"Product: %a   USB Transport: Active", PRODUCT_NAME);
++  Lines[0] = ProdLine;
++  Lines[1] = L"Commands: getvar / flash / erase / fetch / boot / reboot";
++  Lines[2] = L"Return to menu: fastboot oem exit";
++  Lines[3] = L"Storage: qmcs isolated (persist & RPMB untouched)";
+ 
+-  DEBUG ((EFI_D_INFO, "Loader Build Info: %a %a\n", __DATE__, __TIME__));
+-  DEBUG ((EFI_D_VERBOSE, "LinuxLoader Load Address to debug ABL: 0x%llx\n",
+-         (UINTN)LinuxLoaderEntry & (~ (0xFFF))));
+-  DEBUG ((EFI_D_VERBOSE, "LinuxLoaderEntry Address: 0x%llx\n",
+-         (UINTN)LinuxLoaderEntry));
++  UiDrawStatusScreen (UiAccentGreen, L"SUPERFASTBOOT MODE",
++                      L"WAITING FOR FASTBOOT HOST",
++                      Lines, 4,
++                      L"RUN: fastboot devices   |   EXIT: fastboot oem exit");
+ 
+-  Status = InitThreadUnsafeStack ();
+-
+-  if (Status != EFI_SUCCESS) {
+-    DEBUG ((EFI_D_ERROR, "Unable to Allocate memory for Unsafe Stack: %r\n",
+-            Status));
+-    goto stack_guard_update_default;
+-  }
+-
+-  /*
+-   * Platform memory fix-ups, once per boot session and before anything
+-   * else: the memory attribute protocol an EFI-stub kernel needs to make
+-   * its relocated copy executable, and the GetMemoryMap view carrying the
+-   * TZ-usable DDR the firmware map omits. They depend only on firmware
+-   * protocols that exist at entry (CPU arch, RAM partitions), not on the
+-   * storage stack or the config store, and they stay installed for every
+-   * launch from the stored entries, the menu and fastboot. Not fatal: a
+-   * failure only means launched payloads see the stock firmware behaviour.
+-   */
+-  Status = SfbMemFixupInstall ();
++  Status = FastbootInitialize ();
+   if (EFI_ERROR (Status)) {
+-    DEBUG ((EFI_D_ERROR, "Memory fix-ups incomplete: %r\n", Status));
++    UiShowNotice (L"SUPERFASTBOOT FAILED",
++                  L"FastbootInitialize returned an error.", Status, TRUE);
+   }
++}
+ 
+-  Status = EnumeratePartitions ();
++#if !defined(SFB_MINIMAL_BUILD) || (SFB_MINIMAL_BUILD == 0)
+ 
+-  if (EFI_ERROR (Status)) {
+-    DEBUG ((EFI_D_ERROR, "LinuxLoader: Could not enumerate partitions: %r\n",
+-            Status));
+-    /* Leave the partition table alone; it was never populated. */
+-  } else {
+-    UpdatePartitionEntries ();
++STATIC
++VOID
++RunPowerRebootMenu (
++  VOID
++  )
++{
++  STATIC CONST UI_MENU_ITEM  Items[5] = {
++    { L"[RST]", L"Restart Device (Normal)" },
++    { L"[FB ]", L"Reboot to Stock Fastboot" },
++    { L"[REC]", L"Reboot to Recovery" },
++    { L"[EDL]", L"Reboot to EDL (9008)" },
++    { L"[OFF]", L"Power Off" }
++  };
++  INTN  Chosen;
++
++  Chosen = UiRunChoiceMenu (L"POWER & REBOOT",
++                            L"Select Qualcomm reset reason",
++                            Items, 5, 0, TRUE);
++  switch (Chosen) {
++  case 0:
++    UiDrawStatusScreen (UiAccentCyan, L"RESTARTING...", NULL, NULL, 0, NULL);
++    RebootDevice (NORMAL_MODE);
++    break;
++  case 1:
++    UiDrawStatusScreen (UiAccentCyan, L"REBOOTING TO FASTBOOT...", NULL, NULL, 0, NULL);
++    RebootDevice (FASTBOOT_MODE);
++    break;
++  case 2:
++    UiDrawStatusScreen (UiAccentCyan, L"REBOOTING TO RECOVERY...", NULL, NULL, 0, NULL);
++    RebootDevice (RECOVERY_MODE);
++    break;
++  case 3:
++    UiDrawStatusScreen (UiAccentAmber, L"REBOOTING TO EDL (9008)...", NULL, NULL, 0, NULL);
++    RebootDevice (EMERGENCY_DLOAD);
++    break;
++  case 4:
++    UiDrawStatusScreen (UiAccentRed, L"POWERING OFF...", NULL, NULL, 0, NULL);
++    ShutdownDevice ();
++    break;
++  default:
++    break;
+   }
++}
+ 
+-  {
+-    UINT8  MenuRequested;
+-
+-    /*
+-     * Scan for Volume Up held at power-on FIRST, before any other init disturbs
+-     * the console input. WaitForVolumeUpKey flushes stale input and then waits
+-     * for a genuine Volume Up press, skipping every other key (notably the
+-     * power key used to switch the device on) rather than being fooled by it.
+-     * Volume Up (the official recovery key slot) opens the boot menu; no Volume
+-     * Up within the window boots the stored entries in order.
+-     */
+-    MenuRequested = WaitForVolumeUpKey (1000);
+-    DEBUG ((EFI_D_INFO, "SFB: power-on volume-up detected=%u\n", MenuRequested));
+-
+-    /*
+-     * Now bring up the embedded FAT/USB stack so every FAT and ext4 volume,
+-     * including one on a USB drive, is visible, then mount the efisp config
+-     * container that holds the stored boot entries. Neither is fatal: without
+-     * them the menu still offers fastboot.
+-     */
+-    Status = SfbStartFatStack ();
+-    if (EFI_ERROR (Status)) {
+-      DEBUG ((EFI_D_ERROR, "Unable to start the FAT stack: %r\n", Status));
+-    }
+-    Status = SfbConfigStoreMount ();
+-    if (EFI_ERROR (Status)) {
+-      DEBUG ((EFI_D_ERROR, "Booting without a config store: %r\n", Status));
++#endif /* !SFB_MINIMAL_BUILD */
++
++STATIC
++VOID
++RunUnifiedRescueMenu (
++  IN EFI_HANDLE  ImageHandle
++  )
++{
++  CHAR16  Subtitle[96];
++
++#if defined(SFB_MINIMAL_BUILD) && (SFB_MINIMAL_BUILD == 1)
++  STATIC CONST UI_MENU_ITEM  Items[2] = {
++    { L"[FB ]", L"Superfastboot" },
++    { L"[OS ]", L"No Patch (Native Android)" }
++  };
++
++  UnicodeSPrint (Subtitle, sizeof (Subtitle),
++                 L"PRODUCT: %a   [MINIMAL RELEASE]", PRODUCT_NAME);
++
++  while (TRUE) {
++    INTN  Chosen = UiRunChoiceMenu (L"SM8975 EFI LOADER", Subtitle,
++                                    Items, ARRAY_SIZE (Items), 0, FALSE);
++    if (Chosen == 0) {
++      RunSuperfastbootSession ();
++    } else {
++      return;
+     }
++  }
++#else
++  STATIC CONST UI_MENU_ITEM  Items[6] = {
++    { L"[FB ]", L"Superfastboot" },
++    { L"[OS ]", L"No Patch (Native Android)" },
++    { L"[MSC]", L"USB Mass Storage" },
++    { L"[FS ]", L"Volumes & EFI Browser" },
++    { L"[LOG]", L"LogFS View & Dump" },
++    { L"[PWR]", L"Power & Reboot" }
++  };
++  UINTN  Cursor = 0;
++
++  UnicodeSPrint (Subtitle, sizeof (Subtitle),
++                 L"PRODUCT: %a   [FULL RESCUE]", PRODUCT_NAME);
+ 
+-    /* Operator memory map overrides (CONFIG\MEMCFG); an absent file is an
+-     * empty table. Resident from here on, like the certificates. */
+-    (VOID)SfbMemFixupLoadConfig ();
+-
+-    /*
+-     * Pull the certificate classes into memory while the container is
+-     * mounted: fastboot runs with the store unmounted, so the auth and
+-     * boot cert pools must be resident before any of that happens. The
+-     * device starts unprivileged; with no AUTH_CERTS there is nothing to
+-     * authorize against, so entering the menu grants privilege directly.
+-     */
+-    SfbSecurityLoadCerts ();
+-    if (!SfbSecurityAuthEnabled ()) {
+-      SfbSecurityGrantPrivilege ();
++  while (TRUE) {
++    INTN  Chosen = UiRunChoiceMenu (L"SM8975 EFI LOADER", Subtitle,
++                                    Items, ARRAY_SIZE (Items), Cursor, FALSE);
++    if (Chosen < 0) {
++      continue;
+     }
+-    /* Publish the status protocol for launched applications. */
+-    (VOID)SfbSecurityInstallProtocol ();
+-
+-    /*
+-     * Load (or build and store) the boot entries and, unless the menu was
+-     * requested, try them in order. Only returns when the menu should run:
+-     * nothing to boot, the menu key, or every entry failed.
+-     */
+-    SfbRunStartup ((BOOLEAN)(MenuRequested != 0));
+-
+-    /*
+-     * Announce the menu and hold briefly so a still-held volume key is
+-     * released before the menu takes input, then run it. It only returns TRUE
+-     * when the user picked fastboot; FALSE means the menu is done. Fastboot
+-     * can be exited back to the menu (its "Exit to menu" row or "exit" from
+-     * the host), so the pair runs as a loop.
+-     */
+-    while (TRUE) {
+-      SfbShowEnteringMenu ();
+-      if (!SfbRunBootMenu ()) {
+-        Status = EFI_SUCCESS;
+-        goto stack_guard_update_default;
+-      }
++    Cursor = (UINTN)Chosen;
+ 
+-      SfbShowFastbootMode ();
+-      DEBUG ((EFI_D_INFO, "Boot menu requested fastboot\n"));
+-      /* Fastboot may rewrite or erase efisp underneath the container: drop
+-       * the FAT view first and pick it up again afterwards. */
+-      SfbConfigStoreUnmount ();
+-      Status = FastbootInitialize ();
+-      if (EFI_ERROR (Status)) {
+-        DEBUG ((EFI_D_ERROR, "Failed to Launch Fastboot App: %d\n", Status));
+-        goto stack_guard_update_default;
+-      }
+-      /* Fastboot exited back to the menu; loop around and show it again. */
+-      DEBUG ((EFI_D_INFO, "Fastboot exited to the boot menu\n"));
+-      (VOID)SfbConfigStoreMount ();
+-      (VOID)SfbLoadStoredEntries (SfbEntries ());
++    switch (Chosen) {
++    case 0:
++      RunSuperfastbootSession ();
++      break;
++    case 1:
++      /* Cleanly remove any lazy-installed drivers/hooks before unload */
++      SfbStopFatStack ();
++      SfbMemFixupUninstall ();
++      return;
++    case 2:
++      SfbRunMassStorageMenu ();
++      break;
++    case 3:
++      SfbRunVolumesMenu ();
++      break;
++    case 4:
++      SfbRunLogFsViewer (ImageHandle);
++      break;
++    case 5:
++      RunPowerRebootMenu ();
++      break;
++    default:
++      break;
+     }
+   }
+-
+-#ifdef AUTO_VIRT_ABL
+-  DEBUG ((EFI_D_INFO, "Rebooting the device.\n"));
+-  RebootDevice (NORMAL_MODE);
+ #endif
+-  DEBUG ((EFI_D_INFO, "Launching fastboot\n"));
+-  Status = FastbootInitialize ();
++}
++
++EFI_STATUS
++EFIAPI
++__attribute__ ((no_sanitize ("safe-stack")))
++LinuxLoaderEntry (
++  IN EFI_HANDLE        ImageHandle,
++  IN EFI_SYSTEM_TABLE  *SystemTable
++  )
++{
++  EFI_STATUS  Status;
++
++  (VOID)SystemTable;
++
++  DEBUG ((EFI_D_INFO, "Unified Loader Build: %a %a (product=%a)\n",
++          __DATE__, __TIME__, PRODUCT_NAME));
++
++  /* Disable UEFI boot watchdog; optionally disable hardware PMIC PON watchdog */
++  (VOID)gBS->SetWatchdogTimer (0, 0x10000, 0, NULL);
++  (VOID)SfbDisablePmicWatchdog ();
++  (VOID)SfbPersistEnsureBootEntry (ImageHandle);
++
++  Status = InitThreadUnsafeStack ();
+   if (EFI_ERROR (Status)) {
+-    DEBUG ((EFI_D_ERROR, "Failed to Launch Fastboot App: %d\n", Status));
+-    goto stack_guard_update_default;
++    DEBUG ((EFI_D_ERROR, "InitThreadUnsafeStack failed: %r\n", Status));
++    goto ExitFallback;
+   }
+ 
+-stack_guard_update_default:
+-  /*Update stack check guard with defualt value then return*/
+-  __stack_chk_guard = DEFAULT_STACK_CHK_GUARD;
++  /* Normal boot path: silent Volume-Down poll -> arm resident driver ->
++   * return EFI_WARN_STALE_DATA to continue native Android boot cleanly. */
++  if (!UiDetectVolDownSilent (VOL_DOWN_WINDOW_MS)) {
++    ArmResidentDriver (ImageHandle);
++    goto ExitFallback;
++  }
+ 
+-  DeInitThreadUnsafeStack ();
++  /* Volume Down held: enter unified large-font GOP Rescue Menu. */
++  RunUnifiedRescueMenu (ImageHandle);
+ 
+-  return Status;
++ExitFallback:
++  __stack_chk_guard = DEFAULT_STACK_CHK_GUARD;
++  DeInitThreadUnsafeStack ();
++  return NATIVE_FALLBACK_STATUS;
+ }
+diff --git a/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/LinuxLoader.inf b/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/LinuxLoader.inf
+index 3302849..627dd72 100644
+--- a/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/LinuxLoader.inf
++++ b/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/LinuxLoader.inf
+@@ -1,62 +1,15 @@
+-#/* @file
+-#  Copyright (c) 2017-2018,2021 The Linux Foundation. All rights reserved.
+-#  Portions Copyright (c) 2011-2013, ARM Limited. All rights reserved.
+-#
+-#  This program and the accompanying materials
+-#  are licensed and made available under the terms and conditions of the BSD License
+-#  which accompanies this distribution.  The full text of the license may be found at
+-#  http://opensource.org/licenses/bsd-license.php
+-#
+-#  THE PROGRAM IS DISTRIBUTED UNDER THE BSD LICENSE ON AN "AS IS" BASIS,
+-#  WITHOUT WARRANTIES OR REPRESENTATIONS OF ANY KIND, EITHER EXPRESS OR IMPLIED.
+-#
+-#  Changes from Qualcomm Innovation Center, Inc. are provided under the following license:
+-#  Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+-#  SPDX-License-Identifier: BSD-3-Clause-Clear
+-#*/
+-
+-#/*
+-# * Changes from Qualcomm Innovation Center are provided under the following license:
+-# *
+-# * Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+-# *
+-# *  Redistribution and use in source and binary forms, with or without
+-# *  modification, are permitted (subject to the limitations in the
+-# *  disclaimer below) provided that the following conditions are met:
+-# *
+-# *  * Redistributions of source code must retain the above copyright
+-# *    notice, this list of conditions and the following disclaimer.
+-# *
+-# *  * Redistributions in binary form must reproduce the above
+-# *    copyright notice, this list of conditions and the following
+-# *    disclaimer in the documentation and/or other materials provided
+-# *    with the distribution.
+-# *
+-# *  * Neither the name of Qualcomm Innovation Center, Inc. nor the names of its
+-# *    contributors may be used to endorse or promote products derived
+-# *    from this software without specific prior written permission.
+-# *
+-# *  NO EXPRESS OR IMPLIED LICENSES TO ANY PARTY'S PATENT RIGHTS ARE
+-# *  GRANTED BY THIS LICENSE. THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT
+-# *  HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED
+-# *   WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
+-# *  MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+-# *  IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+-# *  ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+-# *  DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE
+-# *  GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+-# *  INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER
+-# *  IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
+-# *  OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN
+-# *  IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+-#*/
++## @file LinuxLoader.inf
++# Unified SM8975/Qcom EFI Loader (FULL profile).
++# Includes: Superfastboot, No-Patch fallback, USB Mass Storage, Volumes & EFI
++# Browser (FAT + read-only EXT4), SfbMemFixupLib, LogFS View & Dump, Power/EDL.
++##
+ 
+ [Defines]
+ 	INF_VERSION                    = 0x00010006
+ 	BASE_NAME                      = LinuxLoader
+ 	FILE_GUID                      = f536d559-459f-48fa-8bbc-43b554ecae8d
+ 	MODULE_TYPE                    = UEFI_APPLICATION
+-	VERSION_STRING                 = 0.1
++	VERSION_STRING                 = 1.0
+ 	ENTRY_POINT                    = LinuxLoaderEntry
+ 
+ [BuildOptions]
+@@ -70,14 +23,16 @@
+ 
+ [Sources]
+ 	LinuxLoader.c
++	UiFont8x8.h
++	UiGop.h
++	UiGop.c
++	PmicWdog.h
++	PmicWdog.c
++	SfbLogFs.h
++	SfbLogFs.c
+ 	SuperFbMenu.h
+ 	SuperFbFat.c
+-	SuperFbEntryList.h
+-	SuperFbEntryList.c
+-	SuperFbEntries.c
+-	SuperFbMenu.c
+ 	SuperFbBrowser.c
+-	SuperFbAdvanced.h
+ 	SuperFbAdvanced.c
+ 	SuperFbSynthDisk.h
+ 	SuperFbSynthDisk.c
+@@ -91,7 +46,6 @@
+ 	ArmPlatformPkg/ArmPlatformPkg.dec
+ 	MdeModulePkg/MdeModulePkg.dec
+ 	QcomModulePkg/QcomModulePkg.dec
+-	CryptoPkg/CryptoPkg.dec
+ 	Ext4Pkg/Ext4Pkg.dec
+ 
+ [LibraryClasses]
+@@ -109,23 +63,11 @@
+ 	PrintLib
+ 	MemoryAllocationLib
+ 	UefiRuntimeServicesTableLib
+-	# Support stack for the read-only EXT4 driver, started by hand. FAT comes
+-	# from the platform firmware's own driver, so EnhancedFatDxe is omitted.
+ 	UnicodeCollationEngLib
+ 	DiskIoDxeLib
+-	# Read-only EXT4 driver started the same way, so ext4 partitions are
+-	# scanned and browsed like FAT volumes.
+ 	Ext4DxeLib
+-	# FAT config container in the efisp partition after the BDS image.
+-	SfbConfigStoreLib
+-	# Security policy: certs, challenge auth, image verification.
+-	SfbSecurityLib
+-	# Memory fix-ups for EFI-stub kernels (memory attribute protocol,
+-	# GetMemoryMap TZ merge). Always installed.
+ 	SfbMemFixupLib
+ 
+-[LibraryClasses.AARCH64]
+-
+ [Guids]
+ 	gEfiFileInfoGuid
+ 	gArmMpCoreInfoGuid
+@@ -138,7 +80,6 @@
+ 	gEfiEmmcUserPartitionGuid
+ 	gEfiNandUserPartitionGuid
+ 	gEfiPlatPartitionTypeGuid
+-	gEfiFileInfoGuid
+ 	gQcomKeypadDeviceGuid
+ 	gEfiGlobalVariableGuid
+ 	gEfiLogFSPartitionGuid
+@@ -152,13 +93,12 @@
+ 	gEfiUfsLU5Guid
+ 	gEfiUfsLU6Guid
+ 	gEfiUfsLU7Guid
+-        gEfiNvme0Guid
++	gEfiNvme0Guid
+ 	gEfiFileSystemVolumeLabelInfoIdGuid
+-	# Partition type of the config store's synthesized GPT on USB export.
+ 	gEfiPartTypeSystemPartGuid
+ 
+ [Protocols]
+-	gSfbSecureBootProtocolGuid
++	gEfiGraphicsOutputProtocolGuid
+ 	gEfiMemoryAttributeProtocolGuid
+ 	gEfiCpuArchProtocolGuid
+ 	gEfiRamPartitionProtocolGuid
+@@ -173,7 +113,6 @@
+ 	gEfiDiskIoProtocolGuid
+ 	gEfiPartitionInfoProtocolGuid
+ 	gEfiUsbIoProtocolGuid
+-	# USB host controllers connected at menu start and released before fastboot.
+ 	gEfiUsb2HcProtocolGuid
+ 	gEfiPciIoProtocolGuid
+ 	gEfiPlatformInfoProtocolGuid
+@@ -184,14 +123,11 @@
+ 	gEfiPartitionRecordGuid
+ 	gEfiResetReasonProtocolGuid
+ 	gQcomRngProtocolGuid
+-	# Patched around FAT32 image launches so the boot menu can run unsigned
+-	# loaders on an unlocked device.
+ 	gEfiSecurityArchProtocolGuid
+ 	gEfiSecurity2ArchProtocolGuid
+-	
+ 
+ [FixedPcd]
+-        gQcomTokenSpaceGuid.EnableMdtpSupport
++	gQcomTokenSpaceGuid.EnableMdtpSupport
+ 
+ [Depex]
+ 	TRUE
+diff --git a/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/SuperFbAdvanced.c b/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/SuperFbAdvanced.c
+index b1063ba..c6e7246 100644
+--- a/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/SuperFbAdvanced.c
++++ b/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/SuperFbAdvanced.c
+@@ -1,31 +1,15 @@
+-/*
+- * Advanced submenu: USB mass-storage export of UFS LUNs, partitions and the
+- * config store, the grouped volume browser, and boot entry order/deletion.
+- *
+- *   Advanced
+- *    |- USB Mass Storage
+- *    |   |- Export a partition   -> LUN picker -> partition picker -> mode
+- *    |   |- Export a LUN         -> LUN picker -> mode
+- *    |   `- Export Config Store  -> mode
+- *    |- Volumes
+- *    |- Boot Entries Priority
+- *    `- Boot Entries Management
+- *
+- * A partition is exported behind a RAM-backed fake GPT so the host sees a
+- * valid one-partition disk instead of an uninitialized one; the fake tables
+- * are write-protected in both mount modes. A whole LUN is exported
+- * one-to-one, optionally forced read-only. The mount mode chooser runs before
+- * every export.
+- *
+- * Copyright (c) 2026, contributors to the canoe ABL tree.
+- * SPDX-License-Identifier: BSD-3-Clause
++/**
++ * @file SuperFbAdvanced.c
++ * USB Mass Storage export (single partition behind RAM fake-GPT or whole UFS
++ * LUN) and grouped FAT/EXT4 volume browser, rendered through UiGop.
+  */
+ 
+-#include "SuperFbAdvanced.h"
+ #include "SuperFbMenu.h"
+ #include "SuperFbSynthDisk.h"
+ #include "SuperFbUsbMsd.h"
++#include "UiGop.h"
+ 
++#include <Guid/Gpt.h>
+ #include <Library/BaseLib.h>
+ #include <Library/BaseMemoryLib.h>
+ #include <Library/DebugLib.h>
+@@ -33,114 +17,103 @@
+ #include <Library/MemoryAllocationLib.h>
+ #include <Library/PartitionTableUpdate.h>
+ #include <Library/PrintLib.h>
+-#include <Library/SfbConfigStore.h>
+-#include <Library/SfbSecurity.h>
+ #include <Library/UefiBootServicesTableLib.h>
+-#include <Library/UefiLib.h>
+ #include <Protocol/BlockIo.h>
+ #include <Protocol/DevicePath.h>
+-#include <Guid/Gpt.h>
+ #include <Uefi/UefiGpt.h>
+ 
+-#define SFB_ADV_ROW_CHARS  80
+-
+-typedef CHAR16  SFB_ADV_ROW[SFB_ADV_ROW_CHARS];
+-#define SFB_ADV_MAX_LUNS   MAX_LUNS
++#define SFB_ADV_ROW_CHARS   80
++#define SFB_ADV_MAX_LUNS    MAX_LUNS
++#define SFB_ADV_GROUPS_MAX  16
++#define SFB_ADV_VOLS_MAX    128
+ 
+-/* Snapshot of one pickable target, resolved at list build time. The handles
+- * behind UFS partitions live in the platform partition driver and survive USB
+- * mode switches, so the pointers stay valid across an export session; the
+- * lists are nevertheless rebuilt every time a picker opens. */
+ typedef struct {
+-  EFI_PARTITION_ENTRY  *Entry;    /* GPT record; NULL for the Back row */
+-  EFI_BLOCK_IO_PROTOCOL *BlkIo;   /* partition child BlkIo (LBA0 = start) */
+-  UINT64               Bytes;
+-  UINT32               Lun;
++  EFI_PARTITION_ENTRY    *Entry;
++  EFI_BLOCK_IO_PROTOCOL  *BlkIo;
++  UINT64                  Bytes;
++  UINT32                  Lun;
+ } SFB_ADV_PARTITION;
+ 
+ typedef struct {
+-  EFI_BLOCK_IO_PROTOCOL *BlkIo;   /* whole-LUN BlkIo (LogicalPartition=FALSE) */
+-  UINT64               Bytes;
+-  UINT32               Lun;
++  EFI_BLOCK_IO_PROTOCOL  *BlkIo;
++  UINT64                  Bytes;
++  UINT32                  Lun;
+ } SFB_ADV_LUN;
+ 
+-/* ---- tiny generic list chooser ------------------------------------------- */
++typedef struct {
++  EFI_HANDLE  Key;
++  CHAR16      Title[SFB_ADV_ROW_CHARS];
++} SFB_ADV_VOL_GROUP;
+ 
+-/*
+- * Draw Rows[0..Count) plus a trailing "Back" row and service input. Returns
+- * the chosen row index, or -1 when the user picked Back (or the list is
+- * empty). Scroll handling matches the boot menu.
+- */
+ STATIC
+-INTN
+-SfbAdvChoose (IN CONST CHAR16 *Title,
+-              IN CONST CHAR16 *Subtitle,
+-              IN CONST CHAR16 (*Rows)[SFB_ADV_ROW_CHARS],
+-              IN UINTN        Count,
+-              IN UINTN        StartCursor)
++VOID
++SfbAdvFormatSize (
++  IN  UINT64  Bytes,
++  OUT CHAR16  *Out,
++  IN  UINTN   OutChars
++  )
+ {
+-  UINTN   Cursor = (StartCursor < Count) ? StartCursor : 0;
+-  UINTN   Total = Count + 1;
+-  UINTN   Start;
+-  UINTN   Index;
+-  UINTN   Last;
+-  SFB_KEY Key;
+-
+-  while (TRUE) {
+-    SfbBeginScreen (Title, Subtitle);
+-
+-    Start = SfbWindowStart (Cursor, Total, SFB_VISIBLE_ROWS);
+-    Last = Start + SFB_VISIBLE_ROWS;
+-    if (Last > Total) {
+-      Last = Total;
+-    }
++  if (Bytes >= 1024ULL * 1024ULL * 1024ULL) {
++    UINT64  Tenths = (Bytes * 10ULL) / (1024ULL * 1024ULL * 1024ULL);
++    UnicodeSPrint (Out, OutChars * sizeof (CHAR16), L"%Lu.%Lu GiB",
++                   Tenths / 10ULL, Tenths % 10ULL);
++  } else if (Bytes >= 1024ULL * 1024ULL) {
++    UnicodeSPrint (Out, OutChars * sizeof (CHAR16), L"%Lu MiB",
++                   Bytes / (1024ULL * 1024ULL));
++  } else if (Bytes >= 1024ULL) {
++    UnicodeSPrint (Out, OutChars * sizeof (CHAR16), L"%Lu KiB", Bytes / 1024ULL);
++  } else {
++    UnicodeSPrint (Out, OutChars * sizeof (CHAR16), L"%Lu B", Bytes);
++  }
++}
+ 
+-    for (Index = Start; Index < Last; Index++) {
+-      if (Index < Count) {
+-        SfbDrawRow ((BOOLEAN)(Index == Cursor), L" ", Rows[Index]);
+-      } else {
+-        SfbDrawRow ((BOOLEAN)(Index == Cursor), L" ", L"Back");
+-      }
+-    }
+-    if (Last < Total) {
+-      Print (L"    ... %u more\r\n", (UINT32)(Total - Last));
+-    }
+-    SfbEndScreen (L"Vol Up/Down: move   Power: select");
++STATIC
++INTN
++SfbAdvChooseRows (
++  IN CONST CHAR16   *Title,
++  IN CONST CHAR16   *Subtitle,
++  IN CONST CHAR16   *Tag,
++  IN CHAR16         (*Rows)[SFB_ADV_ROW_CHARS],
++  IN UINTN          Count,
++  IN UINTN          InitialCursor
++  )
++{
++  UI_MENU_ITEM  *Items;
++  UINTN          Idx;
++  INTN           Chosen;
+ 
+-    Key = SfbWaitForKey (0);
+-    if (Key == SfbKeyUp || Key == SfbKeyDown) {
+-      SfbMoveCursor (&Cursor, Total, Key);
+-      continue;
+-    }
+-    if (Cursor < Count) {
+-      return (INTN)Cursor;
+-    }
+-    /* Back: debounce the confirming key before the parent redraws. */
+-    SfbDebounceMenuExit ();
++  if (Count == 0) {
++    return -1;
++  }
++  Items = AllocateZeroPool (Count * sizeof (*Items));
++  if (Items == NULL) {
+     return -1;
+   }
++  for (Idx = 0; Idx < Count; Idx++) {
++    Items[Idx].Tag   = Tag;
++    Items[Idx].Label = Rows[Idx];
++  }
++  Chosen = UiRunChoiceMenu (Title, Subtitle, Items, Count, InitialCursor, TRUE);
++  FreePool (Items);
++  return Chosen;
+ }
+ 
+-/* ---- mount mode chooser -------------------------------------------------- */
+-
+-/*
+- * TRUE = export read-only. Returns FALSE and leaves *ReadOnly untouched when
+- * the user backs out.
+- */
+ STATIC
+ BOOLEAN
+-SfbAdvChooseMountMode (IN CONST CHAR16 *Target,
+-                       OUT BOOLEAN     *ReadOnly)
++SfbAdvChooseMountMode (
++  IN  CONST CHAR16  *TargetName,
++  OUT BOOLEAN       *ReadOnly
++  )
+ {
+-  STATIC CONST CHAR16 Rows[2][SFB_ADV_ROW_CHARS] = {
+-    L"Read only",
+-    L"Read Write"
++  STATIC CONST UI_MENU_ITEM  Modes[2] = {
++    { L"[RO]", L"Read-Only  (Safe, recommended)" },
++    { L"[RW]", L"Read-Write (Host can modify data)" }
+   };
+-  CHAR16 Subtitle[96];
+-  INTN   Chosen;
++  CHAR16  Sub[96];
++  INTN    Chosen;
+ 
+-  UnicodeSPrint (Subtitle, sizeof (Subtitle), L"Mount %s how?", Target);
+-  Chosen = SfbAdvChoose (L"USB Mass Storage", Subtitle, Rows, 2, 0);
++  UnicodeSPrint (Sub, sizeof (Sub), L"Target: %s", TargetName);
++  Chosen = UiRunChoiceMenu (L"MOUNT MODE", Sub, Modes, 2, 0, TRUE);
+   if (Chosen < 0) {
+     return FALSE;
+   }
+@@ -148,36 +121,31 @@ SfbAdvChooseMountMode (IN CONST CHAR16 *Target,
+   return TRUE;
+ }
+ 
+-/* ---- LUN handling --------------------------------------------------------- */
++/* ---- UFS LUN & partition discovery (SM8975 compatible) ------------------ */
+ 
+-/*
+- * The whole-disk BlockIo behind a partition child: truncate the child's
+- * device path before its final node and locate the BlockIo handle of what
+- * remains, which is the LUN's own disk handle.
+- */
+ STATIC
+ EFI_STATUS
+-SfbAdvLunBlkIoFromPartition (IN EFI_HANDLE             PartHandle,
+-                             OUT EFI_BLOCK_IO_PROTOCOL **BlkIo)
++SfbAdvLunBlkIoFromPartition (
++  IN  EFI_HANDLE              PartHandle,
++  OUT EFI_BLOCK_IO_PROTOCOL  **BlkIo
++  )
+ {
+-  EFI_STATUS               Status;
+-  EFI_DEVICE_PATH_PROTOCOL *Dp = NULL;
+-  EFI_DEVICE_PATH_PROTOCOL *Node;
+-  EFI_DEVICE_PATH_PROTOCOL *Last = NULL;
+-  EFI_DEVICE_PATH_PROTOCOL *Trunc;
+-  EFI_DEVICE_PATH_PROTOCOL *Remaining;
+-  EFI_HANDLE               Parent = NULL;
+-  EFI_BLOCK_IO_PROTOCOL    *ParentBlkIo = NULL;
+-  UINTN                    Len;
++  EFI_STATUS                Status;
++  EFI_DEVICE_PATH_PROTOCOL  *Dp = NULL;
++  EFI_DEVICE_PATH_PROTOCOL  *Node;
++  EFI_DEVICE_PATH_PROTOCOL  *Last = NULL;
++  EFI_DEVICE_PATH_PROTOCOL  *Trunc;
++  EFI_DEVICE_PATH_PROTOCOL  *Remaining;
++  EFI_HANDLE                Parent = NULL;
++  EFI_BLOCK_IO_PROTOCOL     *ParentBlkIo = NULL;
++  UINTN                     Len;
+ 
+   *BlkIo = NULL;
+-
+   Status = gBS->HandleProtocol (PartHandle, &gEfiDevicePathProtocolGuid,
+                                 (VOID **)&Dp);
+   if (EFI_ERROR (Status) || Dp == NULL) {
+     return EFI_NOT_FOUND;
+   }
+-
+   Node = Dp;
+   while (!IsDevicePathEnd (Node)) {
+     Last = Node;
+@@ -196,8 +164,7 @@ SfbAdvLunBlkIoFromPartition (IN EFI_HANDLE             PartHandle,
+   SetDevicePathEndNode ((UINT8 *)Trunc + Len);
+ 
+   Remaining = Trunc;
+-  Status = gBS->LocateDevicePath (&gEfiBlockIoProtocolGuid, &Remaining,
+-                                  &Parent);
++  Status = gBS->LocateDevicePath (&gEfiBlockIoProtocolGuid, &Remaining, &Parent);
+   FreePool (Trunc);
+   if (EFI_ERROR (Status) || Parent == NULL) {
+     return EFI_NOT_FOUND;
+@@ -209,35 +176,29 @@ SfbAdvLunBlkIoFromPartition (IN EFI_HANDLE             PartHandle,
+       ParentBlkIo->Media->LogicalPartition) {
+     return EFI_NOT_FOUND;
+   }
+-
+   *BlkIo = ParentBlkIo;
+   return EFI_SUCCESS;
+ }
+ 
+-/*
+- * Snapshot the visible UFS LUNs: every LUN that carries at least one GPT
+- * partition in the platform partition table. Returns the count; Luns must
+- * hold at least SFB_ADV_MAX_LUNS entries.
+- */
+ STATIC
+ UINTN
+-SfbAdvCollectLuns (OUT SFB_ADV_LUN *Luns)
++SfbAdvCollectLuns (
++  OUT SFB_ADV_LUN  *Luns
++  )
+ {
+-  UINTN  Count = 0;
+-  UINT32 Lun;
+-  UINT32 MaxLuns = GetMaxLuns ();
+-  UINTN  j;
++  UINTN   Count = 0;
++  UINT32  Lun;
++  UINT32  MaxLuns;
++  UINTN   j;
+ 
++  SfbEnsurePartitionsEnumerated ();
++  MaxLuns = GetMaxLuns ();
+   if (MaxLuns > SFB_ADV_MAX_LUNS) {
+     MaxLuns = SFB_ADV_MAX_LUNS;
+   }
+ 
+-  /* Refresh the platform partition table first: handles may have been
+-   * re-created since the last enumeration. */
+-  (VOID)EnumeratePartitions ();
+-
+   for (Lun = 0; Lun < MaxLuns; Lun++) {
+-    EFI_BLOCK_IO_PROTOCOL *BlkIo = NULL;
++    EFI_BLOCK_IO_PROTOCOL  *BlkIo = NULL;
+ 
+     if (Ptable[Lun].MaxHandles == 0) {
+       continue;
+@@ -245,7 +206,7 @@ SfbAdvCollectLuns (OUT SFB_ADV_LUN *Luns)
+     for (j = 0; j < Ptable[Lun].MaxHandles; j++) {
+       if (Ptable[Lun].HandleInfoList[j].Handle != NULL &&
+           !EFI_ERROR (SfbAdvLunBlkIoFromPartition (
+-                          Ptable[Lun].HandleInfoList[j].Handle, &BlkIo))) {
++                        Ptable[Lun].HandleInfoList[j].Handle, &BlkIo))) {
+         break;
+       }
+       BlkIo = NULL;
+@@ -254,31 +215,76 @@ SfbAdvCollectLuns (OUT SFB_ADV_LUN *Luns)
+       continue;
+     }
+     Luns[Count].BlkIo = BlkIo;
+-    Luns[Count].Lun = Lun;
+-    Luns[Count].Bytes =
+-      (BlkIo->Media->LastBlock + 1) * (UINT64)BlkIo->Media->BlockSize;
++    Luns[Count].Lun   = Lun;
++    Luns[Count].Bytes = (BlkIo->Media->LastBlock + 1) * (UINT64)BlkIo->Media->BlockSize;
+     Count++;
+   }
++  return Count;
++}
++
++STATIC
++UINTN
++SfbAdvCollectPartitions (
++  IN  UINT32              Lun,
++  OUT SFB_ADV_PARTITION  **Out
++  )
++{
++  SFB_ADV_PARTITION    *Parts;
++  UINTN                 Count = 0;
++  UINTN                 j;
++  EFI_PARTITION_ENTRY  *Entry;
++  EFI_STATUS            Status;
+ 
++  *Out = NULL;
++  if (Ptable[Lun].MaxHandles == 0) {
++    return 0;
++  }
++  Parts = AllocateZeroPool (Ptable[Lun].MaxHandles * sizeof (*Parts));
++  if (Parts == NULL) {
++    return 0;
++  }
++
++  for (j = 0; j < Ptable[Lun].MaxHandles; j++) {
++    Entry = NULL;
++    Status = GetHandlePartitionEntry (Ptable[Lun].HandleInfoList[j].Handle, &Entry);
++    if (EFI_ERROR (Status) || Entry == NULL) {
++      continue;
++    }
++    if (Ptable[Lun].HandleInfoList[j].BlkIo == NULL ||
++        Ptable[Lun].HandleInfoList[j].BlkIo->Media == NULL) {
++      continue;
++    }
++    Parts[Count].Entry = Entry;
++    Parts[Count].BlkIo = Ptable[Lun].HandleInfoList[j].BlkIo;
++    Parts[Count].Lun   = Lun;
++    Parts[Count].Bytes =
++      (Entry->EndingLBA - Entry->StartingLBA + 1) *
++      (UINT64)Ptable[Lun].HandleInfoList[j].BlkIo->Media->BlockSize;
++    Count++;
++  }
++
++  if (Count == 0) {
++    FreePool (Parts);
++    return 0;
++  }
++  *Out = Parts;
+   return Count;
+ }
+ 
+-/* ---- export -------------------------------------------------------------- */
++/* ---- USB Mass Storage export flows -------------------------------------- */
+ 
+-/*
+- * Run the mode chooser, then export the partition behind a fake-GPT wrapper.
+- * The RAM GPT region stays write-protected in both modes.
+- */
+ STATIC
+ VOID
+-SfbAdvExportPartition (IN CONST SFB_ADV_PARTITION *Part)
++SfbAdvExportPartition (
++  IN CONST SFB_ADV_PARTITION  *Part
++  )
+ {
+-  BOOLEAN        ReadOnly = TRUE;
+-  SFB_SYNTH_DISK *Disk = NULL;
+-  CHAR16         Target[48];
+-  CHAR16         Detail[96];
+-  UINT64         Bytes;
+-  EFI_STATUS     Status;
++  BOOLEAN         ReadOnly = TRUE;
++  SFB_SYNTH_DISK  *Disk = NULL;
++  CHAR16          Target[48];
++  CHAR16          Detail[96];
++  UINT64          Bytes;
++  EFI_STATUS      Status;
+ 
+   StrnCpyS (Target, ARRAY_SIZE (Target), Part->Entry->PartitionName,
+             ARRAY_SIZE (Target) - 1);
+@@ -286,44 +292,42 @@ SfbAdvExportPartition (IN CONST SFB_ADV_PARTITION *Part)
+     return;
+   }
+ 
+-  Bytes = (Part->BlkIo->Media->LastBlock + 1) *
+-          (UINT64)Part->BlkIo->Media->BlockSize;
+-
+-  Status = SfbSynthDiskCreate (Part->BlkIo,
+-                               0,
+-                               Part->BlkIo->Media->LastBlock + 1,
+-                               &Part->Entry->PartitionTypeGUID,
+-                               Part->Entry->PartitionName,
+-                               ReadOnly,
+-                               &Disk);
++  Bytes = (Part->BlkIo->Media->LastBlock + 1) * (UINT64)Part->BlkIo->Media->BlockSize;
++  Status = SfbSynthDiskCreate (
++             Part->BlkIo,
++             0,
++             Part->BlkIo->Media->LastBlock + 1,
++             &Part->Entry->PartitionTypeGUID,
++             Part->Entry->PartitionName,
++             ReadOnly,
++             &Disk
++             );
+   if (EFI_ERROR (Status)) {
+-    SfbReportStatus (L"Could not wrap partition", Status);
++    UiShowNotice (L"WRAP PARTITION FAILED", Target, Status, TRUE);
+     return;
+   }
+ 
+-  UnicodeSPrint (Detail, sizeof (Detail),
+-                 L"Partition: %s (%a)", Target,
++  UnicodeSPrint (Detail, sizeof (Detail), L"Partition: %s (%a)", Target,
+                  ReadOnly ? "read-only" : "read-write");
+-  Status = SfbUsbMsdExportBlkIo (&Disk->BlockIo, L"USB Mass Storage",
+-                                 Detail, Bytes);
++  Status = SfbUsbMsdExportBlkIo (&Disk->BlockIo, L"USB MASS STORAGE", Detail, Bytes);
+   SfbSynthDiskDestroy (Disk);
+ 
+-  if (EFI_ERROR (Status) && Status != EFI_ABORTED &&
+-      Status != EFI_MEDIA_CHANGED) {
+-    SfbReportStatus (L"Could not start mass storage", Status);
++  if (EFI_ERROR (Status) && Status != EFI_ABORTED && Status != EFI_MEDIA_CHANGED) {
++    UiShowNotice (L"USB MSC FAILED", Detail, Status, TRUE);
+   }
+ }
+ 
+-/* Run the mode chooser, then export the whole LUN one-to-one. */
+ STATIC
+ VOID
+-SfbAdvExportLun (IN CONST SFB_ADV_LUN *Lun)
++SfbAdvExportLun (
++  IN CONST SFB_ADV_LUN  *Lun
++  )
+ {
+-  BOOLEAN        ReadOnly = TRUE;
+-  SFB_SYNTH_DISK *Disk = NULL;
+-  CHAR16         Target[48];
+-  CHAR16         Detail[96];
+-  EFI_STATUS     Status;
++  BOOLEAN         ReadOnly = TRUE;
++  SFB_SYNTH_DISK  *Disk = NULL;
++  CHAR16          Target[48];
++  CHAR16          Detail[96];
++  EFI_STATUS      Status;
+ 
+   UnicodeSPrint (Target, sizeof (Target), L"LUN %u", Lun->Lun);
+   if (!SfbAdvChooseMountMode (Target, &ReadOnly)) {
+@@ -332,94 +336,39 @@ SfbAdvExportLun (IN CONST SFB_ADV_LUN *Lun)
+ 
+   Status = SfbPassDiskCreate (Lun->BlkIo, ReadOnly, &Disk);
+   if (EFI_ERROR (Status)) {
+-    SfbReportStatus (L"Could not wrap LUN", Status);
++    UiShowNotice (L"WRAP LUN FAILED", Target, Status, TRUE);
+     return;
+   }
+ 
+-  UnicodeSPrint (Detail, sizeof (Detail),
+-                 L"Whole LUN %u (%a)", Lun->Lun,
++  UnicodeSPrint (Detail, sizeof (Detail), L"Whole LUN %u (%a)", Lun->Lun,
+                  ReadOnly ? "read-only" : "read-write");
+-  Status = SfbUsbMsdExportBlkIo (&Disk->BlockIo, L"USB Mass Storage",
+-                                 Detail, Lun->Bytes);
++  Status = SfbUsbMsdExportBlkIo (&Disk->BlockIo, L"USB MASS STORAGE", Detail, Lun->Bytes);
+   SfbSynthDiskDestroy (Disk);
+ 
+-  if (EFI_ERROR (Status) && Status != EFI_ABORTED &&
+-      Status != EFI_MEDIA_CHANGED) {
+-    SfbReportStatus (L"Could not start mass storage", Status);
++  if (EFI_ERROR (Status) && Status != EFI_ABORTED && Status != EFI_MEDIA_CHANGED) {
++    UiShowNotice (L"USB MSC FAILED", Detail, Status, TRUE);
+   }
+ }
+ 
+-/* ---- pickers -------------------------------------------------------------- */
+-
+-/* Snapshot of the partitions on one LUN, resolved from the platform table. */
+-STATIC
+-UINTN
+-SfbAdvCollectPartitions (IN UINT32 Lun, OUT SFB_ADV_PARTITION **Out)
+-{
+-  SFB_ADV_PARTITION *Parts;
+-  UINTN             Count = 0;
+-  UINTN             j;
+-  EFI_PARTITION_ENTRY *Entry;
+-  EFI_STATUS        Status;
+-
+-  *Out = NULL;
+-  if (Ptable[Lun].MaxHandles == 0) {
+-    return 0;
+-  }
+-
+-  Parts = AllocateZeroPool (Ptable[Lun].MaxHandles * sizeof (*Parts));
+-  if (Parts == NULL) {
+-    return 0;
+-  }
+-
+-  for (j = 0; j < Ptable[Lun].MaxHandles; j++) {
+-    Entry = NULL;
+-    Status = gBS->HandleProtocol (Ptable[Lun].HandleInfoList[j].Handle,
+-                                  &gEfiPartitionRecordGuid,
+-                                  (VOID **)&Entry);
+-    if (EFI_ERROR (Status) || Entry == NULL) {
+-      continue;
+-    }
+-    if (Ptable[Lun].HandleInfoList[j].BlkIo == NULL ||
+-        Ptable[Lun].HandleInfoList[j].BlkIo->Media == NULL) {
+-      continue;
+-    }
+-    Parts[Count].Entry = Entry;
+-    Parts[Count].BlkIo = Ptable[Lun].HandleInfoList[j].BlkIo;
+-    Parts[Count].Lun = Lun;
+-    Parts[Count].Bytes =
+-      (Entry->EndingLBA - Entry->StartingLBA + 1) * 512ULL;
+-    Count++;
+-  }
+-
+-  if (Count == 0) {
+-    FreePool (Parts);
+-    return 0;
+-  }
+-  *Out = Parts;
+-  return Count;
+-}
+-
+-/* Export-a-partition: LUN picker, then partition picker on that LUN. */
+ STATIC
+ VOID
+-SfbAdvExportPartitionFlow (VOID)
++SfbAdvExportPartitionFlow (
++  VOID
++  )
+ {
+-  SFB_ADV_LUN Luns[SFB_ADV_MAX_LUNS];
+-  CHAR16      (*Rows)[SFB_ADV_ROW_CHARS];
+-  UINTN       LunCount;
+-  UINTN       Index;
+-  INTN        Chosen;
+-  UINT32      Lun;
+-  SFB_ADV_PARTITION *Parts;
+-  UINTN       PartCount;
+-
+-  SfbShowEnteringScreen (L"Export a partition");
++  SFB_ADV_LUN        Luns[SFB_ADV_MAX_LUNS];
++  CHAR16             (*Rows)[SFB_ADV_ROW_CHARS];
++  UINTN              LunCount;
++  UINTN              Idx;
++  INTN               Chosen;
++  UINT32             Lun;
++  SFB_ADV_PARTITION  *Parts;
++  UINTN              PartCount;
+ 
+   while (TRUE) {
+     LunCount = SfbAdvCollectLuns (Luns);
+     if (LunCount == 0) {
+-      SfbReportStatus (L"No storage LUNs found", EFI_NOT_FOUND);
++      UiShowNotice (L"NO UFS LUNS FOUND", NULL, EFI_NOT_FOUND, TRUE);
+       return;
+     }
+ 
+@@ -427,91 +376,88 @@ SfbAdvExportPartitionFlow (VOID)
+     if (Rows == NULL) {
+       return;
+     }
+-    for (Index = 0; Index < LunCount; Index++) {
+-      UnicodeSPrint (Rows[Index], sizeof (Rows[Index]), L"LUN %u (%Lu MiB)",
+-                     Luns[Index].Lun,
+-                     Luns[Index].Bytes / (1024 * 1024));
++    for (Idx = 0; Idx < LunCount; Idx++) {
++      CHAR16  SizeStr[24];
++      SfbAdvFormatSize (Luns[Idx].Bytes, SizeStr, ARRAY_SIZE (SizeStr));
++      UnicodeSPrint (Rows[Idx], sizeof (Rows[Idx]), L"LUN %u   (%s)",
++                     Luns[Idx].Lun, SizeStr);
+     }
+ 
+-    Chosen = SfbAdvChoose (L"Export a partition",
+-                           L"Pick the LUN holding the partition.",
+-                           Rows, LunCount, 0);
++    Chosen = SfbAdvChooseRows (L"EXPORT PARTITION", L"Select UFS LUN",
++                               L"[LUN]", Rows, LunCount, 0);
+     FreePool (Rows);
+     if (Chosen < 0) {
+       return;
+     }
+-    Lun = Luns[Chosen].Lun;
+ 
+-    /* Partition picker on the chosen LUN. */
++    Lun = Luns[Chosen].Lun;
+     while (TRUE) {
+-      SfbShowEnteringScreen (L"Partition Picker");
++      CHAR16  Title[48];
+ 
+       PartCount = SfbAdvCollectPartitions (Lun, &Parts);
+-      if (PartCount == 0) {
+-        SfbReportStatus (L"No partitions on this LUN", EFI_NOT_FOUND);
++      if (PartCount == 0 || Parts == NULL) {
++        UiShowNotice (L"NO PARTITIONS ON LUN", NULL, EFI_NOT_FOUND, TRUE);
+         break;
+       }
+ 
+       Rows = AllocateZeroPool (PartCount * sizeof (*Rows));
+       if (Rows == NULL) {
+         FreePool (Parts);
+-        break;
++        return;
+       }
+-      for (Index = 0; Index < PartCount; Index++) {
+-        UnicodeSPrint (Rows[Index], sizeof (Rows[Index]), L"%s (%Lu MiB)",
+-                       Parts[Index].Entry->PartitionName,
+-                       Parts[Index].Bytes / (1024 * 1024));
++      for (Idx = 0; Idx < PartCount; Idx++) {
++        CHAR16  SizeStr[24];
++        SfbAdvFormatSize (Parts[Idx].Bytes, SizeStr, ARRAY_SIZE (SizeStr));
++        UnicodeSPrint (Rows[Idx], sizeof (Rows[Idx]), L"%s   (%s)",
++                       Parts[Idx].Entry->PartitionName, SizeStr);
+       }
+ 
+-      Chosen = SfbAdvChoose (L"Export a partition",
+-                             L"Pick the partition to export.",
+-                             Rows, PartCount, 0);
++      UnicodeSPrint (Title, sizeof (Title), L"LUN %u PARTITIONS", Lun);
++      Chosen = SfbAdvChooseRows (Title, L"Select partition to export over USB",
++                                 L"[PTN]", Rows, PartCount, 0);
+       FreePool (Rows);
+       if (Chosen < 0) {
+         FreePool (Parts);
+         break;
+       }
++
+       SfbAdvExportPartition (&Parts[Chosen]);
+       FreePool (Parts);
+-      /* Loop: media state changed during the export; re-list. */
+     }
+-    /* Loop: the LUN list is re-resolved too. */
+   }
+ }
+ 
+-/* Export-a-LUN: LUN picker, then direct export. */
+ STATIC
+ VOID
+-SfbAdvExportLunFlow (VOID)
++SfbAdvExportLunFlow (
++  VOID
++  )
+ {
+-  SFB_ADV_LUN Luns[SFB_ADV_MAX_LUNS];
+-  CHAR16      (*Rows)[SFB_ADV_ROW_CHARS];
+-  UINTN       LunCount;
+-  UINTN       Index;
+-  INTN        Chosen;
+-
+-  SfbShowEnteringScreen (L"Export a LUN");
++  SFB_ADV_LUN  Luns[SFB_ADV_MAX_LUNS];
++  CHAR16       (*Rows)[SFB_ADV_ROW_CHARS];
++  UINTN        LunCount;
++  UINTN        Idx;
++  INTN         Chosen;
+ 
+   while (TRUE) {
+     LunCount = SfbAdvCollectLuns (Luns);
+     if (LunCount == 0) {
+-      SfbReportStatus (L"No storage LUNs found", EFI_NOT_FOUND);
++      UiShowNotice (L"NO UFS LUNS FOUND", NULL, EFI_NOT_FOUND, TRUE);
+       return;
+     }
+-
+     Rows = AllocateZeroPool (LunCount * sizeof (*Rows));
+     if (Rows == NULL) {
+       return;
+     }
+-    for (Index = 0; Index < LunCount; Index++) {
+-      UnicodeSPrint (Rows[Index], sizeof (Rows[Index]), L"LUN %u (%Lu MiB)",
+-                     Luns[Index].Lun,
+-                     Luns[Index].Bytes / (1024 * 1024));
++    for (Idx = 0; Idx < LunCount; Idx++) {
++      CHAR16  SizeStr[24];
++      SfbAdvFormatSize (Luns[Idx].Bytes, SizeStr, ARRAY_SIZE (SizeStr));
++      UnicodeSPrint (Rows[Idx], sizeof (Rows[Idx]), L"LUN %u   (%s)",
++                     Luns[Idx].Lun, SizeStr);
+     }
+ 
+-    Chosen = SfbAdvChoose (L"Export a LUN",
+-                           L"Pick the LUN to export whole.",
+-                           Rows, LunCount, 0);
++    Chosen = SfbAdvChooseRows (L"EXPORT WHOLE LUN", L"Select LUN to export 1:1 over USB",
++                               L"[LUN]", Rows, LunCount, 0);
+     FreePool (Rows);
+     if (Chosen < 0) {
+       return;
+@@ -520,256 +466,51 @@ SfbAdvExportLunFlow (VOID)
+   }
+ }
+ 
+-/* ---- config store export ------------------------------------------------ */
+-
+-typedef struct {
+-  BOOLEAN  ReadOnly;
+-} SFB_ADV_CONFIG_EXPORT;
+-
+-/*
+- * Export the config container the way a partition is exported: behind a
+- * synthesized one-partition GPT whose ESP-typed entry covers exactly the
+- * container, so the host mounts it as an ordinary FAT partition.
+- */
+-STATIC
+-EFI_STATUS
+-SfbAdvExportConfigSink (IN EFI_BLOCK_IO_PROTOCOL *Container, IN VOID *Context)
+-{
+-  SFB_ADV_CONFIG_EXPORT  *Export = Context;
+-  SFB_SYNTH_DISK         *Disk = NULL;
+-  CHAR16                 Detail[96];
+-  UINT64                 Bytes;
+-  EFI_STATUS             Status;
+-
+-  Bytes = (Container->Media->LastBlock + 1) *
+-          (UINT64)Container->Media->BlockSize;
+-
+-  Status = SfbSynthDiskCreate (Container, 0, Container->Media->LastBlock + 1,
+-                               &gEfiPartTypeSystemPartGuid,
+-                               SFB_CONFIG_PARTITION_NAME, Export->ReadOnly,
+-                               &Disk);
+-  if (EFI_ERROR (Status)) {
+-    return Status;
+-  }
+-
+-  UnicodeSPrint (Detail, sizeof (Detail), L"Config store (%a)",
+-                 Export->ReadOnly ? "read-only" : "read-write");
+-  Status = SfbUsbMsdExportBlkIo (&Disk->BlockIo, L"USB Mass Storage", Detail,
+-                                 Bytes);
+-  SfbSynthDiskDestroy (Disk);
+-  return Status;
+-}
+-
+-STATIC
+-VOID
+-SfbAdvExportConfigFlow (VOID)
+-{
+-  SFB_ADV_CONFIG_EXPORT  Export;
+-  EFI_STATUS             Status;
+-  SFB_ENTRY_LIST         *List;
+-
+-  SfbShowEnteringScreen (L"Export Config Store");
+-
+-  Export.ReadOnly = TRUE;
+-  if (!SfbAdvChooseMountMode (L"the config store", &Export.ReadOnly)) {
+-    return;
+-  }
+-
+-  Status = SfbConfigStoreExportUsb (SfbAdvExportConfigSink, &Export);
+-  if (EFI_ERROR (Status) && Status != EFI_ABORTED &&
+-      Status != EFI_MEDIA_CHANGED) {
+-    SfbReportStatus (L"Could not export the config store", Status);
+-  }
+-
+-  /* The host may have edited CONFIG\ENTRIES.CFG: it is the list now. */
+-  List = SfbEntries ();
+-  if (List != NULL) {
+-    (VOID)SfbLoadStoredEntries (List);
+-  }
+-}
+-
+-/* ---- boot entry priority and management --------------------------------- */
+-
+-/* One row per stored entry, full hierarchical name. NULL when empty. */
+-STATIC
+-SFB_ADV_ROW *
+-SfbAdvEntryRows (IN CONST SFB_ENTRY_LIST *List)
+-{
+-  SFB_ADV_ROW  *Rows;
+-  UINTN   Index;
+-
+-  if (List->Count == 0) {
+-    return NULL;
+-  }
+-  Rows = AllocateZeroPool (List->Count * sizeof (*Rows));
+-  if (Rows == NULL) {
+-    return NULL;
+-  }
+-  for (Index = 0; Index < List->Count; Index++) {
+-    StrnCpyS (Rows[Index], SFB_ADV_ROW_CHARS, List->Entry[Index].Spec.Name,
+-              SFB_ADV_ROW_CHARS - 1);
+-  }
+-  return Rows;
+-}
+-
+-STATIC
+-VOID
+-SfbAdvStore (IN CONST SFB_ENTRY_LIST *List)
+-{
+-  EFI_STATUS  Status;
+-
+-  Status = SfbWriteStoredEntries (List);
+-  if (EFI_ERROR (Status)) {
+-    SfbReportStatus (L"Could not store the boot entries", Status);
+-  }
+-}
+-
+-/*
+- * Pick an entry, then carry it up and down the boot order with the volume
+- * keys; power drops it in place and the new order is stored.
+- */
+-STATIC
+ VOID
+-SfbRunPriorityMenu (VOID)
++SfbRunMassStorageMenu (
++  VOID
++  )
+ {
+-  SFB_ENTRY_LIST  *List = SfbEntries ();
+-  CHAR16          (*Rows)[SFB_ADV_ROW_CHARS];
+-  INTN            Chosen;
+-  UINTN           Pos;
+-  UINTN           Index;
+-  UINTN           Start;
+-  UINTN           Last;
+-  BOOLEAN         Moved;
+-  SFB_KEY         Key;
+-
+-  SfbShowEnteringScreen (L"Boot Entries Priority");
+-  if (List == NULL) {
+-    return;
+-  }
+-
+-  Pos = 0;
+-  while (TRUE) {
+-    Rows = SfbAdvEntryRows (List);
+-    if (Rows == NULL) {
+-      SfbReportStatus (L"No boot entries", EFI_NOT_FOUND);
+-      return;
+-    }
+-    Chosen = SfbAdvChoose (L"Boot Entries Priority",
+-                           L"Boot order, first is tried first. Pick one to move.",
+-                           Rows, List->Count, Pos);
+-    FreePool (Rows);
+-    if (Chosen < 0) {
+-      return;
+-    }
+-
+-    Pos = (UINTN)Chosen;
+-    Moved = FALSE;
+-    while (TRUE) {
+-      SfbBeginScreen (L"Boot Entries Priority", L"Moving the marked entry.");
+-      Start = SfbWindowStart (Pos, List->Count, SFB_VISIBLE_ROWS);
+-      Last = MIN (Start + SFB_VISIBLE_ROWS, List->Count);
+-      for (Index = Start; Index < Last; Index++) {
+-        SfbDrawRow ((BOOLEAN)(Index == Pos), (Index == Pos) ? L"=" : L" ",
+-                    List->Entry[Index].Spec.Name);
+-      }
+-      SfbEndScreen (L"Vol Up/Down: move entry   Power: done");
+-
+-      Key = SfbWaitForKey (0);
+-      if (Key == SfbKeyUp && Pos > 0) {
+-        SfbEntryListMove (List, Pos, Pos - 1);
+-        Pos--;
+-        Moved = TRUE;
+-      } else if (Key == SfbKeyDown && Pos + 1 < List->Count) {
+-        SfbEntryListMove (List, Pos, Pos + 1);
+-        Pos++;
+-        Moved = TRUE;
+-      } else if (Key == SfbKeySelect) {
+-        break;
+-      }
+-    }
+-
+-    if (Moved) {
+-      SfbAdvStore (List);
+-    }
+-    SfbDebounceMenuExit ();
+-  }
+-}
+-
+-/* Pick an entry and delete it from the stored list. */
+-STATIC
+-VOID
+-SfbRunManagementMenu (VOID)
+-{
+-  STATIC CONST CHAR16  Confirm[2][SFB_ADV_ROW_CHARS] = {
+-    L"Delete",
+-    L"Keep"
++  STATIC CONST UI_MENU_ITEM  Items[2] = {
++    { L"[PTN]", L"Export a Partition" },
++    { L"[LUN]", L"Export a Whole LUN" }
+   };
+-  SFB_ENTRY_LIST  *List = SfbEntries ();
+-  CHAR16          (*Rows)[SFB_ADV_ROW_CHARS];
+-  INTN            Chosen;
+-  UINTN           Cursor = 0;
+-
+-  SfbShowEnteringScreen (L"Boot Entries Management");
+-  if (List == NULL) {
+-    return;
+-  }
++  INTN  Chosen;
+ 
+   while (TRUE) {
+-    Rows = SfbAdvEntryRows (List);
+-    if (Rows == NULL) {
+-      SfbReportStatus (L"No boot entries", EFI_NOT_FOUND);
+-      return;
+-    }
+-    Chosen = SfbAdvChoose (L"Boot Entries Management",
+-                           L"Pick an entry to delete.", Rows, List->Count,
+-                           Cursor);
++    Chosen = UiRunChoiceMenu (L"USB MASS STORAGE",
++                              L"Expose UFS partition or LUN to host via USB",
++                              Items, 2, 0, TRUE);
+     if (Chosen < 0) {
+-      FreePool (Rows);
+       return;
+     }
+-    Cursor = (UINTN)Chosen;
+-
+-    if (SfbAdvChoose (L"Delete boot entry", Rows[Chosen], Confirm, 2, 1) == 0) {
+-      SfbEntryListRemove (List, (UINTN)Chosen);
+-      SfbAdvStore (List);
++    if (Chosen == 0) {
++      SfbAdvExportPartitionFlow ();
++    } else {
++      SfbAdvExportLunFlow ();
+     }
+-    FreePool (Rows);
+   }
+ }
+ 
+-/* ---- grouped volume browser (Advanced > Volumes) -------------------------- */
++/* ---- Grouped FAT / EXT4 Volume Browser ---------------------------------- */
+ 
+-/* TRUE for the efisp config container volume. */
+-STATIC
+-BOOLEAN
+-SfbAdvIsConfigVolume (IN EFI_HANDLE Volume)
+-{
+-  EFI_HANDLE  Config = NULL;
+-
+-  return (BOOLEAN)(!EFI_ERROR (SfbConfigStoreGetFs (NULL, &Config)) &&
+-                   Config == Volume);
+-}
+-
+-/*
+- * The whole-disk handle behind a volume: truncate the volume's device path
+- * before its final node and locate the BlockIo handle of what remains.
+- */
+ STATIC
+ EFI_HANDLE
+-SfbAdvParentDiskHandle (IN EFI_HANDLE Volume)
++SfbAdvParentDiskHandle (
++  IN EFI_HANDLE  Volume
++  )
+ {
+-  EFI_STATUS               Status;
+-  EFI_DEVICE_PATH_PROTOCOL *Dp = NULL;
+-  EFI_DEVICE_PATH_PROTOCOL *Node;
+-  EFI_DEVICE_PATH_PROTOCOL *Last = NULL;
+-  EFI_DEVICE_PATH_PROTOCOL *Trunc;
+-  EFI_DEVICE_PATH_PROTOCOL *Remaining;
+-  EFI_HANDLE               Parent = NULL;
+-  EFI_BLOCK_IO_PROTOCOL    *BlkIo = NULL;
+-  UINTN                    Len;
+-
+-  Status = gBS->HandleProtocol (Volume, &gEfiDevicePathProtocolGuid,
+-                                (VOID **)&Dp);
++  EFI_STATUS                Status;
++  EFI_DEVICE_PATH_PROTOCOL  *Dp = NULL;
++  EFI_DEVICE_PATH_PROTOCOL  *Node;
++  EFI_DEVICE_PATH_PROTOCOL  *Last = NULL;
++  EFI_DEVICE_PATH_PROTOCOL  *Trunc;
++  EFI_DEVICE_PATH_PROTOCOL  *Remaining;
++  EFI_HANDLE                Parent = NULL;
++  EFI_BLOCK_IO_PROTOCOL     *BlkIo = NULL;
++  UINTN                     Len;
++
++  Status = gBS->HandleProtocol (Volume, &gEfiDevicePathProtocolGuid, (VOID **)&Dp);
+   if (EFI_ERROR (Status) || Dp == NULL) {
+     return NULL;
+   }
+@@ -798,17 +539,17 @@ SfbAdvParentDiskHandle (IN EFI_HANDLE Volume)
+   }
+   if (EFI_ERROR (gBS->HandleProtocol (Parent, &gEfiBlockIoProtocolGuid,
+                                       (VOID **)&BlkIo)) ||
+-      BlkIo == NULL || BlkIo->Media == NULL ||
+-      BlkIo->Media->LogicalPartition) {
++      BlkIo == NULL || BlkIo->Media == NULL || BlkIo->Media->LogicalPartition) {
+     return NULL;
+   }
+   return Parent;
+ }
+ 
+-/* UFS LUN number of a whole-disk handle, or -1 when it is not a UFS LUN. */
+ STATIC
+ INTN
+-SfbAdvLunOfDisk (IN EFI_HANDLE Disk)
++SfbAdvLunOfDisk (
++  IN EFI_HANDLE  Disk
++  )
+ {
+   UINT32  Lun;
+   UINT32  MaxLuns = GetMaxLuns ();
+@@ -816,230 +557,174 @@ SfbAdvLunOfDisk (IN EFI_HANDLE Disk)
+ 
+   for (Lun = 0; Lun < MaxLuns && Lun < MAX_LUNS; Lun++) {
+     for (j = 0; j < Ptable[Lun].MaxHandles; j++) {
++      EFI_BLOCK_IO_PROTOCOL  *ParentBlkIo = NULL;
+       if (Ptable[Lun].HandleInfoList[j].Handle == NULL) {
+         continue;
+       }
+       if (SfbAdvParentDiskHandle (Ptable[Lun].HandleInfoList[j].Handle) == Disk) {
+         return (INTN)Lun;
+       }
++      (VOID)ParentBlkIo;
+     }
+   }
+   return -1;
+ }
+ 
+-#define SFB_ADV_GROUPS_MAX  16
+-#define SFB_ADV_VROWS_MAX   48
+-
+-typedef struct {
+-  BOOLEAN    IsHeader;
+-  EFI_HANDLE Volume;
+-  CHAR16     Text[SFB_ADV_ROW_CHARS];
+-} SFB_ADV_VROW;
+-
+-/* Volume label of one SFS handle, or an empty string. */
+ STATIC
+ VOID
+-SfbAdvVolumeLabel (IN EFI_HANDLE Volume, OUT CHAR16 *Label, IN UINTN LabelChars)
++SfbAdvVolumeLabel (
++  IN  EFI_HANDLE  Volume,
++  OUT CHAR16      *Out,
++  IN  UINTN       OutChars
++  )
+ {
+-  EFI_FILE_PROTOCOL  *Root = NULL;
++  EFI_PARTITION_ENTRY  *PartEntry = NULL;
++  EFI_FILE_PROTOCOL    *Root = NULL;
++  CHAR16               FsLabel[SFB_DESC_CHARS];
++  CONST CHAR16         *FsKind;
++
++  Out[0]     = L'\0';
++  FsLabel[0] = L'\0';
++  FsKind     = SfbIsExt4Volume (Volume) ? L"ext4" : L"FAT";
++
++  if (!EFI_ERROR (GetHandlePartitionEntry (Volume, &PartEntry)) &&
++      PartEntry != NULL && PartEntry->PartitionName[0] != L'\0') {
++    UnicodeSPrint (Out, OutChars * sizeof (CHAR16), L"%s  (%s)",
++                   PartEntry->PartitionName, FsKind);
++    return;
++  }
+ 
+-  Label[0] = L'\0';
+   if (!EFI_ERROR (SfbOpenVolumeRoot (Volume, &Root)) && Root != NULL) {
+-    SfbGetVolumeLabel (Root, Label, LabelChars);
++    SfbGetVolumeLabel (Root, FsLabel, ARRAY_SIZE (FsLabel));
+     Root->Close (Root);
+   }
++  if (FsLabel[0] != L'\0') {
++    UnicodeSPrint (Out, OutChars * sizeof (CHAR16), L"%s  (%s)", FsLabel, FsKind);
++  } else {
++    UnicodeSPrint (Out, OutChars * sizeof (CHAR16), L"Volume (%s)", FsKind);
++  }
+ }
+-/*
+- * The grouped volume browser, as a two-level menu: level one picks a storage
+- * group - "LUN x" per UFS LUN, "Disk <label>" per other real disk such as a
+- * USB stick, "Config Store" for the efisp config container - and level two
+- * lists that group's file systems. Firmware volumes and other non-disk media
+- * are filtered out. Selecting a volume browses it from its root through the
+- * ordinary file browser.
+- */
+-#define SFB_ADV_GROUP_VOLS_MAX  32
+ 
+-typedef struct {
+-  EFI_HANDLE Key;    /* parent disk handle; the volume itself when parentless */
+-  INTN       Lun;    /* UFS LUN, or -1 */
+-  CHAR16     Title[SFB_ADV_ROW_CHARS];
+-} SFB_ADV_GROUP;
+-
+-/*
+- * Snapshot the volumes and their groups. Returns the volume count and fills
+- * Groups/VolGroups: VolGroups[i] is the Groups[].Key the volume belongs to.
+- * The config container belongs to one synthetic group (Key = NULL).
+- * Volumes whose parent disk cannot be resolved each form their own group.
+- */
+-STATIC
+-UINTN
+-SfbAdvCollectVolumes (OUT SFB_ADV_GROUP  *Groups,
+-                      OUT UINTN          *GroupCount,
+-                      IN UINTN           GroupsMax,
+-                      OUT EFI_HANDLE     *Volumes,
+-                      OUT EFI_HANDLE     *VolGroups,
+-                      IN UINTN           VolMax,
+-                      OUT BOOLEAN        *HaveConfig)
++VOID
++SfbRunVolumesMenu (
++  VOID
++  )
+ {
+-  EFI_STATUS  Status;
+-  EFI_HANDLE  *All = NULL;
+-  UINTN       Count = 0;
+-  UINTN       Index;
+-  UINTN       VolCount = 0;
+-  UINTN       G = 0;
+-  UINTN       GroupIdx;
+-  UINTN       Move;
+-
+-  *GroupCount = 0;
+-  *HaveConfig = FALSE;
+-
+-  /* The volume list IS the UFS partition table plus the config container;
+-   * no other file systems are ever enumerated here. */
+-  Status = SfbLocateVolumes (&All, &Count);
+-  if (EFI_ERROR (Status) || All == NULL) {
+-    return 0;
+-  }
++  EFI_STATUS         Status;
++  EFI_HANDLE         *AllFs = NULL;
++  UINTN              AllCount = 0;
++  SFB_ADV_VOL_GROUP  Groups[SFB_ADV_GROUPS_MAX];
++  EFI_HANDLE         Vols[SFB_ADV_VOLS_MAX];
++  EFI_HANDLE         VolGroup[SFB_ADV_VOLS_MAX];
++  CHAR16             (*Labels)[SFB_ADV_ROW_CHARS] = NULL;
++  CHAR16             (*Rows)[SFB_ADV_ROW_CHARS] = NULL;
++  UINTN              GroupCount;
++  UINTN              VolCount;
++  UINTN              Idx;
++  UINTN              g;
++  INTN               ChosenGrp;
++  INTN               ChosenVol;
++
++  /* Lazy bring-up of partitions + DiskIo + Ext4Dxe */
++  SfbEnsurePartitionsEnumerated ();
++  (VOID)SfbStartFatStack ();
+ 
+-  for (Index = 0; Index < Count && VolCount < VolMax; Index++) {
+-    EFI_HANDLE  Key;
+-    INTN        Lun = -1;
+-    CHAR16      Label[SFB_DESC_CHARS];
+-
+-    if (SfbAdvIsConfigVolume (All[Index])) {
+-      *HaveConfig = TRUE;
+-      Key = NULL;   /* the synthetic Config Store group */
+-    } else {
+-      EFI_HANDLE  Parent = SfbAdvParentDiskHandle (All[Index]);
+-
+-      Key = (Parent != NULL) ? Parent : All[Index];
+-      if (Parent != NULL) {
+-        Lun = SfbAdvLunOfDisk (Parent);
+-      }
++  while (TRUE) {
++    GroupCount = 0;
++    VolCount   = 0;
++    AllFs      = NULL;
++    AllCount   = 0;
++
++    Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid,
++                                      NULL, &AllCount, &AllFs);
++    if (EFI_ERROR (Status) || AllFs == NULL || AllCount == 0) {
++      UiShowNotice (L"NO VOLUMES FOUND", NULL,
++                    EFI_ERROR (Status) ? Status : EFI_NOT_FOUND, TRUE);
++      return;
+     }
+ 
+-    Volumes[VolCount] = All[Index];
+-    VolGroups[VolCount] = Key;
++    for (Idx = 0; Idx < AllCount && VolCount < SFB_ADV_VOLS_MAX; Idx++) {
++      EFI_HANDLE  Parent;
++      BOOLEAN     IsFat;
++      BOOLEAN     IsExt4;
++      BOOLEAN     Seen = FALSE;
+ 
+-    /* Find or create the group, UFS LUNs in ascending order first, other
+-     * keys after, the synthetic virtual group kept at the very end. */
+-    for (GroupIdx = 0; GroupIdx < G; GroupIdx++) {
+-      if (Groups[GroupIdx].Key == Key) {
+-        break;
+-      }
+-    }
+-    if (GroupIdx == G) {
+-      if (G >= GroupsMax) {
++      IsFat  = SfbIsFatVolume (AllFs[Idx]);
++      IsExt4 = !IsFat && SfbIsExt4Volume (AllFs[Idx]);
++      if (!IsFat && !IsExt4) {
+         continue;
+       }
+-      if (Key == NULL) {
+-        GroupIdx = G;   /* virtual group appended last */
+-      } else if (Lun >= 0) {
+-        for (GroupIdx = 0; GroupIdx < G; GroupIdx++) {
+-          if (Groups[GroupIdx].Key == NULL ||
+-              (Groups[GroupIdx].Lun >= 0 && Groups[GroupIdx].Lun > Lun)) {
+-            break;
+-          }
+-        }
+-        for (Move = G; Move > GroupIdx; Move--) {
+-          Groups[Move] = Groups[Move - 1];
++
++      Parent = SfbAdvParentDiskHandle (AllFs[Idx]);
++      if (Parent == NULL) {
++        Parent = AllFs[Idx];
++      }
++
++      for (g = 0; g < GroupCount; g++) {
++        if (Groups[g].Key == Parent) {
++          Seen = TRUE;
++          break;
+         }
+-      } else {
+-        GroupIdx = G;
+       }
+-      Groups[GroupIdx].Key = Key;
+-      Groups[GroupIdx].Lun = Lun;
+-      SfbAdvVolumeLabel (All[Index], Label, SFB_DESC_CHARS);
+-      if (Key == NULL) {
+-        StrCpyS (Groups[GroupIdx].Title, SFB_ADV_ROW_CHARS, L"Config Store");
+-      } else if (Lun >= 0) {
+-        UnicodeSPrint (Groups[GroupIdx].Title,
+-                       sizeof (Groups[GroupIdx].Title), L"LUN %d",
+-                       (INT32)Lun);
+-      } else if (Label[0] != L'\0') {
+-        UnicodeSPrint (Groups[GroupIdx].Title,
+-                       sizeof (Groups[GroupIdx].Title), L"Disk %s", Label);
+-      } else {
+-        StrCpyS (Groups[GroupIdx].Title, SFB_ADV_ROW_CHARS, L"Disk");
++      if (!Seen && GroupCount < SFB_ADV_GROUPS_MAX) {
++        INTN  Lun = SfbAdvLunOfDisk (Parent);
++        Groups[GroupCount].Key = Parent;
++        if (Lun >= 0) {
++          UnicodeSPrint (Groups[GroupCount].Title, sizeof (Groups[GroupCount].Title),
++                         L"UFS LUN %d", (INT32)Lun);
++        } else {
++          UnicodeSPrint (Groups[GroupCount].Title, sizeof (Groups[GroupCount].Title),
++                         L"External / Other Disk %u", (UINT32)GroupCount);
++        }
++        GroupCount++;
+       }
+-      G++;
+-    }
+-    VolCount++;
+-  }
+-
+-  FreePool (All);
+-  *GroupCount = G;
+-  return VolCount;
+-}
+ 
+-STATIC
+-VOID
+-SfbRunVolumesMenu (VOID)
+-{
+-  SFB_ADV_GROUP  Groups[SFB_ADV_GROUPS_MAX];
+-  UINTN          GroupCount = 0;
+-  EFI_HANDLE     Volumes[SFB_ADV_GROUP_VOLS_MAX];
+-  EFI_HANDLE     VolGroups[SFB_ADV_GROUP_VOLS_MAX];
+-  UINTN          VolCount;
+-  CHAR16         (*Labels)[SFB_ADV_ROW_CHARS];
+-  CHAR16         (*Rows)[SFB_ADV_ROW_CHARS];
+-  UINTN          Index;
+-  UINTN          Count;
+-  UINTN          Member;
+-  INTN           Chosen;
+-  INTN           ChosenVol;
+-  BOOLEAN        HaveConfig;
+-  EFI_HANDLE     Volume;
+-  CHAR16         ChosenLabel[SFB_ADV_ROW_CHARS];
+-
+-  SfbShowEnteringScreen (L"Volumes");
++      Vols[VolCount]     = AllFs[Idx];
++      VolGroup[VolCount] = Parent;
++      VolCount++;
++    }
++    FreePool (AllFs);
+ 
+-  while (TRUE) {
+-    VolCount = SfbAdvCollectVolumes (Groups, &GroupCount, SFB_ADV_GROUPS_MAX,
+-                                     Volumes, VolGroups,
+-                                     SFB_ADV_GROUP_VOLS_MAX, &HaveConfig);
+     if (VolCount == 0 || GroupCount == 0) {
+-      SfbReportStatus (L"No file system volumes found", EFI_NOT_FOUND);
++      UiShowNotice (L"NO FAT/EXT4 VOLUMES", NULL, EFI_NOT_FOUND, TRUE);
+       return;
+     }
+ 
+     Labels = AllocateZeroPool (VolCount * sizeof (*Labels));
+-    if (Labels == NULL) {
++    Rows   = AllocateZeroPool (GroupCount * sizeof (*Rows));
++    if (Labels == NULL || Rows == NULL) {
++      if (Labels != NULL) FreePool (Labels);
++      if (Rows != NULL) FreePool (Rows);
+       return;
+     }
+-    for (Index = 0; Index < VolCount; Index++) {
+-      SfbAdvVolumeLabel (Volumes[Index], Labels[Index], SFB_ADV_ROW_CHARS);
+-      if (Labels[Index][0] == L'\0') {
+-        StrCpyS (Labels[Index], SFB_ADV_ROW_CHARS, L"Volume");
+-      }
+-    }
+-
+-    /* Level one: the storage groups. */
+-    Rows = AllocateZeroPool (GroupCount * sizeof (*Rows));
+-    if (Rows == NULL) {
+-      FreePool (Labels);
+-      return;
++    for (Idx = 0; Idx < VolCount; Idx++) {
++      SfbAdvVolumeLabel (Vols[Idx], Labels[Idx], SFB_ADV_ROW_CHARS);
+     }
+-    for (Index = 0; Index < GroupCount; Index++) {
+-      StrCpyS (Rows[Index], SFB_ADV_ROW_CHARS, Groups[Index].Title);
++    for (Idx = 0; Idx < GroupCount; Idx++) {
++      StrCpyS (Rows[Idx], SFB_ADV_ROW_CHARS, Groups[Idx].Title);
+     }
+-    Chosen = SfbAdvChoose (L"Volumes", L"Pick a storage group.",
+-                           Rows, GroupCount, 0);
++
++    ChosenGrp = SfbAdvChooseRows (L"VOLUMES & EFI BROWSER",
++                                  L"Select storage group (FAT & read-only EXT4)",
++                                  L"[DISK]", Rows, GroupCount, 0);
+     FreePool (Rows);
+-    if (Chosen < 0) {
++    if (ChosenGrp < 0) {
+       FreePool (Labels);
+       return;
+     }
+ 
+-    /* Level two: that group's volumes. */
+     while (TRUE) {
+-      Count = 0;
+-      for (Index = 0; Index < VolCount; Index++) {
+-        if (VolGroups[Index] == Groups[Chosen].Key) {
++      UINTN       Count = 0;
++      UINTN       Member = 0;
++      EFI_HANDLE  TargetVol = NULL;
++      CHAR16      TargetLabel[SFB_ADV_ROW_CHARS];
++
++      for (Idx = 0; Idx < VolCount; Idx++) {
++        if (VolGroup[Idx] == Groups[ChosenGrp].Key) {
+           Count++;
+         }
+       }
+       if (Count == 0) {
+-        SfbReportStatus (L"No volumes in this group", EFI_NOT_FOUND);
+         break;
+       }
+ 
+@@ -1047,124 +732,36 @@ SfbRunVolumesMenu (VOID)
+       if (Rows == NULL) {
+         break;
+       }
+-      Member = 0;
+-      for (Index = 0; Index < VolCount; Index++) {
+-        if (VolGroups[Index] == Groups[Chosen].Key) {
+-          StrCpyS (Rows[Member], SFB_ADV_ROW_CHARS, Labels[Index]);
+-          Member++;
++      for (Idx = 0; Idx < VolCount; Idx++) {
++        if (VolGroup[Idx] == Groups[ChosenGrp].Key) {
++          StrCpyS (Rows[Member++], SFB_ADV_ROW_CHARS, Labels[Idx]);
+         }
+       }
+ 
+-      ChosenVol = SfbAdvChoose (Groups[Chosen].Title,
+-                                L"Pick a volume to browse.",
+-                                Rows, Count, 0);
++      ChosenVol = SfbAdvChooseRows (Groups[ChosenGrp].Title,
++                                    L"Select volume to browse files / run .efi",
++                                    L"[VOL]", Rows, Count, 0);
+       FreePool (Rows);
+       if (ChosenVol < 0) {
+-        break;   /* back to the group list */
++        break;
+       }
+ 
+       Member = 0;
+-      Volume = NULL;
+-      ChosenLabel[0] = L'\0';
+-      for (Index = 0; Index < VolCount; Index++) {
+-        if (VolGroups[Index] == Groups[Chosen].Key) {
++      for (Idx = 0; Idx < VolCount; Idx++) {
++        if (VolGroup[Idx] == Groups[ChosenGrp].Key) {
+           if ((INTN)Member == ChosenVol) {
+-            Volume = Volumes[Index];
+-            StrCpyS (ChosenLabel, SFB_ADV_ROW_CHARS, Labels[Index]);
++            TargetVol = Vols[Idx];
++            StrCpyS (TargetLabel, ARRAY_SIZE (TargetLabel), Labels[Idx]);
+             break;
+           }
+           Member++;
+         }
+       }
+-
+-      if (Volume != NULL &&
+-          SfbBrowseVolume (Volume, ChosenLabel, L"\\")) {
+-        /* The browser asked to unwind all the way out. */
+-        FreePool (Labels);
+-        SfbDebounceMenuExit ();
+-        return;
+-      }
+-      if (Volume == NULL) {
+-        break;
++      if (TargetVol != NULL) {
++        (VOID)SfbBrowseVolume (TargetVol, TargetLabel, L"\\");
+       }
+-      /* Media may have changed while browsing; rebuild this group's list. */
+     }
+-    /* Back to level one; groups are re-collected at the top of the loop. */
+-  }
+-}
+-STATIC
+-VOID
+-SfbRunMassStorageMenu (VOID)
+-{
+-  STATIC CONST CHAR16 Rows[3][SFB_ADV_ROW_CHARS] = {
+-    L"Export a partition >",
+-    L"Export a LUN >",
+-    L"Export Config Store >"
+-  };
+-  INTN Chosen;
+-
+-  SfbShowEnteringScreen (L"USB Mass Storage");
+ 
+-  while (TRUE) {
+-    Chosen = SfbAdvChoose (L"USB Mass Storage",
+-                           L"Expose device storage to the host over USB.",
+-                           Rows, 3, 0);
+-    if (Chosen < 0) {
+-      return;
+-    }
+-    if (Chosen == 0) {
+-      SfbAdvExportPartitionFlow ();
+-    } else if (Chosen == 1) {
+-      SfbAdvExportLunFlow ();
+-    } else {
+-      SfbAdvExportConfigFlow ();
+-    }
+-  }
+-}
+-
+-BOOLEAN
+-SfbRunAdvancedMenu (VOID)
+-{
+-  STATIC CONST CHAR16 Rows[5][SFB_ADV_ROW_CHARS] = {
+-    L"Enter Fastboot",
+-    L"USB Mass Storage >",
+-    L"Volumes >",
+-    L"Boot Entries Priority >",
+-    L"Boot Entries Management >"
+-  };
+-  CONST CHAR16 *LockHint =
+-    L"Device locked: only fastboot authorization is available here.";
+-  INTN Chosen;
+-  UINTN RowCount;
+-
+-  /* Locked mode exposes only the fastboot authorization interface; the rest
+-   * of the menu returns after a successful challenge response this boot. */
+-  RowCount = SfbSecurityLocked () ? 1 : ARRAY_SIZE (Rows);
+-
+-  SfbShowEnteringScreen (L"Advanced");
+-
+-  while (TRUE) {
+-    Chosen = SfbAdvChoose (L"Advanced",
+-                           RowCount == 1 ? LockHint : NULL,
+-                           Rows, RowCount, 0);
+-    switch (Chosen) {
+-    case 0:
+-      /* The caller announces fastboot mode and runs its loop. */
+-      return TRUE;
+-    case 1:
+-      SfbRunMassStorageMenu ();
+-      break;
+-    case 2:
+-      SfbRunVolumesMenu ();
+-      break;
+-    case 3:
+-      SfbRunPriorityMenu ();
+-      break;
+-    case 4:
+-      SfbRunManagementMenu ();
+-      break;
+-    default:
+-      return FALSE;
+-    }
++    FreePool (Labels);
+   }
+ }
+diff --git a/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/SuperFbBrowser.c b/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/SuperFbBrowser.c
+index 8152490..e34df87 100644
+--- a/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/SuperFbBrowser.c
++++ b/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/SuperFbBrowser.c
+@@ -1,51 +1,197 @@
+-/*
+- * Simple FAT32 file browser for the super-fastboot boot menu.
+- *
+- * Pick a volume, walk directories with the volume keys, and open an EFI
+- * application with power to boot it once or add it to the boot menu.
+- *
+- * Copyright (c) 2026, contributors to the canoe ABL tree.
+- * SPDX-License-Identifier: BSD-3-Clause
++/**
++ * @file SuperFbBrowser.c
++ * FAT/EXT4 volume directory browser and EFI application/driver launcher
++ * rendered via the unified GOP UI (UiGop).
+  */
+ 
+ #include "SuperFbMenu.h"
++#include "UiGop.h"
+ 
++#include <Guid/FileInfo.h>
+ #include <Library/BaseLib.h>
+ #include <Library/BaseMemoryLib.h>
+ #include <Library/DebugLib.h>
++#include <Library/DevicePathLib.h>
+ #include <Library/MemoryAllocationLib.h>
+ #include <Library/PrintLib.h>
++#include <Library/SfbMemFixup.h>
+ #include <Library/UefiBootServicesTableLib.h>
+-#include <Library/UefiLib.h>
+-#include <Guid/FileInfo.h>
++#include <Protocol/Security.h>
++#include <Protocol/Security2.h>
+ 
+-/* Keeps the translation unit legal when the feature is compiled out. */
+-CONST CHAR8 *gSfbBrowserModuleTag = "SuperFbBrowser";
+-
+-/* Longest single file name we will read out of a directory. */
+ #define SFB_DIR_NAME_CHARS  128
+ 
+ typedef struct {
+   CHAR16   Name[SFB_DIR_NAME_CHARS];
+   BOOLEAN  IsDir;
+-  /* The synthetic ".." row: leaves the directory, or the volume when at root. */
+   BOOLEAN  IsParent;
+ } SFB_DIR_ENTRY;
+ 
+-/* ---- path helpers ------------------------------------------------------- */
++/* ---- Temporary SecurityArch / Security2Arch save & restore -------------- */
++
++STATIC
++EFI_STATUS
++EFIAPI
++SfbAllowSec1 (
++  IN CONST EFI_SECURITY_ARCH_PROTOCOL  *This,
++  IN UINT32                             AuthenticationStatus,
++  IN CONST EFI_DEVICE_PATH_PROTOCOL    *File
++  )
++{
++  (VOID)This;
++  (VOID)AuthenticationStatus;
++  (VOID)File;
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++SfbAllowSec2 (
++  IN CONST EFI_SECURITY2_ARCH_PROTOCOL  *This,
++  IN CONST EFI_DEVICE_PATH_PROTOCOL     *DevicePath,
++  IN VOID                               *FileBuffer,
++  IN UINTN                              FileSize,
++  IN BOOLEAN                            BootPolicy
++  )
++{
++  (VOID)This;
++  (VOID)DevicePath;
++  (VOID)FileBuffer;
++  (VOID)FileSize;
++  (VOID)BootPolicy;
++  return EFI_SUCCESS;
++}
++
++/**
++ * Load an EFI image from (Volume, FullPath) with a real DevicePath (required
++ * by SM8975 CoreLoadImage), saving & restoring Security/Security2 hooks
++ * immediately so zero pointers into our image survive after exit.
++ */
++STATIC
++EFI_STATUS
++SfbLoadImageFromVolume (
++  IN  EFI_HANDLE    Volume,
++  IN  CONST CHAR16  *FullPath,
++  OUT EFI_HANDLE    *OutImageHandle
++  )
++{
++  EFI_STATUS                             Status;
++  EFI_DEVICE_PATH_PROTOCOL               *Dp;
++  EFI_SECURITY_ARCH_PROTOCOL             *Sec1 = NULL;
++  EFI_SECURITY2_ARCH_PROTOCOL            *Sec2 = NULL;
++  EFI_SECURITY_FILE_AUTHENTICATION_STATE OrigSec1 = NULL;
++  EFI_SECURITY2_FILE_AUTHENTICATION      OrigSec2 = NULL;
++
++  *OutImageHandle = NULL;
++  if (Volume == NULL || FullPath == NULL || FullPath[0] == L'\0') {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  Dp = FileDevicePath (Volume, FullPath);
++  if (Dp == NULL) {
++    return EFI_OUT_OF_RESOURCES;
++  }
++
++  if (!EFI_ERROR (gBS->LocateProtocol (&gEfiSecurityArchProtocolGuid, NULL,
++                                       (VOID **)&Sec1)) && Sec1 != NULL) {
++    OrigSec1 = Sec1->FileAuthenticationState;
++    Sec1->FileAuthenticationState = SfbAllowSec1;
++  }
++  if (!EFI_ERROR (gBS->LocateProtocol (&gEfiSecurity2ArchProtocolGuid, NULL,
++                                       (VOID **)&Sec2)) && Sec2 != NULL) {
++    OrigSec2 = Sec2->FileAuthentication;
++    Sec2->FileAuthentication = SfbAllowSec2;
++  }
++
++  Status = gBS->LoadImage (FALSE, gImageHandle, Dp, NULL, 0, OutImageHandle);
++
++  /* Always restore original security handlers immediately */
++  if (Sec2 != NULL && OrigSec2 != NULL) {
++    Sec2->FileAuthentication = OrigSec2;
++  }
++  if (Sec1 != NULL && OrigSec1 != NULL) {
++    Sec1->FileAuthenticationState = OrigSec1;
++  }
++
++  FreePool (Dp);
++  return Status;
++}
++
++EFI_STATUS
++SfbLoadDriverFile (
++  IN EFI_HANDLE    Volume,
++  IN CONST CHAR16  *FullPath
++  )
++{
++  EFI_STATUS  Status;
++  EFI_HANDLE  Handle = NULL;
++
++  Status = SfbLoadImageFromVolume (Volume, FullPath, &Handle);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  Status = gBS->StartImage (Handle, NULL, NULL);
++  if (EFI_ERROR (Status)) {
++    (VOID)gBS->UnloadImage (Handle);
++  }
++  return Status;
++}
++
++EFI_STATUS
++SfbLaunchEfiFile (
++  IN EFI_HANDLE    Volume,
++  IN CONST CHAR16  *FullPath,
++  IN CONST CHAR16  *DisplayName OPTIONAL
++  )
++{
++  EFI_STATUS    Status;
++  EFI_HANDLE    Handle = NULL;
++  CHAR16        *ExitData = NULL;
++  UINTN         ExitDataSize = 0;
++  CONST CHAR16  *Lines[1];
++
++  /* Ensure UEFI 2.10 memory attributes + TZ DDR map are active for EFI-stub
++   * kernels and third-party UEFI payloads. */
++  (VOID)SfbMemFixupInstall ();
++  (VOID)SfbMemFixupLoadConfig ();
++
++  Lines[0] = (DisplayName != NULL) ? DisplayName : FullPath;
++  UiDrawStatusScreen (UiAccentCyan, L"BOOTING EFI IMAGE", FullPath,
++                      Lines, 1, L"LOADING...");
++
++  Status = SfbLoadImageFromVolume (Volume, FullPath, &Handle);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  Status = gBS->StartImage (Handle, &ExitDataSize, &ExitData);
++  (VOID)gBS->UnloadImage (Handle);
++  if (ExitData != NULL) {
++    FreePool (ExitData);
++  }
++  return Status;
++}
++
++/* ---- Path & directory helpers ------------------------------------------- */
+ 
+ STATIC
+ BOOLEAN
+-SfbIsRootPath (IN CONST CHAR16 *Path)
++SfbIsRootPath (
++  IN CONST CHAR16  *Path
++  )
+ {
+   return (BOOLEAN)(Path[0] == L'\\' && Path[1] == L'\0');
+ }
+ 
+ STATIC
+ VOID
+-SfbJoinPath (IN OUT CHAR16   *Path,
+-             IN UINTN        PathChars,
+-             IN CONST CHAR16 *Name)
++SfbJoinPath (
++  IN OUT CHAR16    *Path,
++  IN UINTN         PathChars,
++  IN CONST CHAR16  *Name
++  )
+ {
+   if (!SfbIsRootPath (Path)) {
+     StrnCatS (Path, PathChars, L"\\", PathChars - StrLen (Path) - 1);
+@@ -55,54 +201,53 @@ SfbJoinPath (IN OUT CHAR16   *Path,
+ 
+ STATIC
+ VOID
+-SfbParentPath (IN OUT CHAR16 *Path)
++SfbParentPath (
++  IN OUT CHAR16  *Path
++  )
+ {
+-  UINTN  Index;
++  UINTN  Idx;
+ 
+   if (SfbIsRootPath (Path)) {
+     return;
+   }
+-
+-  for (Index = StrLen (Path); Index > 0; Index--) {
+-    if (Path[Index - 1] == L'\\') {
++  for (Idx = StrLen (Path); Idx > 0; Idx--) {
++    if (Path[Idx - 1] == L'\\') {
+       break;
+     }
+   }
+-
+-  /* Index now sits just past the separator that starts the last component. */
+-  if (Index <= 1) {
++  if (Idx <= 1) {
+     Path[0] = L'\\';
+     Path[1] = L'\0';
+   } else {
+-    Path[Index - 1] = L'\0';
++    Path[Idx - 1] = L'\0';
+   }
+ }
+ 
+ STATIC
+ BOOLEAN
+-SfbIsEfiFile (IN CONST CHAR16 *Name)
++SfbIsEfiFile (
++  IN CONST CHAR16  *Name
++  )
+ {
+-  UINTN         Length = StrLen (Name);
++  UINTN         Len = StrLen (Name);
+   CONST CHAR16  *Ext;
+ 
+-  if (Length < 5) {
++  if (Len < 5) {
+     return FALSE;
+   }
+-
+-  Ext = Name + Length - 4;
+-
++  Ext = Name + Len - 4;
+   return (BOOLEAN)(Ext[0] == L'.' &&
+                    (Ext[1] == L'e' || Ext[1] == L'E') &&
+                    (Ext[2] == L'f' || Ext[2] == L'F') &&
+                    (Ext[3] == L'i' || Ext[3] == L'I'));
+ }
+ 
+-/* ---- directory listing -------------------------------------------------- */
+-
+-/* Parent row first, then directories, then files, each alphabetically. */
+ STATIC
+ INTN
+-SfbCompareDirEntries (IN CONST SFB_DIR_ENTRY *A, IN CONST SFB_DIR_ENTRY *B)
++SfbCompareDirEntries (
++  IN CONST SFB_DIR_ENTRY  *A,
++  IN CONST SFB_DIR_ENTRY  *B
++  )
+ {
+   UINTN  RankA = A->IsParent ? 0 : (A->IsDir ? 1 : 2);
+   UINTN  RankB = B->IsParent ? 0 : (B->IsDir ? 1 : 2);
+@@ -110,60 +255,53 @@ SfbCompareDirEntries (IN CONST SFB_DIR_ENTRY *A, IN CONST SFB_DIR_ENTRY *B)
+   if (RankA != RankB) {
+     return (RankA < RankB) ? -1 : 1;
+   }
+-
+   return StrCmp (A->Name, B->Name);
+ }
+ 
+ STATIC
+ VOID
+-SfbSortDirEntries (IN OUT SFB_DIR_ENTRY *List, IN UINTN Count)
++SfbSortDirEntries (
++  IN OUT SFB_DIR_ENTRY  *List,
++  IN UINTN              Count
++  )
+ {
+-  UINTN          Index;
++  UINTN          Idx;
+   UINTN          Probe;
+   SFB_DIR_ENTRY  Pending;
+ 
+-  for (Index = 1; Index < Count; Index++) {
+-    CopyMem (&Pending, &List[Index], sizeof (Pending));
+-
+-    for (Probe = Index;
++  for (Idx = 1; Idx < Count; Idx++) {
++    CopyMem (&Pending, &List[Idx], sizeof (Pending));
++    for (Probe = Idx;
+          Probe > 0 && SfbCompareDirEntries (&List[Probe - 1], &Pending) > 0;
+          Probe--) {
+       CopyMem (&List[Probe], &List[Probe - 1], sizeof (Pending));
+     }
+-
+     CopyMem (&List[Probe], &Pending, sizeof (Pending));
+   }
+ }
+ 
+-/*
+- * Fill List with the contents of Dir, preceded by a synthetic ".." row.
+- * Truncated is set when the directory holds more than SFB_MAX_DIR_ENTRIES
+- * items, so the caller can say so rather than silently hiding them.
+- */
+ STATIC
+ EFI_STATUS
+-SfbReadDirectory (IN EFI_FILE_PROTOCOL  *Dir,
+-                  OUT SFB_DIR_ENTRY     *List,
+-                  IN UINTN              Max,
+-                  OUT UINTN             *Count,
+-                  OUT BOOLEAN           *Truncated)
++SfbReadDirectory (
++  IN  EFI_FILE_PROTOCOL  *Dir,
++  OUT SFB_DIR_ENTRY      *List,
++  IN  UINTN              Max,
++  OUT UINTN              *Count
++  )
+ {
+   EFI_STATUS     Status;
+   EFI_FILE_INFO  *Info;
+   UINTN          InfoSize;
+-  UINTN          BufferSize;
++  UINTN          BufSize;
+ 
+   *Count = 0;
+-  *Truncated = FALSE;
+-
+   if (Max == 0) {
+     return EFI_INVALID_PARAMETER;
+   }
+ 
+-  /* The ".." row always exists: at the root it backs out to the volume list. */
+   ZeroMem (&List[0], sizeof (List[0]));
+   StrCpyS (List[0].Name, SFB_DIR_NAME_CHARS, L"..");
+-  List[0].IsDir = TRUE;
++  List[0].IsDir    = TRUE;
+   List[0].IsParent = TRUE;
+   *Count = 1;
+ 
+@@ -180,266 +318,155 @@ SfbReadDirectory (IN EFI_FILE_PROTOCOL  *Dir,
+   }
+ 
+   while (TRUE) {
+-    BufferSize = InfoSize;
+-    Status = Dir->Read (Dir, &BufferSize, Info);
+-
++    BufSize = InfoSize;
++    Status = Dir->Read (Dir, &BufSize, Info);
+     if (Status == EFI_BUFFER_TOO_SMALL) {
+-      /* A name longer than we budgeted for; grow once and retry this entry. */
+-      EFI_FILE_INFO  *Bigger = AllocateZeroPool (BufferSize);
+-
++      EFI_FILE_INFO  *Bigger = AllocateZeroPool (BufSize);
+       if (Bigger == NULL) {
+         Status = EFI_OUT_OF_RESOURCES;
+         break;
+       }
+       FreePool (Info);
+-      Info = Bigger;
+-      InfoSize = BufferSize;
++      Info     = Bigger;
++      InfoSize = BufSize;
+       continue;
+     }
+-
+-    if (EFI_ERROR (Status)) {
+-      break;
+-    }
+-
+-    /* A zero-length read marks the end of the directory. */
+-    if (BufferSize == 0) {
+-      Status = EFI_SUCCESS;
++    if (EFI_ERROR (Status) || BufSize == 0) {
++      if (BufSize == 0) {
++        Status = EFI_SUCCESS;
++      }
+       break;
+     }
+-
+-    /* We supply our own parent row and have no use for ".". */
+     if (StrCmp (Info->FileName, L".") == 0 ||
+         StrCmp (Info->FileName, L"..") == 0) {
+       continue;
+     }
+-
+     if (*Count >= Max) {
+-      *Truncated = TRUE;
+       Status = EFI_SUCCESS;
+       break;
+     }
+-
+-    ZeroMem (&List[*Count], sizeof (List[0]));
++    ZeroMem (&List[*Count], sizeof (List[*Count]));
+     StrnCpyS (List[*Count].Name, SFB_DIR_NAME_CHARS, Info->FileName,
+               SFB_DIR_NAME_CHARS - 1);
+-    List[*Count].IsDir =
+-      (BOOLEAN)((Info->Attribute & EFI_FILE_DIRECTORY) != 0);
++    List[*Count].IsDir = (BOOLEAN)((Info->Attribute & EFI_FILE_DIRECTORY) != 0);
+     (*Count)++;
+   }
+ 
+   FreePool (Info);
+-
+-  SfbSortDirEntries (List, *Count);
+-
++  if (!EFI_ERROR (Status) && *Count > 2) {
++    SfbSortDirEntries (List, *Count);
++  }
+   return Status;
+ }
+ 
+ STATIC
+ EFI_STATUS
+-SfbOpenDirectory (IN EFI_HANDLE          Volume,
+-                  IN CONST CHAR16        *Path,
+-                  OUT EFI_FILE_PROTOCOL  **Root,
+-                  OUT EFI_FILE_PROTOCOL  **Dir)
++SfbOpenDirectory (
++  IN  EFI_HANDLE          Volume,
++  IN  CONST CHAR16        *Path,
++  OUT EFI_FILE_PROTOCOL  **Root,
++  OUT EFI_FILE_PROTOCOL  **Dir
++  )
+ {
+   EFI_STATUS  Status;
+ 
+   *Root = NULL;
+-  *Dir = NULL;
+-
++  *Dir  = NULL;
+   Status = SfbOpenVolumeRoot (Volume, Root);
+   if (EFI_ERROR (Status)) {
+     return Status;
+   }
+-
+   if (SfbIsRootPath (Path)) {
+     *Dir = *Root;
+     return EFI_SUCCESS;
+   }
+-
+   Status = (*Root)->Open (*Root, Dir, (CHAR16 *)Path, EFI_FILE_MODE_READ, 0);
+   if (EFI_ERROR (Status)) {
+     (*Root)->Close (*Root);
+     *Root = NULL;
+-    *Dir = NULL;
++    *Dir  = NULL;
+   }
+-
+   return Status;
+ }
+ 
+-/* ---- action menu for a chosen EFI application --------------------------- */
+-
+-/*
+- * A UEFI driver is loaded, not booted: it installs protocols and returns rather
+- * than taking over the machine. Offer just that. Never unwinds to the boot menu
+- * (a driver is not a boot entry), so this always returns FALSE.
+- */
+-STATIC
+-BOOLEAN
+-SfbDriverActionMenu (IN EFI_HANDLE   Volume,
+-                     IN CONST CHAR16 *FullPath)
+-{
+-  STATIC CONST CHAR16  *Actions[] = {
+-    L"Load",
+-    L"Back"
+-  };
+-
+-  UINTN  Cursor = 0;
+-
+-  while (TRUE) {
+-    UINTN       Index;
+-    SFB_KEY     Key;
+-    EFI_STATUS  Status;
+-
+-    SfbBeginScreen (L"EFI Driver", FullPath);
+-
+-    for (Index = 0; Index < ARRAY_SIZE (Actions); Index++) {
+-      SfbDrawRow ((BOOLEAN)(Index == Cursor), L" ", Actions[Index]);
+-    }
+-
+-    SfbEndScreen (L"Vol Up/Down: move   Power: select");
+-
+-    Key = SfbWaitForKey (0);
+-    if (Key == SfbKeyUp || Key == SfbKeyDown) {
+-      SfbMoveCursor (&Cursor, ARRAY_SIZE (Actions), Key);
+-      continue;
+-    }
+-
+-    if (Cursor == 0) {
+-      /* Load: start the driver, then connect controllers so it binds. */
+-      Status = SfbLoadDriver (Volume, FullPath);
+-      if (!EFI_ERROR (Status)) {
+-        SfbConnectAll ();
+-      }
+-      SfbReportStatus (EFI_ERROR (Status) ? L"Driver load failed"
+-                                          : L"Driver loaded", Status);
+-      continue;
+-    }
+-
+-    return FALSE;
+-  }
+-}
+-
+-/*
+- * Offer what can be done with one .efi. Returns TRUE when the browser should
+- * unwind all the way back to the boot menu, which is what adding an entry does
+- * so the user immediately sees it listed.
+- */
+ STATIC
+-BOOLEAN
+-SfbEfiActionMenu (IN EFI_HANDLE   Volume,
+-                  IN CONST CHAR16 *FullPath,
+-                  IN CONST CHAR16 *Name)
++VOID
++SfbEfiFileAction (
++  IN EFI_HANDLE    Volume,
++  IN CONST CHAR16  *FullPath,
++  IN CONST CHAR16  *Name
++  )
+ {
+-  STATIC CONST CHAR16  *Actions[] = {
+-    L"Boot",
+-    L"Add to BootMenu",
+-    L"Back"
+-  };
+-
+-  EFI_STATUS         Status;
+-  SFB_BOOT_ENTRY     Entry;
+-  UINTN              Cursor = 0;
+-  BOOLEAN            IsDriver = FALSE;
+   EFI_FILE_PROTOCOL  *Root = NULL;
++  BOOLEAN            IsDriver = FALSE;
++  UI_MENU_ITEM       Action[1];
++  INTN               Chosen;
++  EFI_STATUS         Status;
+ 
+-  /* A driver image gets its own Load/Back menu rather than the boot actions. */
+   if (!EFI_ERROR (SfbOpenVolumeRoot (Volume, &Root)) && Root != NULL) {
+     IsDriver = SfbIsEfiDriverFile (Root, FullPath);
+     Root->Close (Root);
+   }
+-  if (IsDriver) {
+-    return SfbDriverActionMenu (Volume, FullPath);
+-  }
+ 
+-  Status = SfbMakeFileEntry (Volume, FullPath, Name, &Entry);
+-  if (EFI_ERROR (Status)) {
+-    SfbReportStatus (L"Cannot address that file", Status);
+-    return FALSE;
++  Action[0].Tag   = IsDriver ? L"[DRV]" : L"[RUN]";
++  Action[0].Label = IsDriver ? L"Load UEFI Driver" : L"Boot EFI Application";
++
++  Chosen = UiRunChoiceMenu (
++             IsDriver ? L"EFI DRIVER" : L"EFI APPLICATION",
++             FullPath,
++             Action,
++             1,
++             0,
++             TRUE
++             );
++  if (Chosen != 0) {
++    return;
+   }
+ 
+-  while (TRUE) {
+-    UINTN    Index;
+-    SFB_KEY  Key;
+-
+-    SfbBeginScreen (L"EFI Application", FullPath);
+-
+-    for (Index = 0; Index < ARRAY_SIZE (Actions); Index++) {
+-      SfbDrawRow ((BOOLEAN)(Index == Cursor), L" ", Actions[Index]);
+-    }
+-
+-    SfbEndScreen (L"Vol Up/Down: move   Power: select");
+-
+-    Key = SfbWaitForKey (0);
+-    if (Key == SfbKeyUp || Key == SfbKeyDown) {
+-      SfbMoveCursor (&Cursor, ARRAY_SIZE (Actions), Key);
+-      continue;
+-    }
+-
+-    if (Cursor == 0) {
+-      /* Menu-driven launch, so clear the screen for the "Booting" banner. */
+-      Status = SfbLaunchEntry (&Entry, TRUE, NULL);
+-      if (EFI_ERROR (Status)) {
+-        SfbReportStatus (L"Boot failed", Status);
+-      }
+-      continue;
+-    }
+-
+-    if (Cursor == 1) {
+-      SFB_ENTRY_LIST  *List = SfbEntries ();
+-
+-      /* Appended at the end of the boot order and stored straight away. */
+-      if (List == NULL || !SfbEntryListAppend (List, &Entry)) {
+-        SfbReportStatus (L"Already listed or list full", EFI_ALREADY_STARTED);
+-        return FALSE;
+-      }
+-      Status = SfbWriteStoredEntries (List);
+-      SfbReportStatus (EFI_ERROR (Status) ? L"Added, but could not be stored"
+-                                          : L"Added to boot menu",
+-                       Status);
+-      return TRUE;
++  if (IsDriver) {
++    Status = SfbLoadDriverFile (Volume, FullPath);
++    if (!EFI_ERROR (Status)) {
++      SfbConnectAll ();
+     }
+-
+-    if (Entry.DevicePath != NULL) {
+-      FreePool (Entry.DevicePath);
++    UiShowNotice (EFI_ERROR (Status) ? L"DRIVER LOAD FAILED" : L"DRIVER LOADED",
++                  FullPath, Status, TRUE);
++  } else {
++    Status = SfbLaunchEfiFile (Volume, FullPath, Name);
++    if (EFI_ERROR (Status)) {
++      UiShowNotice (L"EFI LAUNCH FAILED", FullPath, Status, TRUE);
+     }
+-    return FALSE;
+   }
+ }
+ 
+-/* ---- directory navigation ----------------------------------------------- */
+-
+-/*
+- * Returns TRUE when the browser should unwind back to the boot menu. Public:
+- * the Advanced volume browser opens individual volumes through it.
+- */
+ BOOLEAN
+-SfbBrowseVolume (IN EFI_HANDLE   Volume,
+-                 IN CONST CHAR16 *VolumeLabel,
+-                 IN CONST CHAR16 *BrowseRoot)
++SfbBrowseVolume (
++  IN EFI_HANDLE    Volume,
++  IN CONST CHAR16  *VolumeLabel,
++  IN CONST CHAR16  *BrowseRoot
++  )
+ {
+   CHAR16         Path[SFB_PATH_CHARS];
+   SFB_DIR_ENTRY  *List;
++  UI_MENU_ITEM   *Items;
+   UINTN          Count = 0;
+   UINTN          Cursor = 0;
+-  BOOLEAN        Truncated = FALSE;
+   BOOLEAN        Reload = TRUE;
+ 
+-  List = AllocateZeroPool (SFB_MAX_DIR_ENTRIES * sizeof (*List));
+-  if (List == NULL) {
+-    SfbReportStatus (L"Out of memory", EFI_OUT_OF_RESOURCES);
++  List  = AllocateZeroPool (SFB_MAX_DIR_ENTRIES * sizeof (*List));
++  Items = AllocateZeroPool (SFB_MAX_DIR_ENTRIES * sizeof (*Items));
++  if (List == NULL || Items == NULL) {
++    if (List != NULL) FreePool (List);
++    if (Items != NULL) FreePool (Items);
++    UiShowNotice (L"OUT OF MEMORY", NULL, EFI_OUT_OF_RESOURCES, TRUE);
+     return FALSE;
+   }
+ 
+-  /* Start at the browse root. It is also the floor: ".." there backs out to
+-   * the volume list rather than climbing above it. */
+   StrCpyS (Path, SFB_PATH_CHARS, BrowseRoot);
+ 
+   while (TRUE) {
+-    UINTN                Start;
+-    UINTN                Last;
+-    UINTN                Index;
+-    SFB_KEY              Key;
+-    CONST SFB_DIR_ENTRY  *Selected;
++    UINTN                Idx;
++    INTN                 Chosen;
++    CONST SFB_DIR_ENTRY  *Sel;
+     CHAR16               FullPath[SFB_PATH_CHARS];
+ 
+     if (Reload) {
+@@ -449,8 +476,7 @@ SfbBrowseVolume (IN EFI_HANDLE   Volume,
+ 
+       Status = SfbOpenDirectory (Volume, Path, &Root, &Dir);
+       if (!EFI_ERROR (Status)) {
+-        Status = SfbReadDirectory (Dir, List, SFB_MAX_DIR_ENTRIES,
+-                                   &Count, &Truncated);
++        Status = SfbReadDirectory (Dir, List, SFB_MAX_DIR_ENTRIES, &Count);
+         if (Dir != Root) {
+           Dir->Close (Dir);
+         }
+@@ -458,224 +484,63 @@ SfbBrowseVolume (IN EFI_HANDLE   Volume,
+       }
+ 
+       if (EFI_ERROR (Status)) {
+-        SfbReportStatus (L"Cannot read directory", Status);
++        UiShowNotice (L"CANNOT READ DIRECTORY", Path, Status, TRUE);
+         if (StrCmp (Path, BrowseRoot) == 0) {
+-          /* The browse root itself is unusable; give up on this volume. */
+           break;
+         }
+         SfbParentPath (Path);
+         continue;
+       }
+ 
+-      Cursor = 0;
+-      Reload = FALSE;
+-    }
+-
+-    SfbBeginScreen (VolumeLabel, Path);
+-
+-    Start = SfbWindowStart (Cursor, Count, SFB_VISIBLE_ROWS);
+-    Last = Start + SFB_VISIBLE_ROWS;
+-    if (Last > Count) {
+-      Last = Count;
+-    }
+-
+-    for (Index = Start; Index < Last; Index++) {
+-      CONST CHAR16  *Marker;
+-
+-      if (List[Index].IsDir) {
+-        Marker = L"[D]";
+-      } else if (SfbIsEfiFile (List[Index].Name)) {
+-        Marker = L"[E]";
+-      } else {
+-        Marker = L"   ";
++      for (Idx = 0; Idx < Count; Idx++) {
++        Items[Idx].Label = List[Idx].Name;
++        if (List[Idx].IsParent) {
++          Items[Idx].Tag = L"[<]";
++        } else if (List[Idx].IsDir) {
++          Items[Idx].Tag = L"[D]";
++        } else if (SfbIsEfiFile (List[Idx].Name)) {
++          Items[Idx].Tag = L"[E]";
++        } else {
++          Items[Idx].Tag = L"   ";
++        }
+       }
+ 
+-      SfbDrawRow ((BOOLEAN)(Index == Cursor), Marker, List[Index].Name);
+-    }
+-
+-    if (Last < Count) {
+-      Print (L"    ... %u more\r\n", (UINT32)(Count - Last));
+-    }
+-    if (Truncated) {
+-      Print (L"    (directory has more than %u entries; rest not shown)\r\n",
+-             (UINT32)SFB_MAX_DIR_ENTRIES);
+-    }
+-
+-    SfbEndScreen (L"Vol Up/Down: move   Power: open");
+-
+-    Key = SfbWaitForKey (0);
+-    if (Key == SfbKeyUp || Key == SfbKeyDown) {
+-      SfbMoveCursor (&Cursor, Count, Key);
+-      continue;
++      Cursor = 0;
++      Reload = FALSE;
+     }
+ 
+-    if (Count == 0) {
+-      continue;
++    Chosen = UiRunChoiceMenu (VolumeLabel, Path, Items, Count, Cursor, FALSE);
++    if (Chosen < 0 || (UINTN)Chosen >= Count) {
++      break;
+     }
++    Cursor = (UINTN)Chosen;
++    Sel = &List[Cursor];
+ 
+-    Selected = &List[Cursor];
+-
+-    if (Selected->IsParent) {
++    if (Sel->IsParent) {
+       if (StrCmp (Path, BrowseRoot) == 0) {
+-        /* Already at the browse root: back out to the volume list. */
+         break;
+       }
+       SfbParentPath (Path);
+       Reload = TRUE;
+       continue;
+     }
+-
+-    if (Selected->IsDir) {
+-      SfbJoinPath (Path, SFB_PATH_CHARS, Selected->Name);
++    if (Sel->IsDir) {
++      SfbJoinPath (Path, SFB_PATH_CHARS, Sel->Name);
+       Reload = TRUE;
+       continue;
+     }
+-
+-    if (!SfbIsEfiFile (Selected->Name)) {
+-      SfbReportStatus (L"Not an EFI application", EFI_UNSUPPORTED);
++    if (!SfbIsEfiFile (Sel->Name)) {
++      UiShowNotice (L"NOT AN EFI IMAGE", Sel->Name, EFI_UNSUPPORTED, TRUE);
+       continue;
+     }
+ 
+     StrCpyS (FullPath, SFB_PATH_CHARS, Path);
+-    SfbJoinPath (FullPath, SFB_PATH_CHARS, Selected->Name);
+-
+-    if (SfbEfiActionMenu (Volume, FullPath, Selected->Name)) {
+-      FreePool (List);
+-      return TRUE;
+-    }
+-
+-    /* A temporary boot may have changed the volume underneath us. */
++    SfbJoinPath (FullPath, SFB_PATH_CHARS, Sel->Name);
++    SfbEfiFileAction (Volume, FullPath, Sel->Name);
+     Reload = TRUE;
+   }
+ 
++  FreePool (Items);
+   FreePool (List);
+-
+   return FALSE;
+ }
+-
+-/* ---- volume selection --------------------------------------------------- */
+-
+-typedef struct {
+-  CHAR16  Label[SFB_DESC_CHARS];
+-} SFB_VOLUME_ROW;
+-
+-VOID
+-SfbRunFileBrowser (VOID)
+-{
+-  EFI_STATUS      Status;
+-  EFI_HANDLE      *Volumes = NULL;
+-  UINTN           VolumeCount = 0;
+-  SFB_VOLUME_ROW  *Rows = NULL;
+-  UINTN           RowCount;
+-  UINTN           Cursor = 0;
+-  UINTN           Index;
+-
+-  SfbShowEnteringScreen (L"File Browser");
+-
+-  /* Media may have been inserted since the loader started. */
+-  SfbStartFatStack ();
+-
+-  /*
+-   * The browser lists the UFS partition table plus the config container -
+-   * SfbLocateVolumes () IS the volume list. Firmware volumes, USB media and
+-   * other non-UFS disks are never part of it. Browsing always starts at the
+-   * volume's own root.
+-   */
+-  Status = SfbLocateVolumes (&Volumes, &VolumeCount);
+-  if (EFI_ERROR (Status) || Volumes == NULL || VolumeCount == 0) {
+-    SfbReportStatus (L"No file system volumes found",
+-                     EFI_ERROR (Status) ? Status : EFI_NOT_FOUND);
+-    if (Volumes != NULL) {
+-      FreePool (Volumes);
+-    }
+-    return;
+-  }
+-
+-  Rows = AllocateZeroPool (VolumeCount * sizeof (*Rows));
+-  if (Rows == NULL) {
+-    SfbReportStatus (L"Out of memory", EFI_OUT_OF_RESOURCES);
+-    FreePool (Volumes);
+-    return;
+-  }
+-
+-  for (Index = 0; Index < VolumeCount; Index++) {
+-    EFI_FILE_PROTOCOL  *Root = NULL;
+-    CHAR16             Label[SFB_DESC_CHARS];
+-
+-    Label[0] = L'\0';
+-    if (!EFI_ERROR (SfbOpenVolumeRoot (Volumes[Index], &Root)) &&
+-        Root != NULL) {
+-      SfbGetVolumeLabel (Root, Label, SFB_DESC_CHARS);
+-      Root->Close (Root);
+-    }
+-
+-    /* Tag the ext4 persist volume so it is told apart from FAT32 media. */
+-    if (SfbIsExt4Volume (Volumes[Index])) {
+-      if (Label[0] != L'\0') {
+-        StrnCatS (Label, SFB_DESC_CHARS, L" (ext4)",
+-                  SFB_DESC_CHARS - StrLen (Label) - 1);
+-      } else {
+-        StrCpyS (Label, SFB_DESC_CHARS, L"ext4");
+-      }
+-    }
+-
+-    if (Label[0] == L'\0') {
+-      UnicodeSPrint (Rows[Index].Label, sizeof (Rows[Index].Label),
+-                     L"Volume %u", (UINT32)Index);
+-    } else {
+-      UnicodeSPrint (Rows[Index].Label, sizeof (Rows[Index].Label),
+-                     L"Volume %u: %s", (UINT32)Index, Label);
+-    }
+-  }
+-
+-  /* One extra row for "Back". */
+-  RowCount = VolumeCount + 1;
+-
+-  while (TRUE) {
+-    UINTN    Start;
+-    UINTN    Last;
+-    SFB_KEY  Key;
+-
+-    SfbBeginScreen (L"EFI Program Selector", L"Choose a volume to browse.");
+-
+-    Start = SfbWindowStart (Cursor, RowCount, SFB_VISIBLE_ROWS);
+-    Last = Start + SFB_VISIBLE_ROWS;
+-    if (Last > RowCount) {
+-      Last = RowCount;
+-    }
+-
+-    for (Index = Start; Index < Last; Index++) {
+-      if (Index == VolumeCount) {
+-        SfbDrawRow ((BOOLEAN)(Index == Cursor), L" ", L"Back");
+-      } else {
+-        SfbDrawRow ((BOOLEAN)(Index == Cursor), L"[V]", Rows[Index].Label);
+-      }
+-    }
+-
+-    if (Last < RowCount) {
+-      Print (L"    ... %u more\r\n", (UINT32)(RowCount - Last));
+-    }
+-
+-    SfbEndScreen (L"Vol Up/Down: move   Power: select");
+-
+-    Key = SfbWaitForKey (0);
+-    if (Key == SfbKeyUp || Key == SfbKeyDown) {
+-      SfbMoveCursor (&Cursor, RowCount, Key);
+-      continue;
+-    }
+-
+-    if (Cursor == VolumeCount) {
+-      SfbDebounceMenuExit ();
+-      break;
+-    }
+-
+-    /* Every volume is browsed from its own root, FAT and ext4 alike. */
+-    if (SfbBrowseVolume (Volumes[Cursor], Rows[Cursor].Label, L"\\")) {
+-      break;
+-    }
+-  }
+-
+-  FreePool (Rows);
+-  FreePool (Volumes);
+-}
+-
+diff --git a/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/SuperFbFat.c b/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/SuperFbFat.c
+index e704a21..b90e1a8 100644
+--- a/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/SuperFbFat.c
++++ b/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/SuperFbFat.c
+@@ -18,7 +18,6 @@
+ #include <Library/DebugLib.h>
+ #include <Library/MemoryAllocationLib.h>
+ #include <Library/PartitionTableUpdate.h>
+-#include <Library/SfbConfigStore.h>
+ #include <Library/UefiBootServicesTableLib.h>
+ #include <Library/UefiLib.h>
+ #include <Library/DevicePathLib.h>
+@@ -63,7 +62,9 @@ STATIC EFI_GUID mSfbDriverTagGuid = {
+   { 0x9c, 0x6d, 0x3e, 0x08, 0xb7, 0x52, 0xd1, 0x64 }
+ };
+ 
+-STATIC BOOLEAN mSfbFatStackStarted = FALSE;
++STATIC BOOLEAN    mSfbFatStackStarted = FALSE;
++STATIC EFI_HANDLE mSfbDiskIoHandle    = NULL;
++STATIC EFI_HANDLE mSfbExt4Handle      = NULL;
+ 
+ STATIC
+ EFI_STATUS
+@@ -151,6 +152,7 @@ SfbStartFatStack (VOID)
+     DEBUG ((EFI_D_ERROR, "SFB: Disk I/O driver init failed: %r\n", Status));
+     return Status;
+   }
++  mSfbDiskIoHandle = DiskIoHandle;
+ 
+   /*
+    * The read-only EXT4 driver mounts ext4 partitions so they can be scanned
+@@ -166,6 +168,8 @@ SfbStartFatStack (VOID)
+     Status = Ext4EntryPoint (FatHandle, gST);
+     if (EFI_ERROR (Status)) {
+       DEBUG ((EFI_D_ERROR, "SFB: Ext4 driver init failed: %r\n", Status));
++    } else {
++      mSfbExt4Handle = FatHandle;
+     }
+   }
+ 
+@@ -176,6 +180,61 @@ SfbStartFatStack (VOID)
+   return EFI_SUCCESS;
+ }
+ 
++STATIC
++VOID
++SfbTeardownDriverHandle (
++  IN OUT EFI_HANDLE  *DrvHandle
++  )
++{
++  EFI_STATUS  Status;
++  EFI_GUID    **GuidList = NULL;
++  UINTN       GuidCount = 0;
++  UINTN       Idx;
++  EFI_HANDLE  *All = NULL;
++  UINTN       AllCount = 0;
++
++  if (DrvHandle == NULL || *DrvHandle == NULL) {
++    return;
++  }
++
++  /* Disconnect every controller bound by this embedded driver */
++  if (!EFI_ERROR (gBS->LocateHandleBuffer (AllHandles, NULL, NULL,
++                                           &AllCount, &All)) && All != NULL) {
++    for (Idx = 0; Idx < AllCount; Idx++) {
++      (VOID)gBS->DisconnectController (All[Idx], *DrvHandle, NULL);
++    }
++    FreePool (All);
++  }
++
++  /* Uninstall all protocols on our private driver handle so no function
++   * pointers into our image survive after unload. */
++  Status = gBS->ProtocolsPerHandle (*DrvHandle, &GuidList, &GuidCount);
++  if (!EFI_ERROR (Status) && GuidList != NULL) {
++    for (Idx = 0; Idx < GuidCount; Idx++) {
++      VOID  *Interface = NULL;
++      if (!EFI_ERROR (gBS->HandleProtocol (*DrvHandle, GuidList[Idx], &Interface))) {
++        (VOID)gBS->UninstallProtocolInterface (*DrvHandle, GuidList[Idx], Interface);
++      }
++    }
++    FreePool (GuidList);
++  }
++
++  *DrvHandle = NULL;
++}
++
++VOID
++SfbStopFatStack (
++  VOID
++  )
++{
++  if (!mSfbFatStackStarted) {
++    return;
++  }
++  SfbTeardownDriverHandle (&mSfbExt4Handle);
++  SfbTeardownDriverHandle (&mSfbDiskIoHandle);
++  mSfbFatStackStarted = FALSE;
++}
++
+ /*
+  * Byte offsets into the FAT boot sector. Named here rather than pulled from
+  * EnhancedFatDxe's FatFileSystem.h, which is module-private to its package.
+@@ -454,13 +513,8 @@ SfbListVolumes (OUT SFB_VOLUME **Table, OUT UINTN *Count)
+     }
+   }
+ 
+-  (VOID)SfbConfigStoreGetFs (NULL, &Config);
+-  if (Config != NULL) {
+-    Vols[Used].Handle = Config;
+-    Vols[Used].Disk = ConfigDisk;
+-    Vols[Used].Part = 0;
+-    Used++;
+-  }
++  (VOID)ConfigDisk;
++  (VOID)Config;
+ 
+   *Table = Vols;
+   *Count = Used;
+diff --git a/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/SuperFbMenu.h b/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/SuperFbMenu.h
+index 0ffc626..69dfca1 100644
+--- a/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/SuperFbMenu.h
++++ b/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/SuperFbMenu.h
+@@ -1,12 +1,7 @@
+-/*
+- * Boot menu for the "super fastboot only" (TEST_ADAPTER) product.
+- *
+- * The loader carries its own FAT stack, so it can enumerate FAT32 volumes and
+- * offer whatever removable/ESP boot loaders it finds there even on platforms
+- * whose firmware exposes nothing but Block I/O.
+- *
+- * Copyright (c) 2026, contributors to the canoe ABL tree.
+- * SPDX-License-Identifier: BSD-3-Clause
++/**
++ * @file SuperFbMenu.h
++ * Shared declarations for the unified SM8975 EFI Loader (full profile modules:
++ * FAT/EXT4 volume stack, USB Mass Storage, Volumes/EFI Browser).
+  */
+ 
+ #ifndef __SUPER_FB_MENU_H__
+@@ -17,285 +12,116 @@
+ #include <Protocol/DevicePath.h>
+ #include <Protocol/SimpleFileSystem.h>
+ 
+-#include "SuperFbEntryList.h"
+-
+-/* The removable-media boot loader looked for on every volume. */
+-#define SFB_BOOT_FILE_PATH  L"\\EFI\\BOOT\\BOOTAA64.EFI"
+-
+-/* Optional boot entry list in a volume's root directory (SuperFbEntryList.h
+- * describes the line format). */
+-#define SFB_VOLUME_ENTRIES_PATH  L"\\ENTRIES.CFG"
+-
+-/* The stored, ordered boot entry list inside the efisp config container,
+- * and the temporary file it is rewritten through. */
+-#define SFB_STORE_DIR_PATH       L"\\CONFIG"
+-#define SFB_STORE_ENTRIES_PATH   L"\\CONFIG\\ENTRIES.CFG"
+-#define SFB_STORE_TEMP_PATH      L"\\CONFIG\\ENTRIES.TMP"
+-
+ #define SFB_DESC_CHARS       48
++#define SFB_PATH_CHARS       256
+ #define SFB_MAX_DIR_ENTRIES  128
+ 
+-/* Deepest name hierarchy the menu descends into. */
+-#define SFB_MAX_MENU_DEPTH   8
++/* ---- SuperFbFat.c: embedded DiskIo/EXT4 stack & volume helpers ---------- */
+ 
+-typedef enum {
+-  SfbKeyTimeout = 0,
+-  SfbKeyUp,
+-  SfbKeyDown,
+-  SfbKeySelect
+-} SFB_KEY;
++EFI_STATUS
++SfbStartFatStack (
++  VOID
++  );
+ 
+-/* ---- SuperFbFat.c: embedded FAT/EXT4 stack and volume helpers ----------- */
++VOID
++SfbStopFatStack (
++  VOID
++  );
+ 
+-/*
+- * Install the embedded Unicode Collation, Disk I/O, FAT and read-only EXT4
+- * drivers, then run the driver connection pass so FAT32 and ext4 volumes
+- * surface as Simple File System instances. Safe to call more than once;
+- * already-present platform drivers are left alone.
+- */
+-EFI_STATUS
+-SfbStartFatStack (VOID);
++VOID
++SfbConnectAll (
++  VOID
++  );
+ 
+-/*
+- * The volume list IS the UFS partition table plus the efisp config container:
+- * the only volumes this loader ever enumerates, shared by the boot entry
+- * scan, the file browser and the Volumes menu. Only entries with a supported
+- * file system (FAT of any width or ext4) are returned. Firmware volumes, USB
+- * media and all other non-UFS disks never appear. *Handles must be released
+- * with FreePool ().
+- */
+ EFI_STATUS
+-SfbLocateVolumes (OUT EFI_HANDLE **Handles, OUT UINTN *Count);
++SfbLocateVolumes (
++  OUT EFI_HANDLE  **Handles,
++  OUT UINTN       *Count
++  );
+ 
+-/* TRUE when the volume handle's block device holds a FAT12/16/32 volume. */
+ BOOLEAN
+-SfbIsFatVolume (IN EFI_HANDLE Volume);
++SfbIsFatVolume (
++  IN EFI_HANDLE  Volume
++  );
+ 
+-/* TRUE when the volume handle's block device holds an ext4 file system. */
+ BOOLEAN
+-SfbIsExt4Volume (IN EFI_HANDLE Volume);
++SfbIsExt4Volume (
++  IN EFI_HANDLE  Volume
++  );
+ 
+ EFI_STATUS
+-SfbOpenVolumeRoot (IN EFI_HANDLE Volume, OUT EFI_FILE_PROTOCOL **Root);
++SfbOpenVolumeRoot (
++  IN  EFI_HANDLE          Volume,
++  OUT EFI_FILE_PROTOCOL  **Root
++  );
+ 
+-/* TRUE when Path names an existing, readable, non-directory file. */
+ BOOLEAN
+-SfbFileExists (IN EFI_FILE_PROTOCOL *Root, IN CONST CHAR16 *Path);
++SfbFileExists (
++  IN EFI_FILE_PROTOCOL  *Root,
++  IN CONST CHAR16       *Path
++  );
+ 
+-/*
+- * Read up to MaxBytes of the file at Path (under Root) into Buffer. *BytesRead
+- * is set to how much was read. Fails only if the file cannot be opened or read;
+- * a short file is not an error.
+- */
+ EFI_STATUS
+-SfbReadFileBytes (IN EFI_FILE_PROTOCOL *Root,
+-                  IN CONST CHAR16      *Path,
+-                  OUT VOID             *Buffer,
+-                  IN UINTN             MaxBytes,
+-                  OUT UINTN            *BytesRead);
++SfbReadFileBytes (
++  IN  EFI_FILE_PROTOCOL  *Root,
++  IN  CONST CHAR16       *Path,
++  OUT VOID               *Buffer,
++  IN  UINTN              MaxBytes,
++  OUT UINTN              *BytesRead
++  );
+ 
+-/*
+- * TRUE when the file at Path (under Root) is a UEFI driver image rather than an
+- * application, decided from the subsystem field of its PE header (boot-service
+- * or runtime driver). FALSE for applications, unreadable files and non-PE data.
+- */
+ BOOLEAN
+-SfbIsEfiDriverFile (IN EFI_FILE_PROTOCOL *Root, IN CONST CHAR16 *Path);
+-
+-/*
+- * Connect every controller in the system so that driver bindings installed by
+- * a freshly loaded driver attach to the hardware they support.
+- */
+-VOID
+-SfbConnectAll (VOID);
++SfbIsEfiDriverFile (
++  IN EFI_FILE_PROTOCOL  *Root,
++  IN CONST CHAR16       *Path
++  );
+ 
+-/* FAT volume label, or an empty string when unavailable. */
+ VOID
+-SfbGetVolumeLabel (IN EFI_FILE_PROTOCOL *Root,
+-                   OUT CHAR16           *Out,
+-                   IN UINTN             OutChars);
++SfbGetVolumeLabel (
++  IN  EFI_FILE_PROTOCOL  *Root,
++  OUT CHAR16             *Out,
++  IN  UINTN              OutChars
++  );
+ 
+-/*
+- * (disk, partition) address of a volume in the volume table, both 0-based:
+- * disk is the UFS LUN number (lun0 = disk 0, lun1 = disk 1, ...), partition
+- * is the index of the partition in Ptable[Lun]. The efisp config container is
+- * appended as the last disk (one past the highest LUN with partitions) at
+- * part 0. EFI_NOT_FOUND for any handle outside the table.
+- */
+-EFI_STATUS
+-SfbGetVolumeAddress (IN EFI_HANDLE Volume, OUT UINT32 *Disk, OUT UINT32 *Part);
++/* ---- SuperFbBrowser.c: volume directory browser & EFI launcher ---------- */
+ 
+-/* The volume at (Disk, Part), or NULL. */
+-EFI_HANDLE
+-SfbFindVolumeByAddress (IN UINT32 Disk, IN UINT32 Part);
+-
+-/* ---- SuperFbEntries.c: boot entries, persistence and launching ---------- */
+-
+-/* The one in-memory boot entry list the boot flow, menu and Advanced share. */
+-SFB_ENTRY_LIST *
+-SfbEntries (VOID);
+-
+-/*
+- * Replace List with CONFIG\ENTRIES.CFG from the config container, in file
+- * order. A missing file or unavailable store yields an empty list; entries
+- * whose volume is absent stay in the list unresolved.
+- */
+-EFI_STATUS
+-SfbLoadStoredEntries (IN OUT SFB_ENTRY_LIST *List);
+-
+-/*
+- * Scan every supported volume (EFI\BOOT\BOOTAA64.EFI and root ENTRIES.CFG)
+- * and sync List with what was found: invalid entries are removed, valid ones
+- * keep their order, new ones are appended. TRUE in *Changed when List moved.
+- */
+-EFI_STATUS
+-SfbUpdateEntries (IN OUT SFB_ENTRY_LIST *List, OUT BOOLEAN *Changed OPTIONAL);
+-
+-/*
+- * Rewrite CONFIG\ENTRIES.CFG from List, atomically: temporary file, flush,
+- * delete, rename, flush. Fails without side effects on boot when the store is
+- * unavailable.
+- */
+-EFI_STATUS
+-SfbWriteStoredEntries (IN CONST SFB_ENTRY_LIST *List);
+-
+-/*
+- * Steps 1-5 of the power-on flow, everything before the boot menu: load the
+- * stored entries (scanning and storing when there are none), and, unless the
+- * menu was requested or there is nothing to boot, try each entry in order,
+- * dropping the ones whose image is not a loadable PE/COFF. Returns when the
+- * boot menu should run.
+- */
+-VOID
+-SfbRunStartup (IN BOOLEAN MenuRequested);
+-
+-/* Fill in an entry for PathOnVolume on Volume, addressed by its (d,p). */
+-EFI_STATUS
+-SfbMakeFileEntry (IN EFI_HANDLE        Volume,
+-                  IN CONST CHAR16      *PathOnVolume,
+-                  IN CONST CHAR16      *Name,
+-                  OUT SFB_BOOT_ENTRY   *Entry);
++BOOLEAN
++SfbBrowseVolume (
++  IN EFI_HANDLE    Volume,
++  IN CONST CHAR16  *VolumeLabel,
++  IN CONST CHAR16  *BrowseRoot
++  );
+ 
+-/*
+- * Load and start the image the entry points at. Only returns if the launch
+- * failed or the started image returned. *NotPeImage is set TRUE when LoadImage
+- * refused the file as an unsupported (non-PE/COFF or foreign-architecture)
+- * image; EFI_NOT_FOUND, EFI_SECURITY_VIOLATION and the like leave it FALSE.
+- *
+- * ClearScreen controls the "Booting <name>" banner: TRUE clears the screen
+- * first (menu-driven launch), FALSE leaves the current screen contents in place
+- * (unattended boot, which must not blank the boot splash).
+- */
+ EFI_STATUS
+-SfbLaunchEntry (IN CONST SFB_BOOT_ENTRY *Entry,
+-                IN BOOLEAN              ClearScreen,
+-                OUT BOOLEAN             *NotPeImage OPTIONAL);
++SfbLaunchEfiFile (
++  IN EFI_HANDLE    Volume,
++  IN CONST CHAR16  *FullPath,
++  IN CONST CHAR16  *DisplayName OPTIONAL
++  );
+ 
+-/*
+- * Load and start a single UEFI driver image named by a volume-relative path.
+- * Does not run a connect pass; call SfbConnectAll () afterwards so the driver
+- * binds to the devices it supports.
+- */
+ EFI_STATUS
+-SfbLoadDriver (IN EFI_HANDLE Volume, IN CONST CHAR16 *Path);
++SfbLoadDriverFile (
++  IN EFI_HANDLE    Volume,
++  IN CONST CHAR16  *FullPath
++  );
+ 
+-/* ---- SuperFbMenu.c: console UI ----------------------------------------- */
++/* ---- SuperFbAdvanced.c: USB Mass Storage & Grouped Volumes -------------- */
+ 
+-/*
+- * Draw the boot menu and service it until something is launched. This is the
+- * only entry point LinuxLoader needs.
+- *
+- * Returns TRUE when the user picked the built-in "Enter Fastboot" entry, which
+- * the caller is expected to honour; FALSE means the menu has nothing left to do.
+- */
+-BOOLEAN
+-SfbRunBootMenu (VOID);
+-
+-/* Simple FAT32 browser: pick a volume, walk directories, act on a .efi. */
+ VOID
+-SfbRunFileBrowser (VOID);
+-
+-/*
+- * Browse one volume from an absolute path on it; VolumeLabel names the screen.
+- * Returns TRUE when the caller should unwind back to the boot menu.
+- */
+-BOOLEAN
+-SfbBrowseVolume (IN EFI_HANDLE   Volume,
+-                 IN CONST CHAR16 *VolumeLabel,
+-                 IN CONST CHAR16 *BrowseRoot);
++SfbRunMassStorageMenu (
++  VOID
++  );
+ 
+-/*
+- * Clear the console and announce fastboot. Called on the way out of the menu so
+- * the last thing the menu drew does not stay on screen while fastboot waits for
+- * a host that may take a while to show up.
+- */
+-VOID
+-SfbShowFastbootMode (VOID);
+-
+-/*
+- * Clear the console, show "Entering Boot Menu", and hold for a few seconds so
+- * a volume key still held from power-on is released before the menu starts
+- * taking input. The input buffer is drained afterwards so that held key does
+- * not leak in as a spurious keypress.
+- */
+ VOID
+-SfbShowEnteringMenu (VOID);
++SfbRunVolumesMenu (
++  VOID
++  );
+ 
+-/*
+- * Announce that an entry is being launched, so the menu the user picked from
+- * does not stay on screen while the image loads. Title is "Booting <Name>".
+- *
+- * When ClearScreen is TRUE the console is cleared first (menu launch); when
+- * FALSE the current screen is left as-is (unattended default boot).
+- */
+-VOID
+-SfbShowBootingScreen (IN CONST CHAR16 *Name, IN BOOLEAN ClearScreen);
+-
+-/*
+- * Clear the console, show "Entering <What>", and hold for one second so a
+- * volume key held from the parent screen is released before the submenu starts
+- * taking input. The input buffer is drained afterwards so that held key does
+- * not leak in as a spurious keypress.
+- */
+-VOID
+-SfbShowEnteringScreen (IN CONST CHAR16 *What);
+-
+-/*
+- * Debounce a menu exit (Back): hold briefly and drain the input queue so the
+- * confirming key cannot act on the parent menu.
+- */
+-VOID
+-SfbDebounceMenuExit (VOID);
+-
+-/* Wait for a key. TimeoutMs of 0 waits indefinitely. */
+-SFB_KEY
+-SfbWaitForKey (IN UINT32 TimeoutMs);
+-
+-/* ---- shared console helpers (SuperFbMenu.c) ----------------------------- */
+-
+-/* Rows of list content a screen shows before it starts scrolling. */
+-#define SFB_VISIBLE_ROWS  12
+-
+-VOID
+-SfbBeginScreen (IN CONST CHAR16 *Title, IN CONST CHAR16 *Subtitle OPTIONAL);
+-
+-VOID
+-SfbEndScreen (IN CONST CHAR16 *Footer);
+-
+-VOID
+-SfbDrawRow (IN BOOLEAN      Selected,
+-            IN CONST CHAR16 *Marker,
+-            IN CONST CHAR16 *Text);
+-
+-/* First row of the visible window, chosen to keep Cursor inside it. */
+-UINTN
+-SfbWindowStart (IN UINTN Cursor, IN UINTN Count, IN UINTN Rows);
+-
+-VOID
+-SfbMoveCursor (IN OUT UINTN *Cursor, IN UINTN Count, IN SFB_KEY Key);
++/* ---- Partition table lazy initializer (LinuxLoader.c) ------------------- */
+ 
+-/* Show a status line and hold the screen until the user acknowledges it. */
+ VOID
+-SfbReportStatus (IN CONST CHAR16 *What, IN EFI_STATUS Status);
++SfbEnsurePartitionsEnumerated (
++  VOID
++  );
+ 
+ #endif /* __SUPER_FB_MENU_H__ */
+diff --git a/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/SuperFbUsbMsd.c b/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/SuperFbUsbMsd.c
+index ac921fd..7a4477d 100644
+--- a/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/SuperFbUsbMsd.c
++++ b/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/SuperFbUsbMsd.c
+@@ -12,6 +12,7 @@
+ 
+ #include "SuperFbUsbMsd.h"
+ #include "SuperFbMenu.h"
++#include "UiGop.h"
+ 
+ #include <Library/BaseLib.h>
+ #include <Library/BaseMemoryLib.h>
+@@ -102,39 +103,14 @@ STATIC
+ VOID
+ SfbMsdDrainKeys (VOID)
+ {
+-  EFI_INPUT_KEY Key;
+-  UINTN         Drained = 0;
+-
+-  if (gST == NULL || gST->ConIn == NULL) {
+-    return;
+-  }
+-  while (!EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
+-    Drained++;
+-  }
+-  if (Drained != 0) {
+-    DEBUG ((EFI_D_VERBOSE, "SFB: msc drained %u stale keys\n",
+-            (UINT32)Drained));
+-  }
++  UiDrainKeys ();
+ }
+ 
+-/*
+- * Cancel on volume-down only. "Any key" made the confirm press that started
+- * the session cancel it, and it also meant a stray keypress could yank a disk
+- * out from under a host mid-write.
+- */
+ STATIC
+ BOOLEAN
+ SfbMsdCancelled (VOID)
+ {
+-  EFI_INPUT_KEY Key;
+-
+-  if (gST == NULL || gST->ConIn == NULL) {
+-    return FALSE;
+-  }
+-  if (EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
+-    return FALSE;
+-  }
+-  return (BOOLEAN)(Key.ScanCode == SCAN_DOWN);
++  return (BOOLEAN)(UiPollKey () == UiKeyDown);
+ }
+ 
+ EFI_STATUS
+@@ -181,22 +157,30 @@ SfbUsbMsdExportBlkIo (IN EFI_BLOCK_IO_PROTOCOL *BlkIo,
+     return Status;
+   }
+ 
+-  /*
+-   * Draw after assigning the LUN and before draining keys. The chooser's
+-   * confirm keystroke is still queued here, so the screen must be visible
+-   * before the drain hands control to the export loop.
+-   */
+-  SfbBeginScreen ((Title != NULL) ? Title : L"USB Mass Storage",
+-                  L"The host may now mount the disk.");
+-  if (Detail != NULL && Detail[0] != L'\0') {
+-    Print (L"  %s\r\n", Detail);
+-  }
+-  if (Bytes != 0) {
+-    Print (L"  Size: %Lu bytes (%Lu MiB)\r\n", Bytes, Bytes / (1024 * 1024));
++  {
++    CHAR16        SizeLine[96];
++    CONST CHAR16  *Lines[3];
++    UINTN         LineCount = 0;
++
++    if (Detail != NULL && Detail[0] != L'\0') {
++      Lines[LineCount++] = Detail;
++    }
++    if (Bytes != 0) {
++      UnicodeSPrint (SizeLine, sizeof (SizeLine),
++                     L"Size: %Lu bytes (%Lu MiB)", Bytes, Bytes / (1024 * 1024));
++      Lines[LineCount++] = SizeLine;
++    }
++    Lines[LineCount++] = L"Host may now mount the exported disk.";
++
++    UiDrawStatusScreen (
++      UiAccentAmber,
++      (Title != NULL) ? Title : L"USB MASS STORAGE",
++      L"USB MSC EXPORT ACTIVE",
++      Lines,
++      LineCount,
++      L"VOLUME DOWN: STOP EXPORT   (OR EJECT ON HOST)"
++      );
+   }
+-  Print (L"\r\n");
+-  Print (L"  Volume Down ends this session.\r\n");
+-  SfbEndScreen (L"Volume Down: stop export");
+ 
+   /* Nothing queued may reach the cancel test. */
+   SfbMsdDrainKeys ();
+diff --git a/submodules/uefi/edk2/QcomModulePkg/Include/Library/LinuxLoaderLib.h b/submodules/uefi/edk2/QcomModulePkg/Include/Library/LinuxLoaderLib.h
+index c027fb6..55882f9 100755
+--- a/submodules/uefi/edk2/QcomModulePkg/Include/Library/LinuxLoaderLib.h
++++ b/submodules/uefi/edk2/QcomModulePkg/Include/Library/LinuxLoaderLib.h
+@@ -204,6 +204,10 @@ GetNandMiscPartiGuid (EFI_GUID *Ptype);
+   @retval EFI_SUCCESS if the operation was successful
+  */
+ EFI_STATUS
++GetHandlePartitionEntry (IN EFI_HANDLE Handle,
++                         OUT EFI_PARTITION_ENTRY **PartEntry);
++
++EFI_STATUS
+ EFIAPI
+ GetBlkIOHandles (IN UINT32 SelectionAttrib,
+                  IN PartiSelectFilter *FilterData,
+diff --git a/submodules/uefi/edk2/QcomModulePkg/Include/Library/SfbMemFixup.h b/submodules/uefi/edk2/QcomModulePkg/Include/Library/SfbMemFixup.h
+index 4756027..d281c05 100644
+--- a/submodules/uefi/edk2/QcomModulePkg/Include/Library/SfbMemFixup.h
++++ b/submodules/uefi/edk2/QcomModulePkg/Include/Library/SfbMemFixup.h
+@@ -80,4 +80,24 @@ SfbMemFixupLoadConfig (
+   VOID
+   );
+ 
++/*
++ * Cleanly uninstall both fix-ups (restoring gBS->GetMemoryMap and removing our
++ * EFI_MEMORY_ATTRIBUTE_PROTOCOL instance) before returning to firmware BDS so
++ * no dangling pointers remain after image unload.
++ */
++VOID
++SfbMemFixupUninstall (
++  VOID
++  );
++
++VOID
++SfbMemFixupUninstallMemoryAttribute (
++  VOID
++  );
++
++VOID
++SfbMemFixupUninstallMemmapMerge (
++  VOID
++  );
++
+ #endif /* __SFB_MEM_FIXUP_H__ */
+diff --git a/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/FastbootCmds.c b/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/FastbootCmds.c
+index 88cafe3..facb2bb 100644
+--- a/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/FastbootCmds.c
++++ b/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/FastbootCmds.c
+@@ -78,7 +78,6 @@ found at
+ #include <Library/PartitionTableUpdate.h>
+ #include <Library/PcdLib.h>
+ #include <Library/PrintLib.h>
+-#include <Library/SfbSecurity.h>
+ #include <Library/ThreadStack.h>
+ #include <Library/UefiApplicationEntryPoint.h>
+ #include <Library/UefiBootServicesTableLib.h>
+@@ -353,8 +352,8 @@ VOID PartitionDump (VOID)
+   for (i = LunStart; i < LunEnd; i++) {
+     for (j = 0; j < Ptable[i].MaxHandles; j++) {
+       Status =
+-          gBS->HandleProtocol (Ptable[i].HandleInfoList[j].Handle,
+-                               &gEfiPartitionRecordGuid, (VOID **)&PartEntry);
++          GetHandlePartitionEntry (Ptable[i].HandleInfoList[j].Handle,
++                                   &PartEntry);
+       if (EFI_ERROR (Status)) {
+         DEBUG ((EFI_D_VERBOSE, "Error getting the partition record for Lun %d "
+                                "and Handle: %d : %r\n",
+@@ -390,8 +389,8 @@ PartitionGetInfo (IN CHAR16 *PartitionName,
+   for (i = LunStart; i < LunEnd; i++) {
+     for (j = 0; j < Ptable[i].MaxHandles; j++) {
+       Status =
+-          gBS->HandleProtocol (Ptable[i].HandleInfoList[j].Handle,
+-                               &gEfiPartitionRecordGuid, (VOID **)&PartEntry);
++          GetHandlePartitionEntry (Ptable[i].HandleInfoList[j].Handle,
++                                   &PartEntry);
+       if (EFI_ERROR (Status)) {
+         continue;
+       }
+@@ -1343,45 +1342,6 @@ CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+     return;
+   }
+ 
+-  /* Virtual partition: the fastboot authorization challenge nonce. Only
+-   * offset 0 and a size covering the whole nonce make sense. The host signs
+-   * it and flashes the signature back as "flash sb_challenge.sig". */
+-  if (AsciiStrCmp (FetchArg, "sb_challenge") == 0) {
+-    CONST UINT8 *Nonce;
+-
+-    if ((SizeGiven && (ByteOffset != 0 ||
+-                       RequestSize < SFB_SECURITY_CHALLENGE_SIZE))) {
+-      FastbootFail ("Invalid challenge range");
+-      return;
+-    }
+-    Nonce = SfbSecurityChallenge ();
+-    TxBuffer = GetFastbootDeviceData ()->gTxBuffer;
+-    AsciiSPrint (TxBuffer, MAX_RSP_SIZE, "DATA%08x",
+-                 SFB_SECURITY_CHALLENGE_SIZE);
+-    Status = GetFastbootDeviceData ()->UsbDeviceProtocol->Send (
+-        ENDPOINT_OUT, AsciiStrLen (TxBuffer), TxBuffer);
+-    if (Status != EFI_SUCCESS) {
+-      FastbootFail ("Failed to send challenge header");
+-      return;
+-    }
+-    WaitForTransferComplete ();
+-    Status = GetFastbootDeviceData ()->UsbDeviceProtocol->Send (
+-        ENDPOINT_OUT, SFB_SECURITY_CHALLENGE_SIZE, (UINT8 *)Nonce);
+-    if (Status != EFI_SUCCESS) {
+-      FastbootFail ("Failed to send challenge");
+-      return;
+-    }
+-    WaitForTransferComplete ();
+-    FastbootOkay ("");
+-    return;
+-  }
+-
+-  /* Locked mode exposes no partition reads beyond the challenge. */
+-  if (SfbSecurityLocked ()) {
+-    FastbootFail ("Device locked; only fetch:sb_challenge is available");
+-    return;
+-  }
+-
+   AsciiStrToUnicodeStr (FetchArg, PartitionName);
+   Status = PartitionGetInfo (PartitionName, &BlockIo, &Handle);
+   if (Status != EFI_SUCCESS) {
+@@ -1612,31 +1572,6 @@ CmdFlash (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+   }
+   AsciiStrToUnicodeStr (arg, PartitionName);
+ 
+-  /* Virtual partition sb_challenge.sig: the authorization response. The
+-   * downloaded buffer must hold a raw signature over the challenge nonce,
+-   * verifiable under an AUTH_CERTS certificate. A successful check
+-   * unlocks the mutating commands for the rest of the boot. */
+-  if (StrnCmp (PartitionName, L"sb_challenge.sig",
+-               StrLen (L"sb_challenge.sig")) == 0) {
+-    if (!SfbSecurityAuthEnabled ()) {
+-      FastbootFail ("No authorization configured");
+-      return;
+-    }
+-    if (EFI_ERROR (SfbSecurityVerifyChallenge (mFlashDataBuffer,
+-                                               (UINTN)mFlashNumDataBytes))) {
+-      FastbootFail ("Challenge rejected");
+-      return;
+-    }
+-    FastbootOkay ("Unlocked");
+-    return;
+-  }
+-
+-  /* Everything else that flashes requires authorization when locked. */
+-  if (SfbSecurityLocked ()) {
+-    FastbootFail ("Device locked; authorize via sb_challenge first");
+-    return;
+-  }
+-
+   /* Handle virtual partition avb_custom_key */
+ 
+   /* Find the lun number from input string */
+@@ -1826,11 +1761,6 @@ CmdErase (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+ 
+   WaitForFlashFinished ();
+ 
+-  if (SfbSecurityLocked ()) {
+-    FastbootFail ("Device locked; authorize via sb_challenge first");
+-    return;
+-  }
+-
+   if (AsciiStrLen (arg) >= MAX_GPT_NAME_SIZE) {
+     FastbootFail ("Invalid partition name");
+     return;
+@@ -1842,7 +1772,9 @@ CmdErase (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+                  L"Erasing partition %s\r\n", PartitionName);
+   Status = FastbootErasePartition (PartitionName);
+   if (EFI_ERROR (Status)) {
+-    FastbootFail ("Check device console.");
++    CHAR8 ErrStr[MAX_RSP_SIZE];
++    AsciiSPrint (ErrStr, sizeof (ErrStr), "Erase failed: %r", Status);
++    FastbootFail (ErrStr);
+     DEBUG ((EFI_D_ERROR, "Couldn't erase image:  %r\n", Status));
+   } else {
+     FastbootOkay ("");
+@@ -2521,13 +2453,9 @@ STATIC VOID
+ CmdBoot (CONST CHAR8 *Arg, VOID *Data, UINT32 Size)
+ {
+   boot_img_hdr *hdr = Data;
+-    VOID            *EfiData = NULL;
++  VOID            *EfiData = NULL;
+   UINT32           EfiSize = 0;
+ 
+-  if (SfbSecurityLocked ()) {
+-    FastbootFail ("Device locked; authorize via sb_challenge first");
+-    return;
+-  }
+   /* ============================================
+    * 新增：检测并处理 EFI 可执行文件
+    * ============================================ */
+@@ -2834,19 +2762,6 @@ FastbootCommandSetup (IN VOID *Base, IN UINT64 Size)
+   FastbootPublishVar ("max-download-size", MaxBufferSizeStr);
+   FastbootPublishVar ("max-fetch-size", MaxBufferSizeStr);
+ 
+-  /* Virtual partition sb_challenge: the stock fastboot client queries
+-   * partition-size/partition-type before fetching, and aborts with
+-   * "Invalid partition size ... 0" when they are missing. PublishVar keeps
+-   * shallow copies, so these values need their own static storage. */
+-  {
+-    STATIC CHAR8 SbChallengeSizeStr[16];
+-
+-    AsciiSPrint (SbChallengeSizeStr, sizeof (SbChallengeSizeStr), "%08x",
+-                 SFB_SECURITY_CHALLENGE_SIZE);
+-    FastbootPublishVar ("partition-size:sb_challenge", SbChallengeSizeStr);
+-    FastbootPublishVar ("partition-type:sb_challenge", "raw");
+-  }
+-
+   AsciiSPrint (FullProduct, sizeof (FullProduct), "%a", PRODUCT_NAME);
+   FastbootPublishVar ("product", FullProduct);
+ 
+diff --git a/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/FastbootLib.inf b/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/FastbootLib.inf
+index c95c177..62a76bc 100644
+--- a/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/FastbootLib.inf
++++ b/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/FastbootLib.inf
+@@ -110,8 +110,6 @@
+   StackCanary
+   DebugLib
+   CompilerIntrinsicsLib
+-  # Security gating for flash/erase/boot and the sb_challenge flow.
+-  SfbSecurityLib
+ 
+ [Protocols]
+   gEfiSimpleTextInProtocolGuid
+@@ -119,6 +117,7 @@
+   gEfiBlockIoProtocolGuid
+   gEfiDiskIoProtocolGuid
+   gEfiPartitionRecordGuid
++  gEfiPartitionInfoProtocolGuid
+   gEfiUsbDeviceProtocolGuid
+   gEfiUsbfnIoProtocolGuid
+   gEfiMemCardInfoProtocolGuid
+diff --git a/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/LinuxLoaderLib.c b/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/LinuxLoaderLib.c
+index d10a794..ea1efed 100644
+--- a/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/LinuxLoaderLib.c
++++ b/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/LinuxLoaderLib.c
+@@ -76,6 +76,12 @@
+ #define PVMFW_CONFIG_MAX_BLOBS 2
+ #include "LinuxLoaderLib.h"
+ #include "AutoGen.h"
++#include <Protocol/PartitionInfo.h>
++/* Capture literal 0x02 (UEFI 2.7 PARTITION_TYPE_GPT) before PartitionTableUpdate.h redefines PARTITION_TYPE_GPT to 1 */
++#define UEFI_PART_INFO_TYPE_GPT 0x02U
++#undef PARTITION_TYPE_MBR
++#undef PARTITION_TYPE_GPT
++#undef MBR_SIGNATURE
+ #include <FastbootLib/FastbootCmds.h>
+ 
+ /* Volume Label size 11 chars, round off to 16 */
+@@ -179,6 +185,35 @@ On output, the number of handle structures returned.
+ 
+ @retval EFI_SUCCESS if the operation was successful
+ */
++EFI_STATUS
++GetHandlePartitionEntry (IN EFI_HANDLE Handle,
++                         OUT EFI_PARTITION_ENTRY **PartEntry)
++{
++  EFI_STATUS Status;
++  EFI_PARTITION_INFO_PROTOCOL *PartInfo = NULL;
++
++  if (Handle == NULL || PartEntry == NULL) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  *PartEntry = NULL;
++  Status = gBS->HandleProtocol (Handle, &gEfiPartitionRecordGuid,
++                                (VOID **)PartEntry);
++  if (!EFI_ERROR (Status) && *PartEntry != NULL) {
++    return EFI_SUCCESS;
++  }
++
++  Status = gBS->HandleProtocol (Handle, &gEfiPartitionInfoProtocolGuid,
++                                (VOID **)&PartInfo);
++  if (!EFI_ERROR (Status) && PartInfo != NULL &&
++      PartInfo->Type == UEFI_PART_INFO_TYPE_GPT) {
++    *PartEntry = &PartInfo->Info.Gpt;
++    return EFI_SUCCESS;
++  }
++
++  return EFI_NOT_FOUND;
++}
++
+ EFI_STATUS
+ EFIAPI
+ GetBlkIOHandles (IN UINT32 SelectionAttrib,
+@@ -389,8 +424,7 @@ GetBlkIOHandles (IN UINT32 SelectionAttrib,
+ 
+     /* Check if the Partition name related criteria satisfies */
+     if ((SelectionAttrib & BLK_IO_SEL_MATCH_PARTITION_LABEL) != 0) {
+-      Status = gBS->HandleProtocol (BlkIoHandles[i], &gEfiPartitionRecordGuid,
+-                                    (VOID **)&PartEntry);
++      Status = GetHandlePartitionEntry (BlkIoHandles[i], &PartEntry);
+       if (Status != EFI_SUCCESS)
+         continue;
+       if (StrnCmp (PartEntry->PartitionName, FilterData->PartitionLabel,
+@@ -679,14 +713,81 @@ WriteToPartition (EFI_GUID *Ptype, VOID *Msg, UINT32 MsgSize)
+   return Status;
+ }
+ 
++STATIC EFI_STATUS
++ZeroFillPartition (EFI_BLOCK_IO_PROTOCOL *BlockIo, UINT64 PartitionSize)
++{
++  EFI_STATUS Status = EFI_SUCCESS;
++  UINT32 BlockSize;
++  UINT64 ChunkSize;
++  UINT64 Remaining;
++  EFI_LBA Lba = 0;
++  VOID *ZeroBuf = NULL;
++
++  if (BlockIo == NULL || BlockIo->Media == NULL ||
++      BlockIo->Media->BlockSize == 0) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  BlockSize = BlockIo->Media->BlockSize;
++  ChunkSize = 1024ULL * 1024ULL;
++  if (ChunkSize < BlockSize) {
++    ChunkSize = BlockSize;
++  }
++  ChunkSize = (ChunkSize / BlockSize) * BlockSize;
++  if (ChunkSize > PartitionSize) {
++    ChunkSize = (PartitionSize / BlockSize) * BlockSize;
++  }
++  if (ChunkSize == 0) {
++    return EFI_BAD_BUFFER_SIZE;
++  }
++
++  ZeroBuf = AllocateZeroPool ((UINTN)ChunkSize);
++  if (ZeroBuf == NULL) {
++    ChunkSize = BlockSize;
++    ZeroBuf = AllocateZeroPool ((UINTN)ChunkSize);
++    if (ZeroBuf == NULL) {
++      return EFI_OUT_OF_RESOURCES;
++    }
++  }
++
++  Remaining = (PartitionSize / BlockSize) * BlockSize;
++  while (Remaining > 0) {
++    UINTN ToWrite = (Remaining > ChunkSize) ? (UINTN)ChunkSize : (UINTN)Remaining;
++    Status = BlockIo->WriteBlocks (BlockIo, BlockIo->Media->MediaId, Lba,
++                                   ToWrite, ZeroBuf);
++    if (EFI_ERROR (Status)) {
++      DEBUG ((EFI_D_ERROR, "ZeroFillPartition WriteBlocks failed at LBA %llu: %r\n",
++              Lba, Status));
++      break;
++    }
++    Lba += (ToWrite / BlockSize);
++    Remaining -= ToWrite;
++  }
++
++  FreePool (ZeroBuf);
++
++  if (!EFI_ERROR (Status) && BlockIo->FlushBlocks != NULL) {
++    EFI_STATUS FlushStatus = BlockIo->FlushBlocks (BlockIo);
++    if (EFI_ERROR (FlushStatus)) {
++      DEBUG ((EFI_D_ERROR, "ZeroFillPartition FlushBlocks failed: %r\n",
++              FlushStatus));
++      return FlushStatus;
++    }
++  }
++
++  return Status;
++}
++
+ EFI_STATUS
+ ErasePartition (EFI_BLOCK_IO_PROTOCOL *BlockIo, EFI_HANDLE *Handle)
+ {
+   EFI_STATUS Status;
+   EFI_ERASE_BLOCK_TOKEN EraseToken;
+   EFI_ERASE_BLOCK_PROTOCOL *EraseProt = NULL;
+-  UINTN PartitionSize;
++  EFI_PARTITION_ENTRY *LegacyPartRec = NULL;
++  UINT64 PartitionSize;
+   UINTN TokenIndex;
++  BOOLEAN IsLegacyQcomPartDxe;
+ 
+   PartitionSize = GetPartitionSize (BlockIo);
+   if (!PartitionSize) {
+@@ -695,28 +796,40 @@ ErasePartition (EFI_BLOCK_IO_PROTOCOL *BlockIo, EFI_HANDLE *Handle)
+ 
+   Status = gBS->HandleProtocol (Handle, &gEfiEraseBlockProtocolGuid,
+                                 (VOID **)&EraseProt);
+-  if (Status != EFI_SUCCESS) {
+-    DEBUG ((EFI_D_ERROR, "Unable to locate Erase block protocol handle: %r\n",
++  if (!EFI_ERROR (Status) && EraseProt != NULL && EraseProt->EraseBlocks != NULL) {
++    /*
++     * Legacy Qualcomm PartitionDxe (gEfiPartitionRecordGuid present) expects
++     * BlockIo as the first argument to EraseBlocks, whereas standard UEFI 2.7+
++     * PartitionDxe (SM8975 / OSSUEFI 3.2, gEfiPartitionInfoProtocolGuid only)
++     * expects EraseProt as This.
++     */
++    IsLegacyQcomPartDxe =
++        (!EFI_ERROR (gBS->HandleProtocol (Handle, &gEfiPartitionRecordGuid,
++                                          (VOID **)&LegacyPartRec)) &&
++         LegacyPartRec != NULL);
++
++    gBS->SetMem ((VOID *)&EraseToken, sizeof (EraseToken), 0);
++    Status = EraseProt->EraseBlocks (
++        IsLegacyQcomPartDxe ? BlockIo : (EFI_BLOCK_IO_PROTOCOL *)EraseProt,
++        BlockIo->Media->MediaId, 0, &EraseToken, (UINTN)PartitionSize);
++    if (!EFI_ERROR (Status)) {
++      if (EraseToken.Event != NULL) {
++        DEBUG ((EFI_D_INFO,
++                "Waiting for the erase event to signal the completion\n"));
++        gBS->WaitForEvent (1, &EraseToken.Event, &TokenIndex);
++      }
++      return EFI_SUCCESS;
++    }
++    DEBUG ((EFI_D_ERROR,
++            "EraseBlocks failed (%r), falling back to zero-fill write\n",
+             Status));
+-    return Status;
+-  }
+-
+-  gBS->SetMem ((VOID *)&EraseToken, sizeof (EraseToken), 0);
+-  Status = EraseProt->EraseBlocks (BlockIo, BlockIo->Media->MediaId, 0,
+-                                   &EraseToken, PartitionSize);
+-  if (Status != EFI_SUCCESS) {
+-    DEBUG ((EFI_D_ERROR, "Unable to Erase Block: %r\n", Status));
+-    return Status;
+   } else {
+-    /* handle the event */
+-    if (EraseToken.Event != NULL) {
+-      DEBUG ((EFI_D_INFO,
+-              "Waiting for the erase event to signal the completion\n"));
+-      gBS->WaitForEvent (1, &EraseToken.Event, &TokenIndex);
+-    }
++    DEBUG ((EFI_D_ERROR,
++            "EraseBlockProtocol unavailable (%r), falling back to zero-fill write\n",
++            Status));
+   }
+ 
+-  return EFI_SUCCESS;
++  return ZeroFillPartition (BlockIo, PartitionSize);
+ }
+ 
+ EFI_STATUS
+diff --git a/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/PartitionTableUpdate.c b/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/PartitionTableUpdate.c
+index 683b3a3..a8c5749 100644
+--- a/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/PartitionTableUpdate.c
++++ b/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/PartitionTableUpdate.c
+@@ -170,8 +170,8 @@ VOID UpdatePartitionEntries (VOID)
+     for (j = 0; (j < Ptable[i].MaxHandles) && (Index < MAX_NUM_PARTITIONS);
+          j++, Index++) {
+       Status =
+-          gBS->HandleProtocol (Ptable[i].HandleInfoList[j].Handle,
+-                               &gEfiPartitionRecordGuid, (VOID **)&PartEntry);
++          GetHandlePartitionEntry (Ptable[i].HandleInfoList[j].Handle,
++                                   &PartEntry);
+       PartitionCount++;
+       if (EFI_ERROR (Status)) {
+         DEBUG ((EFI_D_VERBOSE, "Selected Lun : %d, handle: %d does not have "
+@@ -240,6 +240,16 @@ GetStorageHandle (INT32 Lun, HandleInfo *BlockIoHandle, UINT32 *MaxHandles)
+     HandleFilter.RootDeviceType = &LunGuids[Lun];
+     Status =
+         GetBlkIOHandles (Attribs, &HandleFilter, BlockIoHandle, MaxHandles);
++    if ((EFI_ERROR (Status) || *MaxHandles == 0) && Lun == 3) {
++      STATIC EFI_GUID AltUfsLu3Guid = {
++          0x1ae69024, 0x8aeb, 0x4f4d,
++          { 0xbc, 0x98, 0x00, 0x32, 0xdb, 0xdf, 0x50, 0x24 }
++      };
++      *MaxHandles = MAX_HANDLEINF_LST_SIZE;
++      HandleFilter.RootDeviceType = &AltUfsLu3Guid;
++      Status =
++          GetBlkIOHandles (Attribs, &HandleFilter, BlockIoHandle, MaxHandles);
++    }
+     if (EFI_ERROR (Status)) {
+       DEBUG ((EFI_D_ERROR, "Error getting block IO handle for Lun:%x\n", Lun));
+       return Status;
+@@ -617,6 +627,11 @@ EnumeratePartitions (VOID)
+      * only few of them or all of them
+      * Based on the information read update the MaxLuns to reflect the max
+      * supported luns */
++    BOOLEAN FoundAny = FALSE;
++    STATIC EFI_GUID AltUfsLu3Guid = {
++        0x1ae69024, 0x8aeb, 0x4f4d,
++        { 0xbc, 0x98, 0x00, 0x32, 0xdb, 0xdf, 0x50, 0x24 }
++    };
+     for (i = 0; i < MAX_LUNS; i++) {
+       Ptable[i].MaxHandles = ARRAY_SIZE (Ptable[i].HandleInfoList);
+       HandleFilter.PartitionType = NULL;
+@@ -626,17 +641,30 @@ EnumeratePartitions (VOID)
+       Status =
+           GetBlkIOHandles (Attribs, &HandleFilter, &Ptable[i].HandleInfoList[0],
+                            &Ptable[i].MaxHandles);
++      if ((EFI_ERROR (Status) || Ptable[i].MaxHandles == 0) && i == 3) {
++        Ptable[i].MaxHandles = ARRAY_SIZE (Ptable[i].HandleInfoList);
++        HandleFilter.RootDeviceType = &AltUfsLu3Guid;
++        Status =
++            GetBlkIOHandles (Attribs, &HandleFilter, &Ptable[i].HandleInfoList[0],
++                             &Ptable[i].MaxHandles);
++      }
+       /* If we fail to get block for a lun that means the lun is not configured
+-       * and unsed, ignore the error
+-       * and continue with the next Lun */
++       * and unused, clear handle count and continue with the next Lun */
+       if (EFI_ERROR (Status)) {
++        Ptable[i].MaxHandles = 0;
+         DEBUG ((EFI_D_ERROR,
+                 "Error getting block IO handle for %d lun, Lun may be unused\n",
+                 i));
+         continue;
+       }
++      if (Ptable[i].MaxHandles > 0) {
++        FoundAny = TRUE;
++      }
+     }
+     MaxLuns = i;
++    if (FoundAny) {
++      Status = EFI_SUCCESS;
++    }
+   } else {
+     DEBUG ((EFI_D_ERROR, "Error populating block IO handles\n"));
+     return EFI_NOT_FOUND;
+diff --git a/submodules/uefi/edk2/QcomModulePkg/Library/SfbMemFixupLib/SfbMemAttr.c b/submodules/uefi/edk2/QcomModulePkg/Library/SfbMemFixupLib/SfbMemAttr.c
+index b8c9058..88b9f68 100644
+--- a/submodules/uefi/edk2/QcomModulePkg/Library/SfbMemFixupLib/SfbMemAttr.c
++++ b/submodules/uefi/edk2/QcomModulePkg/Library/SfbMemFixupLib/SfbMemAttr.c
+@@ -470,3 +470,16 @@ SfbMemFixupInstallMemoryAttribute (
+           (UINT32)(ArmReadCurrentEL () >> 2), mXnBit == SFB_TT_XN ? "XN" : "PXN"));
+   return EFI_SUCCESS;
+ }
++
++VOID
++SfbMemFixupUninstallMemoryAttribute (
++  VOID
++  )
++{
++  if (mHandle != NULL) {
++    (VOID)gBS->UninstallProtocolInterface (mHandle,
++                                           &gEfiMemoryAttributeProtocolGuid,
++                                           &mProtocol);
++    mHandle = NULL;
++  }
++}
+diff --git a/submodules/uefi/edk2/QcomModulePkg/Library/SfbMemFixupLib/SfbMemFixup.c b/submodules/uefi/edk2/QcomModulePkg/Library/SfbMemFixupLib/SfbMemFixup.c
+index 061fc9f..2d535c6 100644
+--- a/submodules/uefi/edk2/QcomModulePkg/Library/SfbMemFixupLib/SfbMemFixup.c
++++ b/submodules/uefi/edk2/QcomModulePkg/Library/SfbMemFixupLib/SfbMemFixup.c
+@@ -34,3 +34,12 @@ SfbMemFixupInstall (
+   }
+   return First;
+ }
++
++VOID
++SfbMemFixupUninstall (
++  VOID
++  )
++{
++  SfbMemFixupUninstallMemmapMerge ();
++  SfbMemFixupUninstallMemoryAttribute ();
++}
+diff --git a/submodules/uefi/edk2/QcomModulePkg/Library/SfbMemFixupLib/SfbMemFixupLib.inf b/submodules/uefi/edk2/QcomModulePkg/Library/SfbMemFixupLib/SfbMemFixupLib.inf
+index 8187e11..dd26718 100644
+--- a/submodules/uefi/edk2/QcomModulePkg/Library/SfbMemFixupLib/SfbMemFixupLib.inf
++++ b/submodules/uefi/edk2/QcomModulePkg/Library/SfbMemFixupLib/SfbMemFixupLib.inf
+@@ -37,7 +37,6 @@
+   MemoryAllocationLib
+   UefiBootServicesTableLib
+   DxeServicesTableLib
+-  SfbConfigStoreLib
+ 
+ [Guids]
+   gEfiFileInfoGuid                  ## CONSUMES (CONFIG\MEMCFG size query)
+@@ -46,3 +45,5 @@
+   gEfiCpuArchProtocolGuid           ## CONSUMES (page table attribute writes)
+   gEfiMemoryAttributeProtocolGuid   ## PRODUCES
+   gEfiRamPartitionProtocolGuid      ## CONSUMES (TZ RAM partition table)
++  gEfiLoadedImageProtocolGuid       ## CONSUMES (own volume for CONFIG\MEMCFG)
++  gEfiSimpleFileSystemProtocolGuid  ## CONSUMES (own volume for CONFIG\MEMCFG)
+diff --git a/submodules/uefi/edk2/QcomModulePkg/Library/SfbMemFixupLib/SfbMemmapMerge.c b/submodules/uefi/edk2/QcomModulePkg/Library/SfbMemFixupLib/SfbMemmapMerge.c
+index afa65e3..88d8a26 100644
+--- a/submodules/uefi/edk2/QcomModulePkg/Library/SfbMemFixupLib/SfbMemmapMerge.c
++++ b/submodules/uefi/edk2/QcomModulePkg/Library/SfbMemFixupLib/SfbMemmapMerge.c
+@@ -44,10 +44,10 @@
+ #include <Library/BaseMemoryLib.h>
+ #include <Library/DebugLib.h>
+ #include <Library/MemoryAllocationLib.h>
+-#include <Library/SfbConfigStore.h>
+ #include <Library/SfbMemFixup.h>
+ #include <Library/UefiBootServicesTableLib.h>
+ #include <Protocol/EFIRamPartition.h>
++#include <Protocol/LoadedImage.h>
+ #include <Protocol/SimpleFileSystem.h>
+ 
+ #include "SfbMemRegions.h"
+@@ -511,6 +511,7 @@ SfbMmReadConfigFile (
+   )
+ {
+   EFI_STATUS                        Status;
++  EFI_LOADED_IMAGE_PROTOCOL        *Li = NULL;
+   EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs = NULL;
+   EFI_FILE_PROTOCOL                *Root = NULL;
+   EFI_FILE_PROTOCOL                *File = NULL;
+@@ -520,7 +521,14 @@ SfbMmReadConfigFile (
+   UINTN                             ReadSize;
+ 
+   *Size = 0;
+-  Status = SfbConfigStoreGetFs (&Fs, NULL);
++  Status = gBS->HandleProtocol (gImageHandle, &gEfiLoadedImageProtocolGuid,
++                                (VOID **)&Li);
++  if (EFI_ERROR (Status) || Li == NULL || Li->DeviceHandle == NULL) {
++    return NULL;
++  }
++  Status = gBS->HandleProtocol (Li->DeviceHandle,
++                                &gEfiSimpleFileSystemProtocolGuid,
++                                (VOID **)&Fs);
+   if (EFI_ERROR (Status) || Fs == NULL) {
+     return NULL;
+   }
+@@ -602,3 +610,29 @@ SfbMemFixupLoadConfig (
+   DEBUG ((EFI_D_INFO, "SFB-MEM: MEMCFG: %u override(s) active\n", mNumOverrides));
+   return Status;
+ }
++
++VOID
++SfbMemFixupUninstallMemmapMerge (
++  VOID
++  )
++{
++  EFI_TPL  Tpl;
++
++  if (mOrigGetMemoryMap != NULL) {
++    Tpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
++    if (gBS->GetMemoryMap == SfbMmHookedGetMemoryMap) {
++      gBS->GetMemoryMap = mOrigGetMemoryMap;
++      gBS->Hdr.CRC32 = 0;
++      gBS->CalculateCrc32 (gBS, gBS->Hdr.HeaderSize, &gBS->Hdr.CRC32);
++    }
++    gBS->RestoreTPL (Tpl);
++    mOrigGetMemoryMap = NULL;
++  }
++  if (mScratch != NULL) {
++    FreePool (mScratch);
++    mScratch = NULL;
++    mScratchSize = 0;
++  }
++  mNumTz = 0;
++  mNumOverrides = 0;
++}
+diff --git a/submodules/uefi/edk2/QcomModulePkg/QcomModulePkg.dsc b/submodules/uefi/edk2/QcomModulePkg/QcomModulePkg.dsc
+index b567e53..28fdfca 100644
+--- a/submodules/uefi/edk2/QcomModulePkg/QcomModulePkg.dsc
++++ b/submodules/uefi/edk2/QcomModulePkg/QcomModulePkg.dsc
+@@ -87,33 +87,15 @@
+   BaseMemoryLib|MdePkg/Library/BaseMemoryLib/BaseMemoryLib.inf
+   LzmaDecompressLib|MdeModulePkg/Library/LzmaCustomDecompressLib/LzmaCustomDecompressLib.inf
+ 
+-  # Support stack for the read-only EXT4 driver below, linked into
+-  # LinuxLoader. FAT volumes are handled by the platform firmware's own FAT
+-  # driver; EnhancedFatDxe is deliberately not linked into this image.
+-  UnicodeCollationEngLib|MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishLib.inf
+-  DiskIoDxeLib|MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoLib.inf
+-  # Read-only EXT4 driver, linked in alongside the FAT stack so the boot menu
+-  # can mount ext4 partitions. Started by hand from SfbStartFatStack,
+-  # exactly like the three above; it binds to Disk I/O handles the connect pass
+-  # has already built and installs Simple File System on the ext4 partition.
+-  Ext4DxeLib|Ext4Pkg/Ext4Dxe/Ext4DxeLib.inf
+-  # Boot menu config store: the FAT container in efisp after the BDS image.
+-  SfbConfigStoreLib|QcomModulePkg/Library/SfbConfigStoreLib/SfbConfigStoreLib.inf
+-  # Security policy: SECURITY certs in the container, fastboot challenge
+-  # authorization and PE image signature verification.
+-  SfbSecurityLib|QcomModulePkg/Library/SfbSecurityLib/SfbSecurityLib.inf
+-  # Platform memory fix-ups for EFI-stub kernels: EFI_MEMORY_ATTRIBUTE_PROTOCOL
+-  # (fresh EfiLoaderCode is execute-never on this firmware) and the
+-  # GetMemoryMap merge exposing TZ-usable DDR the firmware map omits.
+-  SfbMemFixupLib|QcomModulePkg/Library/SfbMemFixupLib/SfbMemFixupLib.inf
+-  OrderedCollectionLib|MdePkg/Library/BaseOrderedCollectionRedBlackTreeLib/BaseOrderedCollectionRedBlackTreeLib.inf
+-  TimeBaseLib|EmbeddedPkg/Library/TimeBaseLib/TimeBaseLib.inf
+-  # Security-boot crypto: mbedtls-backed BaseCryptLib (X.509 parse, RSA/ECDSA
+-  # verify, SHA-256, PKCS#7). Trimmed mbedtls config keeps BDS under 1 MiB.
+-  MbedTlsLib|CryptoPkg/Library/MbedTlsLib/MbedTlsLib.inf
+-  BaseCryptLib|CryptoPkg/Library/BaseCryptLibMbedTls/BaseCryptLib.inf
+-  RngLib|MdePkg/Library/BaseRngLibNull/BaseRngLibNull.inf
+-  SynchronizationLib|MdePkg/Library/BaseSynchronizationLib/BaseSynchronizationLib.inf
++  !if $(SFB_MINIMAL_BUILD) == 0
++    # Full rescue profile: read-only EXT4 stack and EFI-stub memory fix-ups.
++    UnicodeCollationEngLib|MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishLib.inf
++    DiskIoDxeLib|MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoLib.inf
++    Ext4DxeLib|Ext4Pkg/Ext4Dxe/Ext4DxeLib.inf
++    SfbMemFixupLib|QcomModulePkg/Library/SfbMemFixupLib/SfbMemFixupLib.inf
++    OrderedCollectionLib|MdePkg/Library/BaseOrderedCollectionRedBlackTreeLib/BaseOrderedCollectionRedBlackTreeLib.inf
++    TimeBaseLib|EmbeddedPkg/Library/TimeBaseLib/TimeBaseLib.inf
++  !endif
+ 
+ 
+ [LibraryClasses.ARM]
+@@ -138,7 +120,7 @@
+   # backslashes to forward slashes, which delivered /"canoe/" to the compiler
+   # - a token sequence, not a string literal - and broke every consumer of
+   # this macro on the next full rebuild.
+-  GCC:*_*_*_CC_FLAGS = -DPRODUCT_NAME='"$(BOARD_BOOTLOADER_PRODUCT_NAME)"'
++  GCC:*_*_*_CC_FLAGS = -DPRODUCT_NAME=\"$(BOARD_BOOTLOADER_PRODUCT_NAME)\"
+ 
+   GCC:*_*_*_DLINK_FLAGS = $(CLANG_EXTRA_DLINK_FLAGS)
+   !ifdef $(TARGET_AUDIO_FRAMEWORK)
+@@ -231,7 +213,7 @@
+       GCC:*_*_*_CC_FLAGS = -DBUILD_USES_RECOVERY_AS_BOOT
+   !endif
+   !ifdef $(INIT_BIN)
+-      GCC:*_*_*_CC_FLAGS = -DINIT_BIN='"$(INIT_BIN)"'
++      GCC:*_*_*_CC_FLAGS = -DINIT_BIN=\"$(INIT_BIN)\"
+   !endif
+   !if $(NAND_SQUASHFS_SUPPORT)
+       GCC:*_*_*_CC_FLAGS = -DNAND_SQUASHFS_SUPPORT
+@@ -278,6 +260,21 @@
+   !if $(AUTO_VIRT_ABL)
+       GCC:*_*_*_CC_FLAGS = -DAUTO_VIRT_ABL
+   !endif
++  !if $(SFB_MINIMAL_BUILD) == 1
++      GCC:*_*_*_CC_FLAGS = -DSFB_MINIMAL_BUILD=1
++  !else
++      GCC:*_*_*_CC_FLAGS = -DSFB_MINIMAL_BUILD=0
++  !endif
++  !if $(ENABLE_PMIC_WDOG_DISABLE) == 1
++      GCC:*_*_*_CC_FLAGS = -DENABLE_PMIC_WDOG_DISABLE=1
++  !else
++      GCC:*_*_*_CC_FLAGS = -DENABLE_PMIC_WDOG_DISABLE=0
++  !endif
++  !if $(ENABLE_NVRAM_PERSIST) == 1
++      GCC:*_*_*_CC_FLAGS = -DENABLE_NVRAM_PERSIST=1
++  !else
++      GCC:*_*_*_CC_FLAGS = -DENABLE_NVRAM_PERSIST=0
++  !endif
+ 
+ 
+ [PcdsFixedAtBuild.common]
+@@ -311,6 +308,27 @@
+ ################################################################################
+ [Components.common]
+ 
++!if $(SFB_MINIMAL_BUILD) == 1
++	QcomModulePkg/Application/LinuxLoader/LinuxLoaderMinimal.inf {
++		<LibraryClasses>
++			DxeServicesTableLib|MdePkg/Library/DxeServicesTableLib/DxeServicesTableLib.inf
++			UefiLib|MdePkg/Library/UefiLib/UefiLib.inf
++			UefiApplicationEntryPoint|MdePkg/Library/UefiApplicationEntryPoint/UefiApplicationEntryPoint.inf
++			CacheMaintenanceLib|ArmPkg/Library/ArmCacheMaintenanceLib/ArmCacheMaintenanceLib.inf
++			ArmLib|ArmPkg/Library/ArmLib/ArmBaseLib.inf
++			BaseLib|MdePkg/Library/BaseLib/BaseLib.inf
++			DevicePathLib|MdePkg/Library/UefiDevicePathLib/UefiDevicePathLib.inf
++			HobLib|MdePkg/Library/DxeHobLib/DxeHobLib.inf
++			PerformanceLib|MdeModulePkg/Library/DxePerformanceLib/DxePerformanceLib.inf
++			DebugPrintErrorLevelLib|MdePkg/Library/BaseDebugPrintErrorLevelLib/BaseDebugPrintErrorLevelLib.inf
++
++			FdtLib|EmbeddedPkg/Library/FdtLib/FdtLib.inf
++			LibUfdt|EmbeddedPkg/Library/LibUfdt/LibUfdt.inf
++			ArmSmcLib|ArmPkg/Library/ArmSmcLib/ArmSmcLib.inf
++			StackCanary|QcomModulePkg/Library/StackCanary/StackCanary.inf
++			FastbootLib|QcomModulePkg/Library/FastbootLib/FastbootLib.inf
++	}
++!else
+ 	QcomModulePkg/Application/LinuxLoader/LinuxLoader.inf {
+ 		<LibraryClasses>
+ 			DxeServicesTableLib|MdePkg/Library/DxeServicesTableLib/DxeServicesTableLib.inf
+@@ -330,3 +348,4 @@
+ 			StackCanary|QcomModulePkg/Library/StackCanary/StackCanary.inf
+ 			FastbootLib|QcomModulePkg/Library/FastbootLib/FastbootLib.inf
+ 	}
++!endif
+diff --git a/submodules/uefi/edk2/QcomModulePkg/QcomModulePkg.fdf b/submodules/uefi/edk2/QcomModulePkg/QcomModulePkg.fdf
+index 226f6fb..6f0ca35 100755
+--- a/submodules/uefi/edk2/QcomModulePkg/QcomModulePkg.fdf
++++ b/submodules/uefi/edk2/QcomModulePkg/QcomModulePkg.fdf
+@@ -114,7 +114,11 @@ READ_LOCK_CAP      = TRUE
+ READ_LOCK_STATUS   = TRUE
+ FvNameGuid         = 046fae99-cf2e-49ed-a6a8-a1488b7e80d3
+ 
++!if $(SFB_MINIMAL_BUILD) == 1
++INF QcomModulePkg/Application/LinuxLoader/LinuxLoaderMinimal.inf
++!else
+ INF QcomModulePkg/Application/LinuxLoader/LinuxLoader.inf
++!endif
+ 
+ [FV.FVMAIN_COMPACT]
+ FvAlignment        = 8

@@ -1,0 +1,35 @@
+[workspace]
+
+[package]
+name = "efiloader-driver"
+version = "0.2.0"
+edition = "2024"
+description = "Per-target resident UEFI Boot Service Driver for SM8975/Qcom EFI Loader"
+default-run = "redmagic-sm8975"
+
+[features]
+default = []
+# Target selection features (mutually exclusive at build invocation via --bin + --features)
+target-redmagic-sm8975 = []
+target-vivo-pd2606 = []
+
+[[bin]]
+name = "redmagic-sm8975"
+path = "src/targets/redmagic_sm8975.rs"
+required-features = ["target-redmagic-sm8975"]
+
+[[bin]]
+name = "vivo-pd2606"
+path = "src/targets/vivo_pd2606.rs"
+required-features = ["target-vivo-pd2606"]
+
+[dependencies]
+font8x8 = { version = "0.3.1", default-features = false, features = ["unicode"] }
+uefi = { version = "0.41.0", features = ["alloc", "global_allocator", "panic_handler"] }
+uefi-raw = "0.17.0"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+panic = "abort"

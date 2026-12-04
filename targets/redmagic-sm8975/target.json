@@ -1,0 +1,19 @@
+{
+  "target": "redmagic-sm8975",
+  "display_name": "RedMagic SM8975 (Hawi)",
+  "product_name": "sm8975",
+  "arch": "AARCH64",
+  "qmcs_image_bytes": 31457280,
+  "qmcs_bpb_template": "tools/templates/qmcs_bpb_4k.bin",
+  "driver": {
+    "enabled": true,
+    "feature": "target-redmagic-sm8975",
+    "bin": "redmagic-sm8975",
+    "stage_path": "efisp/MemPatchDrv.efi"
+  },
+  "loader_options": {
+    "enable_pmic_wdog_disable": false,
+    "enable_nvram_persist": false
+  },
+  "notes": "RedMagic SM8975 uses RAM-hooked uefisecapp_a for BootNext=0x7777 -> \\EFI\\Boot\\BootMenu.efi (zero RPMB writes). PMIC watchdog does not trip on RedMagic, so enable_pmic_wdog_disable defaults to false."
+}
