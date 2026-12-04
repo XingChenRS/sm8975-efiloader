@@ -1,0 +1,102 @@
+## @file LinuxLoaderMinimal.inf
+# Unified SM8975/Qcom EFI Loader (MINIMAL RELEASE profile).
+# ONLY compiles: silent driver hook on normal boot + minimal 2-item GOP menu
+# (Superfastboot / No Patch fallback). All other modules (USB MSC, Browser,
+# Ext4Dxe, SfbMemFixup, LogFS, Power submenu) are excluded.
+# NOTE: Not recommended during active development.
+##
+
+[Defines]
+	INF_VERSION                    = 0x00010006
+	BASE_NAME                      = LinuxLoader
+	FILE_GUID                      = f536d559-459f-48fa-8bbc-43b554ecae8d
+	MODULE_TYPE                    = UEFI_APPLICATION
+	VERSION_STRING                 = 1.0
+	ENTRY_POINT                    = LinuxLoaderEntry
+
+[BuildOptions]
+	GCC:*_*_*_CC_FLAGS = $(LLVM_ENABLE_SAFESTACK) $(LLVM_SAFESTACK_USE_PTR) $(LLVM_SAFESTACK_COLORING)
+
+[BuildOptions.AARCH64]
+	GCC:*_*_*_CC_FLAGS = $(SDLLVM_COMPILE_ANALYZE) $(SDLLVM_ANALYZE_REPORT)
+	GCC:*_*_*_CC_FLAGS = $(UBSAN_UEFI_GCC_FLAG_UNDEFINED)
+	GCC:*_*_*_CC_FLAGS = $(UBSAN_UEFI_GCC_FLAG_ALIGNMENT)
+	GCC:*_*_*_CC_FLAGS = $(PVMFW_USE_DUMMY_BCC)
+
+[Sources]
+	LinuxLoader.c
+	UiFont8x8.h
+	UiGop.h
+	UiGop.c
+	PmicWdog.h
+	PmicWdog.c
+
+[Packages]
+	ArmPkg/ArmPkg.dec
+	MdePkg/MdePkg.dec
+	EmbeddedPkg/EmbeddedPkg.dec
+	ArmPlatformPkg/ArmPlatformPkg.dec
+	MdeModulePkg/MdeModulePkg.dec
+	QcomModulePkg/QcomModulePkg.dec
+
+[LibraryClasses]
+	DxeServicesTableLib
+	UefiLib
+	UefiApplicationEntryPoint
+	ArmLib
+	BaseLib
+	DebugLib
+	DevicePathLib
+	DebugPrintErrorLevelLib
+	TimerLib
+	StackCanary
+	FastbootLib
+	PrintLib
+	MemoryAllocationLib
+	UefiRuntimeServicesTableLib
+
+[Guids]
+	gEfiFileInfoGuid
+	gEfiFileSystemInfoGuid
+	gEfiPartitionTypeGuid
+	gEfiEmmcRpmbPartitionGuid
+	gEfiEmmcGppPartition1Guid
+	gEfiEmmcUserPartitionGuid
+	gEfiNandUserPartitionGuid
+	gEfiPlatPartitionTypeGuid
+	gEfiSdRemovableGuid
+	gEfiGlobalVariableGuid
+	gEfiBootImgPartitionGuid
+	gEfiRecoveryImgPartitionGuid
+	gEfiUfsLU0Guid
+	gEfiUfsLU1Guid
+	gEfiUfsLU2Guid
+	gEfiUfsLU3Guid
+	gEfiUfsLU4Guid
+	gEfiUfsLU5Guid
+	gEfiUfsLU6Guid
+	gEfiUfsLU7Guid
+	gEfiNvme0Guid
+
+[Protocols]
+	gEfiGraphicsOutputProtocolGuid
+	gEfiSimpleTextInputExProtocolGuid
+	gEfiBlockIoProtocolGuid
+	gEfiLoadedImageProtocolGuid
+	gEfiDevicePathProtocolGuid
+	gEfiSimpleFileSystemProtocolGuid
+	gEfiPartitionInfoProtocolGuid
+	gEfiPartitionRecordGuid
+	gEfiResetReasonProtocolGuid
+	gEfiPlatformInfoProtocolGuid
+	gEfiChipInfoProtocolGuid
+	gQcomPmicVersionProtocolGuid
+	gEfiMemCardInfoProtocolGuid
+	gEfiPrint2ProtocolGuid
+	gQcomRngProtocolGuid
+
+[FixedPcd]
+	gQcomTokenSpaceGuid.EnableMdtpSupport
+
+[Depex]
+	TRUE

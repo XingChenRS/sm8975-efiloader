@@ -1,0 +1,51 @@
+## @file
+#  Preload: qmcs\efisp\Preload.efi helper.
+#
+#  Mounts the "qmcs" partition, disables the PMIC PON watchdog, ensures a
+#  Boot#### for itself exists and is in BootOrder, sets BootNext, then loads
+#  \efisp\BDS.efi.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+#
+#  Copyright © 2002-2026 NekoYuzu (MlgmXyysd) All Rights Reserved.
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = Preload
+  FILE_GUID                      = 5D2F7A91-3C6E-4B8A-9F1D-2E7B4C6A9D50
+  MODULE_TYPE                    = UEFI_APPLICATION
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = UefiMain
+
+[Sources]
+  Preload.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  HawiSiliconPkg/QualcommSiliconPkg.dec
+  QualcommCommonSiliconPkg/QualcommCommonSiliconPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  BlkIoHandleLib
+  DevicePathLib
+  MemoryAllocationLib
+  MountFatLib
+  UefiApplicationEntryPoint
+  UefiBootManagerLib
+  UefiBootServicesTableLib
+  UefiLib
+  UefiRuntimeServicesTableLib
+
+[Protocols]
+  gEfiLoadedImageProtocolGuid
+  gQcomPmicPwrOnProtocolGuid
+
+[Guids]
+  gEfiGlobalVariableGuid
+
+[Depex]
+  TRUE

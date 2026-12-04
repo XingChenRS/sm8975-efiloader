@@ -1,0 +1,19 @@
+{
+  "target": "vivo-pd2606",
+  "display_name": "vivo PD2606 (SM8975)",
+  "product_name": "pd2606",
+  "arch": "AARCH64",
+  "qmcs_image_bytes": 31457280,
+  "qmcs_bpb_template": "tools/templates/qmcs_bpb_4k.bin",
+  "driver": {
+    "enabled": true,
+    "feature": "target-vivo-pd2606",
+    "bin": "vivo-pd2606",
+    "stage_path": "efisp/MemPatchDrv.efi"
+  },
+  "loader_options": {
+    "enable_pmic_wdog_disable": true,
+    "enable_nvram_persist": false
+  },
+  "notes": "vivo PD2606 enables PMIC PON watchdog disable by default (matching reference Preload.c). NVRAM/RPMB BootOrder persistence remains disabled until explicitly enabled in the persistence phase."
+}

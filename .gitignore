@@ -1,0 +1,18 @@
+# Build outputs, extracted partition dumps, and binaries
+/dist/
+/dumps/
+/driver/target/
+*.efi
+*.img
+
+# Vendor EDK2 build intermediates (vendor/gbl_root_canoe is tracked as an independent repo)
+/vendor/
+
+# Python / OS / IDE noise
+__pycache__/
+*.pyc
+*.pyo
+*.swp
+.DS_Store
+Thumbs.db
+*.log
