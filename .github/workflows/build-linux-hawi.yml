@@ -34,7 +34,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential ccache bc bison flex libssl-dev libelf-dev dwarves \
-            device-tree-compiler cpio gzip curl ca-certificates \
+            device-tree-compiler cpio gzip busybox-static curl ca-certificates \
             grub-efi-arm64-bin grub-common xz-utils
 
       - name: Cache ccache for fast incremental kernel builds
@@ -119,23 +119,35 @@ jobs:
           make -j"$(nproc)" CC="ccache gcc" Image qcom/hawi-redmagic-nx819j.dtb
           ccache -s
 
-      - name: Build minimal ARM64 Alpine debug initramfs
+      - name: Build minimal native ARM64 BusyBox debug initramfs
         run: |
-          mkdir -p initramfs
-          curl -fsSL https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/alpine-minirootfs-3.21.3-aarch64.tar.gz \
-            | tar -xz -C initramfs
+          mkdir -p initramfs/{bin,sbin,etc,proc,sys,dev,usr/bin,usr/sbin,mnt,root}
+          cp /bin/busybox initramfs/bin/busybox
+          chmod 755 initramfs/bin/busybox
+          for cmd in sh ash ls cat dmesg mount umount mkdir mknod echo grep sed awk \
+                     uname ip ifconfig ps top free sleep reboot poweroff clear \
+                     lsblk blkid fdisk mdev vi less head tail; do
+            ln -sf busybox "initramfs/bin/$cmd"
+          done
           cat > initramfs/init << 'EOF'
           #!/bin/sh
+          /bin/busybox --install -s /bin
           mount -t proc proc /proc
           mount -t sysfs sysfs /sys
           mount -t devtmpfs devtmpfs /dev
-          echo "=== SM8975 (NX819J) Mainline Linux Stage-1 Initramfs ===" > /dev/kmsg
-          uname -a > /dev/kmsg
-          lsblk 2>/dev/null > /dev/kmsg || cat /proc/partitions > /dev/kmsg
+          echo ""
+          echo "============================================================"
+          echo " SM8975 (RedMagic NX819J / Hawi) Mainline Linux Bring-up!"
+          echo "============================================================"
+          uname -a
+          cat /proc/cmdline
+          cat /proc/partitions
+          echo "=== SM8975 (NX819J) Mainline Linux Stage-1 Initramfs OK ===" > /dev/kmsg
           exec /bin/sh
           EOF
           chmod +x initramfs/init
           (cd initramfs && find . -print0 | cpio --null -ov --format=newc | gzip -9) > initramfs.cpio.gz
+          ls -lh initramfs.cpio.gz
 
       - name: Assemble efi_esp overlay with GRUB ARM64
         run: |
