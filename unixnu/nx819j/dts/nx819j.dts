@@ -26,7 +26,8 @@
 	#size-cells = <2>;
 	interrupt-parent = <&gic>;
 
-	/* Contiguous 4 GiB high-memory window inside UEFI's 7664 MiB CONV block */
+	/* 4 GiB inside the 7664 MiB CONV bank. owned_memory_size is 2 GiB so
+	   DarwinBoot cannot pick the separate 761 MiB bank at 0x880000000. */
 	memory@8c0000000 {
 		device_type = "memory";
 		reg = <0x08 0xc0000000 0x01 0x00000000>;
