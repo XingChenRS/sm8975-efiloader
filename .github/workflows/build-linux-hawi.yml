@@ -40,7 +40,7 @@ jobs:
       - name: Shallow clone mainline Linux (${{ inputs.kernel_ref }})
         run: |
           git clone --depth=1 --branch "${{ inputs.kernel_ref }}" \
-            https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git linux-src
+            https://github.com/torvalds/linux.git linux-src
 
       - name: Stage hawi-redmagic-nx819j.dts into kernel tree
         run: |

@@ -22,6 +22,17 @@ include = [
 
 [kernel]
 defconfig = "nx819j_ipados27_defconfig"
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "build-libpthread-kernel.py",
+  "component:RamBlock",
+  "component:AppleKeyStoreState",
+  "build-gop-legacy-display-27.py",
+  "build-fileset-release-reference.py --tree . --lto",
+]
 config_fragments = ["arch:configs/common.config", "os:configs/ipados.config"]
 patch_series = [
   "arch:patches/xnu/series",
@@ -58,6 +69,15 @@ unixnu = "../UniXNU"
 
 [os_overrides."ipados-17.7.11-21H461".kernel]
 defconfig = "nx819j_ipados17_defconfig"
+archives = [
+  "build-corecrypto-14.py",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "component:SoftwareAES",
+  "build-libpthread-kernel.py",
+  "component:RamBlock",
+  "component:AppleKeyStoreState",
+]
 config_fragments = ["arch:configs/common.config", "os:configs/ipados.config"]
 patch_series = [
   "arch:patches/xnu/series",
