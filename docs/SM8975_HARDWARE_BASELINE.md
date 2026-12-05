@@ -63,16 +63,16 @@
 | 子系统 | 硬件型号 / 实测特征 | 物理基址 / 中断 / IOMMU | 主线 Linux 7.4+ 状态 | UniXNU 参考组件 |
 | :--- | :--- | :--- | :--- | :--- |
 | **GCC 时钟** | Hawi Global Clock Controller | `0x00100000` | **已进主线** (`CLK_HAWI_GCC`, `CLK_HAWI_TCSRCC`, `CLK_HAWI_GPUCC`) | 由 UEFI 保持开启 |
-| **TLMM GPIO** | Hawi Pinctrl | `0x0f000000` | **已进主线** (`hawi.dtsi`) | 需查键位/复位引脚 |
-| **SPMI / PMIC** | 3 路 SPMI (`spmi-0/1/2`), `pmh0104` / `pmih010x` | `0x0c400000` | **已进主线** (`pmh0104-hawi.dtsi`) | `ShengPlatformPower` 参考 |
-| **UFS 4.10 存储** | `XBSTOR XBUSC1B19A9TF2` 256GB (Gear5 L2) | UFSHCI `0x01d84000` (`std`/`ice`/`mcq`), PHY `0x01d80000`, `ESPI 329`, `apps-smmu SID=0x0060` | **已进主线** (`qcom,hawi-ufshc` + `qcom,hawi-qmp-ufs-phy`) | `ShengUfs` / `NativeUfs`（SID `0x60` 吻合，需适配 ESPI 329 & MCQ） |
-| **USB 3 / Type-C** | Synopsys DWC3 + `eUSB2` + `QMP USB3/DP` + `pmih010x` repeater | DWC3 `0x0a600000`, eUSB2 `0x00fe3000`, QMP `0x00fe8000` | **已进主线** (`qcom,hawi-m31-eusb2-phy`, `qcom,hawi-qmp-usb3-dp-phy`)；支持 DP Alt Mode | 初期优先 GOP + RamBlock/UFS |
+| **TLMM GPIO** | Hawi Pinctrl (227 GPIOs) | **`0x0f100000`** (`ESPI 272`，注：Android 下游 DT 写 `0x0f000000` 带 `+0x100000` 内部偏移，裸机/UniXNU 务必用 `0x0f100000`!) | **已进主线** (`hawi.dtsi`) | 需避开 `0x0f000000` 偏移坑 |
+| **SPMI / PMIC** | 8 颗 PMIC (`pmk8850`/`pmh0101`/`pmh0104`/`pmh0110`/`pmd8028`/`pmih0108`/`pmr735d`/`pm8010`) | `0x0c400000`（与公版 `hawi-mtp.dts` 100% 重合） | **已进主线** (`hawi-mtp.dts` + `pmh0104-hawi.dtsi`) | `ShengPlatformPower` 参考 |
+| **UFS 4.10 存储** | `XBSTOR XBUSC1B19A9TF2` 256GB (Gear5 L2) | UFSHCI `0x01d84000` (`std`/`ice`/`mcq`), PHY `0x01d80000`, `ESPI 329`, `apps-smmu SID=0x0060` | **已进主线** (`qcom,hawi-ufshc` + `qcom,hawi-qmp-ufs-phy`) | 参考 SM8850 `pudding` 轮询 UFSHCI 绕开 ESPI 329（SID `0x60` 吻合） |
+| **USB 3 / Type-C** | Synopsys DWC3 + `eUSB2` + `QMP USB3/DP` + `pmih0108` repeater (`L15B`/`L5B`) | DWC3 `0x0a600000`, eUSB2 `0x00fe3000`, QMP `0x00fe8000` | **已进主线** (`hawi-mtp.dts` 已配 `pmic-glink` + `otg`) | 初期优先 GOP + RamBlock/UFS |
 | **显示 (GOP / DSI)** | `RM692M0 6.85"` `1216x2688` DSC CMD (60/120/185Hz) | UEFI GOP `splash_region@0xF8C60000` | Stage 1：`simple-framebuffer` 开箱即亮；Stage 3：DRM/MSM + DSC 面板驱动 | `GopFramebuffer` 直接复用 UEFI GOP |
-| **触摸屏** | **Synaptics TCM (`synaptics,tcm-spi`)** | QUP `1ac0000.geniqup` → `spi@1a80000` (`spi20`), `ESPI 920`, GPIO IRQ `158` (`0x9e`) | 主线 `qcom-geni-spi` + 移植 Synaptics TCM SPI 驱动 | `QcomGeniSpi` + `PaganiInput` 参考 |
-| **Wi-Fi / PCIe** | Qualcomm **`17cb:1111`** (PCIe0) | PCIe0 `0x01c00000`, PCIe1 `0x01c18000` | `qcom,hawi-pcie` **已进主线**；需为 `ath12k` 适配 `17cb:1111` + 提取本机固件 | 后期研究 / USB 网卡优先 |
+| **触摸屏** | **Synaptics TCM (`synaptics,tcm-spi`)** | `qupv3_4` → `spi19@0x01a80000` (`ESPI 920`), IRQ `TLMM 158`, RST `TLMM 66`, `vdd=L4B (1.8V)`, `avdd=L14B (3.2V)`, `19.2 MHz` | 主线 `qcom-geni-spi` + 移植社区 `synaptics_tcm_spi` 驱动 | 与 SM8850 `pudding` 同款，复用 `QcomGeniSpi` + `PaganiInput` |
+| **Wi-Fi / PCIe** | Qualcomm **Fig (`17cb:1111`)** (PCIe0) | PCIe0 `0x01c00000` (`wake=104`, `rst=102`), 固件全在 `images/modem_a.img:/image/fig/` (`amss20.bin`/`bdwlan.*`/`phy_ucode20.elf`) | `qcom,hawi-pcie` **已进主线**；需跟进 `ath12k` 对 `Fig (17cb:1111)` 支持 | 后期研究 / USB 网卡优先 |
 | **GPU** | Adreno Gen8 (`gen81100_gmu.bin` / `zap.mbn`) | KGSL `0x03d00000`, GMU `0x03d37000`, SMMU `0x03da0000` | `CLK_HAWI_GPUCC` 已进 7.4，跟进 Adreno Gen8 / Mesa Turnip | 初期软件渲染 |
-| **调试串口** | GENI Debug UART7 (`chosen/stdout-path`) | `0x00a9c000` (`geniqup@ac0000`), `ESPI 899` | `qcom,geni-debug-uart` 已进主线 | XNU 串口 + `ramoops` 双保险 |
-| **按键 & 风扇** | `pmic_pwrkey`, `pmic_resin` (Vol-), `gpio_keys` (`vol_up=0x73`, `fun_key=0xc3`), `soc_fan` | `pinctrl@f000000` | 标准 `gpio-keys` + PMIC PON 按键 + PWM 风扇 | GPIO/PMIC 按键 |
+| **调试串口** | GENI Debug UART7 (`chosen/stdout-path`) | `0x00a9c000` (`qupv3_1`), `ESPI 899` | **已进主线** (`hawi-mtp.dts` 已启用 `serial0 = &uart7`) | XNU 串口 + `ramoops` 双保险 |
+| **按键 & 风扇 & 外设** | `vol_up` (`TLMM 101`), `fun_key` (`TLMM 188`), `soc_fan` (`pmh0101` en=`gpio10`, pwm=`gpio6` 25kHz, tach=`TLMM 214`), `aw882xx@0x34/0x35`, `goodix_fp` (`TLMM 99/215`, `L7M`) | `tlmm@0x0f100000` + `pmh0101@1` | `vol_up`/`vol_down` 已在 `hawi-mtp.dts`；`fun_key` 已合入 `hawi-redmagic-nx819j.dts` | GPIO/PMIC 按键 |
 
 ---
 

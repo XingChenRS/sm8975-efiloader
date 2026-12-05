@@ -75,6 +75,12 @@ fastboot oem refresh
    make -j$(nproc) ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- Image qcom/hawi-redmagic-nx819j.dtb
    ```
 
+5. **离线提取本机签名固件（供 `remoteproc` / ADSP / CDSP / Modem / `pmic-glink` USB-C PD 复用）**：
+   ```powershell
+   python tools/extract_qcom_fw.py --out dist/linux-firmware
+   ```
+   将生成的 `dist/linux-firmware/qcom/hawi/` 拷贝至 Linux 根分区的 `/lib/firmware/qcom/hawi/` 即可（ADSP/CDSP/Modem/IPA/SoCCP `.mbn` 路径与上游 `hawi-mtp.dts` 100% 匹配）。
+
 ---
 
 ## 4. 首启内核命令行与免串口排错闭环
