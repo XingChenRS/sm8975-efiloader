@@ -34,6 +34,7 @@ archives = [
 config_fragments = ["arch:configs/common.config", "os:configs/ipados.config"]
 patch_series = [
   "arch:patches/xnu/series",
+  "soc:patches/xnu-12377/series",
   "os:patches/xnu/series",
   "device:patches/xnu-12377/series",
 ]
