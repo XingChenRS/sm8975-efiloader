@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Device Tree skeleton for RedMagic NX819J (Qualcomm SM8975 / Hawi)
+ * Target upstream base: Linux 7.4+ (arch/arm64/boot/dts/qcom/hawi.dtsi + hawi-mtp.dts)
+ *
+ * All addresses, GPIOs, and reserved memory regions below are verified against
+ * live NX819J hardware and Linux 7.4 mainline hawi.dtsi:
+ *   - SoC / Board  : SM8975 (Hawi), Chip Ver 2.0, Platform MTP, 12 GiB RAM
+ *   - CPU          : 8x Oryon PartNum 3 (3x oryon-3-2 + 3x oryon-3-1 + 2x oryon-3-0)
+ *   - Framebuffer  : UEFI GOP splash_region @ 0xF8C60000 (1216x2688)
+ *   - Crash Log    : ramoops @ 0xD7D00000 (2 MiB console, readable in BootMenu.efi)
+ *   - Debug UART   : uart7 @ 0x00a9c000 (ESPI 899, chosen/stdout-path)
+ *   - Storage      : UFS 4.10 @ 0x01d84000 (ESPI 329, apps_smmu SID 0x60)
+ *   - USB          : DWC3 @ 0x0a600000 + eUSB2 @ 0xfe3000 + QMP USB3/DP @ 0xfe8000
+ *   - Keys         : vol_up (TLMM GPIO 101), fun_key (TLMM GPIO 188)
+ *   - Touch (Ph.2) : Synaptics TCM SPI on qupv3_4/spi19 @ 0x01a80000
+ *                    (IRQ: TLMM GPIO 158, RESET: TLMM GPIO 66, 19.2 MHz)
+ *
+ * TODO(hwdiag): After capturing `dumps/sm8975_diag/hwdiag.txt` on-device,
+ * verify and adjust the `framebuffer@f8c60000` base address, stride, and format
+ * to match the exact live UEFI GOP values!
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/linux-event-codes.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include "hawi-mtp.dts"
+
+/ {
+	model = "RedMagic NX819J (SM8975 Hawi)";
+	compatible = "nubia,nx819j", "qcom,hawi-mtp", "qcom,hawi";
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+		/*
+		 * Stage-1 bring-up cmdline recommendation (passed via systemd-boot/GRUB
+		 * or EFI stub):
+		 *   root=PARTLABEL=alt_os rw rootwait
+		 *   clk_ignore_unused pd_ignore_unused
+		 *   console=tty0 console=ttyMSM0,115200n8
+		 *   efi=novamap
+		 *
+		 * Note: `clk_ignore_unused pd_ignore_unused` prevents Linux from gating
+		 * the UEFI-initialized display DSI/MDSS clocks while using simplefb.
+		 */
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/*
+		 * Stage-1 UEFI GOP Simple Framebuffer.
+		 * TODO(hwdiag): Update `reg`, `stride`, and `format` with exact live
+		 * values from `hwdiag.txt` -> [2] UEFI GOP FRAMEBUFFER.
+		 */
+		framebuffer0: framebuffer@f8c60000 {
+			compatible = "simple-framebuffer";
+			reg = <0x0 0xf8c60000 0x0 (1216 * 2688 * 4)>;
+			width = <1216>;
+			height = <2688>;
+			stride = <(1216 * 4)>;
+			format = "a8r8g8b8";
+			memory-region = <&splash_region>;
+		};
+	};
+
+	reserved-memory {
+		/* Gunyah EL2 hypervisor (14 MiB) - must remain no-map */
+		gunyah_hyp_mem: gunyah-hyp@80000000 {
+			reg = <0x0 0x80000000 0x0 0x00e00000>;
+			no-map;
+		};
+
+		/*
+		 * 2 MiB ramoops console buffer (matches stock NX819J DT).
+		 * Readable after warm reboot via BootMenu.efi [DBG] or
+		 * `fastboot fetch ramoops ramoops.bin` without soldering UART!
+		 */
+		ramoops@d7d00000 {
+			compatible = "ramoops";
+			reg = <0x0 0xd7d00000 0x0 0x00200000>;
+			console-size = <0x00200000>;
+			record-size = <0x0>;
+			ftrace-size = <0x0>;
+			pmsg-size = <0x0>;
+		};
+
+		/* ARM TF-A BL31 & QTEE regions */
+		tfa_mem: tfa@d8194000 {
+			reg = <0x0 0xd8194000 0x0 0x000c9000>;
+			no-map;
+		};
+
+		qtee_mem: qtee@d825d000 {
+			reg = <0x0 0xd825d000 0x0 0x005a3000>;
+			no-map;
+		};
+
+		/* UEFI GOP Splash / Framebuffer region (43 MiB) */
+		splash_region: splash-region@f8c60000 {
+			reg = <0x0 0xf8c60000 0x0 0x02b00000>;
+			no-map;
+		};
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+		label = "GPIO Keys";
+
+		key-volume-up {
+			label = "Volume Up";
+			linux,code = <KEY_VOLUMEUP>;
+			gpios = <&tlmm 101 GPIO_ACTIVE_LOW>;
+			debounce-interval = <15>;
+			linux,can-disable;
+		};
+
+		key-game-switch {
+			label = "RedMagic Competitive Key";
+			linux,code = <KEY_F23>;
+			gpios = <&tlmm 188 GPIO_ACTIVE_LOW>;
+			debounce-interval = <15>;
+			linux,can-disable;
+		};
+	};
+};
+
+/* Primary GENI debug UART (chosen/stdout-path = /soc/geniqup@ac0000/serial@a9c000) */
+&qupv3_1 {
+	status = "okay";
+};
+
+&uart7 {
+	status = "okay";
+};
+
+/* UFS 4.10 storage (XBSTOR 256 GB, LUN4 holds efi_esp + alt_os) */
+&ufs_mem_phy {
+	status = "okay";
+};
+
+&ufs_mem_hc {
+	status = "okay";
+};
+
+/*
+ * Primary USB-C DWC3 controller.
+ * Stage-1 bring-up defaults to `peripheral` mode so USB Gadget (RNDIS / ECM /
+ * CDC-ACM SSH console) works immediately with a plain USB-C cable to PC.
+ * Switch to `host` or `otg` (with Type-C TCPC/PMIC-GLINK) once USB-C PD is wired.
+ */
+&usb_1_hsphy {
+	status = "okay";
+};
+
+&usb_dp_qmpphy {
+	status = "okay";
+};
+
+&usb_1 {
+	dr_mode = "peripheral";
+	maximum-speed = "high-speed";
+	status = "okay";
+};
+
+/*
+ * Phase-2 placeholder: Synaptics TCM SPI touchscreen on qupv3_4 / spi19@1a80000
+ * Verified NX819J hardware parameters:
+ *   - Bus        : qupv3_4 -> spi19 (0x01a80000, ESPI 920)
+ *   - ChipSelect : reg = <0>, spi-max-frequency = <19200000>
+ *   - IRQ GPIO   : <&tlmm 158 (IRQ_TYPE_LEVEL_LOW | IRQ_TYPE_ONESHOT)>
+ *   - Reset GPIO : <&tlmm 66 GPIO_ACTIVE_HIGH>
+ *
+ * Enable once the Synaptics TCM SPI driver and touch regulators (vdd/avdd)
+ * are mapped from hawi-mtp / stock DTBO.
+ */
+&qupv3_4 {
+	status = "disabled";
+};

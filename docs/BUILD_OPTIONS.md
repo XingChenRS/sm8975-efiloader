@@ -11,14 +11,15 @@
 | 编译宏 `SFB_MINIMAL_BUILD` | `0` | `1` |
 | EDK2 INF 入口 | `LinuxLoader.inf` | `LinuxLoaderMinimal.inf` |
 | 正常开机（未按音量下）静默挂驻留驱动 + 回退原生 Android | ✅ | ✅ |
-| 音量下触发大字 GOP 菜单（签名：`mistyluna&sd nw group`） | ✅（6 项） | ✅（极简 2 项） |
-| Superfastboot（`getvar`/`flash`/`erase`/`fetch`/`boot`/`reboot`/`exit`） | ✅ | ✅ |
+| 音量下触发大字 GOP 菜单（签名：`mistyluna&sd nw group`） | ✅（7 项） | ✅（极简 2 项） |
+| Superfastboot（`getvar`/`flash`/`erase`/`fetch` 含 `lunN`/`gptN`/`ramoops`/`hwdiag`/`boot`/`oem refresh`/`exit`） | ✅ | ✅ |
 | No Patch（不挂驱动直进原生 Android） | ✅ | ✅ |
-| USB Mass Storage（导出分区 / 导出整 LUN，支持 RO/RW，音量下或电源键退出） | ✅ | ❌ 不编入 |
-| Volumes & EFI Browser（扁平卷列表，`qmcs` 置顶，FAT + 只读 EXT4 浏览与启动 `.efi`） | ✅ | ❌ 不编入 |
+| USB Mass Storage（导出分区 / 导出整 LUN，支持 RO/RW，RW 退出自动热刷新 GPT 与卷） | ✅ | ❌ 不编入 |
+| Volumes & EFI Browser（扁平卷列表，`qmcs` 置顶，FAT + 只读 EXT4 浏览、一键重扫与启动 `.efi`） | ✅ | ❌ 不编入 |
 | `Ext4DxeLib` + `DiskIoDxeLib` + `UnicodeCollationEngLib` | ✅ | ❌ 不编入 |
 | `SfbMemFixupLib`（UEFI 2.10 `MemoryAttribute` + TZ DDR 合并） | ✅ | ❌ 不编入 |
 | LogFS 查看与转储（`\UefiLog_last.txt` / `\ULg*.txt` → `\UEFILOG.DUMP`，自动跳过 NUL 填充） | ✅ | ❌ 不编入 |
+| Hardware & Ramoops Diag（CPU/EL/16K 页 `TGran16`/GOP/UFS 尾区报告 + `0xD7D00000` 崩溃日志查看与转储） | ✅ | ❌ 不编入 |
 | Power & Reboot 子菜单（Normal / Fastboot / Recovery / EDL / Power Off） | ✅ | ❌ 不编入 |
 
 > [!WARNING]

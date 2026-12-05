@@ -28,6 +28,16 @@
 #define SFB_ADV_MAX_LUNS    MAX_LUNS
 #define SFB_ADV_VOLS_MAX    128
 
+/* Microsoft Basic Data Partition GUID (EBD0A0A2-B9E5-4433-87C0-68B6B72699C7).
+ * Presenting FAT partitions (such as efi_esp / qmcs / logfs) behind this GUID
+ * in the temporary RAM fake-GPT makes Windows auto-assign a drive letter on
+ * attach for drag-and-drop convenience without ever altering the real on-disk
+ * GPT TypeGUID. */
+STATIC CONST EFI_GUID mSfbBasicDataTypeGuid = {
+  0xebd0a0a2, 0xb9e5, 0x4433,
+  { 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7 }
+};
+
 typedef struct {
   EFI_PARTITION_ENTRY    *Entry;
   EFI_BLOCK_IO_PROTOCOL  *BlkIo;
@@ -279,30 +289,76 @@ SfbAdvCollectPartitions (
 /* ---- USB Mass Storage export flows -------------------------------------- */
 
 STATIC
-VOID
-SfbAdvExportPartition (
+BOOLEAN
+SfbAdvIsLikelyFatPartition (
   IN CONST SFB_ADV_PARTITION  *Part
   )
 {
-  BOOLEAN         ReadOnly = TRUE;
-  SFB_SYNTH_DISK  *Disk = NULL;
-  CHAR16          Target[48];
-  CHAR16          Detail[96];
-  UINT64          Bytes;
-  EFI_STATUS      Status;
+  UINT8       *Sec;
+  UINTN       SecSz;
+  EFI_STATUS  Status;
+  BOOLEAN     IsFat = FALSE;
+
+  if (Part == NULL || Part->BlkIo == NULL || Part->BlkIo->Media == NULL) {
+    return FALSE;
+  }
+  /* Always present well-known FAT / ESP partitions as Basic Data to host OS */
+  if (StrCmp (Part->Entry->PartitionName, L"efi_esp") == 0 ||
+      StrCmp (Part->Entry->PartitionName, L"qmcs") == 0 ||
+      StrCmp (Part->Entry->PartitionName, L"logfs") == 0) {
+    return TRUE;
+  }
+  SecSz = Part->BlkIo->Media->BlockSize;
+  if (SecSz < 512) {
+    return FALSE;
+  }
+  Sec = AllocateAlignedPages (EFI_SIZE_TO_PAGES (SecSz),
+                              Part->BlkIo->Media->IoAlign > 1
+                                ? Part->BlkIo->Media->IoAlign : 8);
+  if (Sec == NULL) {
+    return FALSE;
+  }
+  Status = Part->BlkIo->ReadBlocks (Part->BlkIo, Part->BlkIo->Media->MediaId,
+                                    0, SecSz, Sec);
+  if (!EFI_ERROR (Status) && Sec[510] == 0x55 && Sec[511] == 0xAA) {
+    UINT16  Fat16 = (UINT16)(Sec[22] | ((UINT16)Sec[23] << 8));
+    UINT32  Fat32 = (UINT32)Sec[36] | ((UINT32)Sec[37] << 8) |
+                    ((UINT32)Sec[38] << 16) | ((UINT32)Sec[39] << 24);
+    if (Fat16 != 0 || Fat32 != 0) {
+      IsFat = TRUE;
+    }
+  }
+  FreeAlignedPages (Sec, EFI_SIZE_TO_PAGES (SecSz));
+  return IsFat;
+}
+
+STATIC
+VOID
+SfbAdvExportPartitionWithMode (
+  IN CONST SFB_ADV_PARTITION  *Part,
+  IN BOOLEAN                   ReadOnly
+  )
+{
+  SFB_SYNTH_DISK     *Disk = NULL;
+  CONST EFI_GUID     *ExportGuid;
+  CHAR16              Target[48];
+  CHAR16              Detail[96];
+  UINT64              Bytes;
+  EFI_STATUS          Status;
 
   StrnCpyS (Target, ARRAY_SIZE (Target), Part->Entry->PartitionName,
             ARRAY_SIZE (Target) - 1);
-  if (!SfbAdvChooseMountMode (Target, &ReadOnly)) {
-    return;
-  }
+
+  ExportGuid = SfbAdvIsLikelyFatPartition (Part)
+                 ? &mSfbBasicDataTypeGuid
+                 : &Part->Entry->PartitionTypeGUID;
 
   Bytes = (Part->BlkIo->Media->LastBlock + 1) * (UINT64)Part->BlkIo->Media->BlockSize;
   Status = SfbSynthDiskCreate (
              Part->BlkIo,
              0,
              Part->BlkIo->Media->LastBlock + 1,
-             &Part->Entry->PartitionTypeGUID,
+             ExportGuid,
              Part->Entry->PartitionName,
              ReadOnly,
              &Disk
@@ -317,9 +373,67 @@ SfbAdvExportPartition (
   Status = SfbUsbMsdExportBlkIo (&Disk->BlockIo, L"USB MASS STORAGE", Detail, Bytes);
   SfbSynthDiskDestroy (Disk);
 
+  if (!ReadOnly) {
+    UiDrawStatusScreen (UiAccentCyan, L"SYNCING STORAGE...",
+                        L"Refreshing partition & volume caches after RW export",
+                        NULL, 0, L"PLEASE WAIT...");
+    (VOID)SfbRefreshAllStorage ();
+  }
+
   if (EFI_ERROR (Status) && Status != EFI_ABORTED && Status != EFI_MEDIA_CHANGED) {
     UiShowNotice (L"USB MSC FAILED", Detail, Status, TRUE);
   }
+}
+
+STATIC
+VOID
+SfbAdvExportPartition (
+  IN CONST SFB_ADV_PARTITION  *Part
+  )
+{
+  BOOLEAN  ReadOnly = TRUE;
+  CHAR16   Target[48];
+
+  StrnCpyS (Target, ARRAY_SIZE (Target), Part->Entry->PartitionName,
+            ARRAY_SIZE (Target) - 1);
+  if (!SfbAdvChooseMountMode (Target, &ReadOnly)) {
+    return;
+  }
+  SfbAdvExportPartitionWithMode (Part, ReadOnly);
+}
+
+STATIC
+BOOLEAN
+SfbAdvFindPartitionByName (
+  IN  CONST CHAR16       *Name,
+  OUT SFB_ADV_PARTITION  *OutPart
+  )
+{
+  UINT32  Lun;
+  UINT32  MaxLuns;
+
+  SfbEnsurePartitionsEnumerated ();
+  MaxLuns = GetMaxLuns ();
+  if (MaxLuns > SFB_ADV_MAX_LUNS) {
+    MaxLuns = SFB_ADV_MAX_LUNS;
+  }
+
+  for (Lun = 0; Lun < MaxLuns; Lun++) {
+    SFB_ADV_PARTITION  *Parts = NULL;
+    UINTN               Count = SfbAdvCollectPartitions (Lun, &Parts);
+    UINTN               Idx;
+    for (Idx = 0; Idx < Count; Idx++) {
+      if (StrCmp (Parts[Idx].Entry->PartitionName, Name) == 0) {
+        CopyMem (OutPart, &Parts[Idx], sizeof (*OutPart));
+        FreePool (Parts);
+        return TRUE;
+      }
+    }
+    if (Parts != NULL) {
+      FreePool (Parts);
+    }
+  }
+  return FALSE;
 }
 
 STATIC
@@ -349,6 +463,13 @@ SfbAdvExportLun (
                  ReadOnly ? "read-only" : "read-write");
   Status = SfbUsbMsdExportBlkIo (&Disk->BlockIo, L"USB MASS STORAGE", Detail, Lun->Bytes);
   SfbSynthDiskDestroy (Disk);
+
+  if (!ReadOnly) {
+    UiDrawStatusScreen (UiAccentCyan, L"SYNCING STORAGE...",
+                        L"Re-reading UFS GPT & volumes after RW LUN export",
+                        NULL, 0, L"PLEASE WAIT...");
+    (VOID)SfbRefreshAllStorage ();
+  }
 
   if (EFI_ERROR (Status) && Status != EFI_ABORTED && Status != EFI_MEDIA_CHANGED) {
     UiShowNotice (L"USB MSC FAILED", Detail, Status, TRUE);
@@ -492,20 +613,56 @@ SfbRunMassStorageMenu (
   VOID
   )
 {
-  STATIC CONST UI_MENU_ITEM  Items[2] = {
-    { L"[PTN]", L"Export a Partition" },
-    { L"[LUN]", L"Export a Whole LUN" }
-  };
-  INTN  Chosen;
+  STATIC CONST CHAR16 *CONST QuickNames[3] = { L"efi_esp", L"qmcs", L"alt_os" };
+  STATIC CONST CHAR16 *CONST QuickTags[3]  = { L"[ESP]", L"[QMC]", L"[OS ]" };
+  UI_MENU_ITEM               Items[6];
+  CHAR16                     QuickLabels[3][SFB_ADV_ROW_CHARS];
+  SFB_ADV_PARTITION          QuickParts[3];
+  UINTN                      QuickMap[6];
+  UINTN                      Count;
+  UINTN                      Idx;
+  UINTN                      Cursor = 0;
+  INTN                       Chosen;
 
   while (TRUE) {
+    Count = 0;
+    for (Idx = 0; Idx < ARRAY_SIZE (QuickNames); Idx++) {
+      if (SfbAdvFindPartitionByName (QuickNames[Idx], &QuickParts[Idx])) {
+        CHAR16  SizeStr[24];
+        SfbAdvFormatSize (QuickParts[Idx].Bytes, SizeStr, ARRAY_SIZE (SizeStr));
+        UnicodeSPrint (QuickLabels[Idx], sizeof (QuickLabels[Idx]),
+                       L"Quick RW: %s  (%s)", QuickNames[Idx], SizeStr);
+        Items[Count].Tag   = QuickTags[Idx];
+        Items[Count].Label = QuickLabels[Idx];
+        QuickMap[Count]    = Idx;
+        Count++;
+      }
+    }
+
+    Items[Count].Tag   = L"[PTN]";
+    Items[Count].Label = L"Export Any Partition (RO / RW)";
+    QuickMap[Count]    = 100;
+    Count++;
+
+    Items[Count].Tag   = L"[LUN]";
+    Items[Count].Label = L"Export Whole UFS LUN (RO / RW)";
+    QuickMap[Count]    = 101;
+    Count++;
+
+    if (Cursor >= Count) {
+      Cursor = 0;
+    }
     Chosen = UiRunChoiceMenu (L"USB MASS STORAGE",
-                              L"Expose UFS partition or LUN to host via USB",
-                              Items, 2, 0, TRUE);
-    if (Chosen < 0) {
+                              L"FAT/ESP exports auto-mount as drive letter on Windows",
+                              Items, Count, Cursor, TRUE);
+    if (Chosen < 0 || (UINTN)Chosen >= Count) {
       return;
     }
-    if (Chosen == 0) {
+    Cursor = (UINTN)Chosen;
+
+    if (QuickMap[Cursor] < ARRAY_SIZE (QuickNames)) {
+      SfbAdvExportPartitionWithMode (&QuickParts[QuickMap[Cursor]], FALSE);
+    } else if (QuickMap[Cursor] == 100) {
       SfbAdvExportPartitionFlow ();
     } else {
       SfbAdvExportLunFlow ();
@@ -691,7 +848,7 @@ SfbRunVolumesMenu (
   (VOID)SfbStartFatStack ();
 
   Vols      = AllocateZeroPool (SFB_ADV_VOLS_MAX * sizeof (*Vols));
-  MenuItems = AllocateZeroPool (SFB_ADV_VOLS_MAX * sizeof (*MenuItems));
+  MenuItems = AllocateZeroPool ((SFB_ADV_VOLS_MAX + 1) * sizeof (*MenuItems));
   if (Vols == NULL || MenuItems == NULL) {
     if (Vols != NULL) FreePool (Vols);
     if (MenuItems != NULL) FreePool (MenuItems);
@@ -767,16 +924,28 @@ SfbRunVolumesMenu (
       MenuItems[Idx].Label = Vols[Idx].Label;
     }
 
-    if (Cursor >= VolCount) {
+    MenuItems[VolCount].Tag   = L"[REF]";
+    MenuItems[VolCount].Label = L"Rescan Partitions, Volumes & USB Drives";
+
+    if (Cursor > VolCount) {
       Cursor = 0;
     }
     ChosenVol = UiRunChoiceMenu (L"VOLUMES & EFI BROWSER",
                                  L"Select volume to browse files / launch .efi",
-                                 MenuItems, VolCount, Cursor, TRUE);
-    if (ChosenVol < 0 || (UINTN)ChosenVol >= VolCount) {
+                                 MenuItems, VolCount + 1, Cursor, TRUE);
+    if (ChosenVol < 0 || (UINTN)ChosenVol > VolCount) {
       break;
     }
     Cursor = (UINTN)ChosenVol;
+
+    if (Cursor == VolCount) {
+      UiDrawStatusScreen (UiAccentCyan, L"RESCANNING VOLUMES...",
+                          L"Refreshing UFS GPT, FAT/EXT4 & USB Host storage",
+                          NULL, 0, L"PLEASE WAIT...");
+      (VOID)SfbRefreshAllStorage ();
+      (VOID)SfbStartFatStack ();
+      continue;
+    }
 
     (VOID)SfbBrowseVolume (Vols[Cursor].Handle, Vols[Cursor].Label, L"\\");
   }

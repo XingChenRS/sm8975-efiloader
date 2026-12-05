@@ -1,6 +1,7 @@
 # Build outputs, extracted partition dumps, and binaries
 /dist/
 /dumps/
+/images/
 /driver/target/
 *.efi
 *.img

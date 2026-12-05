@@ -26,13 +26,14 @@ qmcs:\EFI\Boot\BootMenu.efi
        │    1. Superfastboot              -> 延迟枚举分区 -> GOP 状态屏 -> FastbootInitialize()
        │    2. No Patch (Native Android)  -> 排空按键 -> 返回 EFI_WARN_STALE_DATA
        │
-       └─ [FULL Profile — 6 项完整救砖能力]
-            1. Superfastboot              -> 延迟枚举分区 -> SM8975 Fastboot (机身默认第 0 项 Return to Boot Menu，支持 SimpleTextInputEx + 高通扫描码)
+       └─ [FULL Profile — 7 项完整救砖与多系统 Bring-up 能力]
+            1. Superfastboot              -> 延迟枚举分区 -> SM8975 Fastboot（支持 fetch <part|lun0..5|gpt0..5|ramoops|hwdiag> 回读与 oem refresh）
             2. No Patch (Native Android)  -> 干净卸载延迟挂载的 Ext4/MemFixup -> 排空按键 -> 返回 EFI_WARN_STALE_DATA
-            3. USB Mass Storage           -> 导出单分区（RAM 伪 GPT）/ 导出整块 UFS LUN（RO/RW，音量下或电源键退出）
-            4. Volumes & EFI Browser      -> 延迟拉起 DiskIo+Ext4Dxe -> 扁平卷列表（[BOOT] qmcs 置顶 -> [FAT ] -> [EXT4]），双端 [<] Back 返回
+            3. USB Mass Storage           -> 一键 Quick RW 导出 efi_esp/qmcs/alt_os + 任意分区/整 LUN（RO/RW）；FAT/ESP 临时 RAM 伪 GPT 映射 Basic Data GUID 使 Windows 自动弹盘符，退出前强制 FlushBlocks 并自动热刷新 GPT/卷缓存
+            4. Volumes & EFI Browser      -> 延迟拉起 DiskIo+Ext4Dxe -> 扁平卷列表（[BOOT] qmcs 置顶 -> [FAT ] -> [EXT4] -> [REF] 一键重扫）
             5. LogFS View & Dump          -> 懒挂载扫描 \UefiLog_last.txt 与 \ULg*.txt，二分跳过末尾 NUL 填充，转储至 qmcs:\UEFILOG.DUMP 并可滚动屏显
-            6. Power & Reboot             -> Normal / Fastboot / Recovery / EDL (9008) / Power Off
+            6. Hardware & Ramoops Diag    -> CPU/CurrentEL/ID_AA64MMFR0(16K 页检测)/GOP/ConfigTables/UFS 尾区诊断 + 0xD7D00000 Ramoops 崩溃日志查看/转储 + 存储热刷新
+            7. Power & Reboot             -> Normal / Fastboot / Recovery / EDL (9008) / Power Off
 ```
 
 ---
