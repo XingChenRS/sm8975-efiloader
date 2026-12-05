@@ -36,8 +36,8 @@ QCOM_MDT_TYPE_MASK = 7 << 24
 QCOM_MDT_TYPE_HASH = 2 << 24
 
 
-class Fat16Image:
-    """Minimal read-only FAT16 reader for Qualcomm modem_a.img."""
+class FatImage:
+    """Minimal read-only FAT12/FAT16 reader for Qualcomm modem_a.img & soccp_a.img."""
 
     def __init__(self, path: Path) -> None:
         self.data = path.read_bytes()
@@ -46,22 +46,37 @@ class Fat16Image:
         self.rsvd = struct.unpack_from("<H", self.data, 14)[0]
         self.nfats = self.data[16]
         self.root_ents = struct.unpack_from("<H", self.data, 17)[0]
+        tot16 = struct.unpack_from("<H", self.data, 19)[0]
+        tot32 = struct.unpack_from("<I", self.data, 32)[0]
+        self.tot_secs = tot16 if tot16 != 0 else tot32
         self.spf = struct.unpack_from("<H", self.data, 22)[0]
         self.fat_off = self.rsvd * self.bps
         self.root_off = (self.rsvd + self.nfats * self.spf) * self.bps
-        self.data_off = self.root_off + self.root_ents * 32
+        root_secs = (self.root_ents * 32 + self.bps - 1) // self.bps
+        self.data_off = self.root_off + root_secs * self.bps
+        data_secs = self.tot_secs - (self.rsvd + self.nfats * self.spf + root_secs)
+        self.total_clusters = data_secs // self.spc
+        self.is_fat12 = self.total_clusters < 4085
+
+    def _next_cluster(self, cl: int) -> int:
+        if self.is_fat12:
+            off = self.fat_off + (cl * 3) // 2
+            val = struct.unpack_from("<H", self.data, off)[0]
+            return (val & 0xFFF) if (cl % 2 == 0) else (val >> 4)
+        return struct.unpack_from("<H", self.data, self.fat_off + cl * 2)[0]
 
     def _read_chain(self, start_cl: int, max_size: int | None = None) -> bytes:
+        eoc = 0xFF8 if self.is_fat12 else 0xFFF8
         buf = bytearray()
         cl = start_cl
         seen = set()
-        while 2 <= cl < 0xFFF8 and cl not in seen:
+        while 2 <= cl < eoc and cl not in seen:
             seen.add(cl)
             coff = self.data_off + (cl - 2) * self.spc * self.bps
             buf.extend(self.data[coff : coff + self.spc * self.bps])
             if max_size is not None and len(buf) >= max_size:
                 return bytes(buf[:max_size])
-            cl = struct.unpack_from("<H", self.data, self.fat_off + cl * 2)[0]
+            cl = self._next_cluster(cl)
         return bytes(buf[:max_size]) if max_size is not None else bytes(buf)
 
     def _parse_dir(self, buf: bytes) -> dict[str, tuple[bool, int, int]]:
@@ -104,10 +119,13 @@ class Fat16Image:
         match = next((v for k, v in dir_entries.items() if k.lower() == filename.lower()), None)
         if match is None or match[0]:
             raise FileNotFoundError(f"File not found in FAT directory: {filename}")
-        return self._read_chain(match[1], match[2])
+        blob = self._read_chain(match[1], match[2])
+        if len(blob) != match[2]:
+            raise ValueError(f"Short read for {filename}: got {len(blob)}, expected {match[2]}")
+        return blob
 
 
-def merge_mdt_to_mbn(fat: Fat16Image, img_dir: dict[str, tuple[bool, int, int]], stem: str) -> bytes:
+def merge_mdt_to_mbn(fat: FatImage, img_dir: dict[str, tuple[bool, int, int]], stem: str) -> bytes:
     """Assemble Qualcomm split ELF (.mdt + .b00/.b01/...) into a single .mbn file."""
     mdt = fat.read_file(img_dir, f"{stem}.mdt")
     if mdt[:4] != b"\x7fELF":
@@ -193,7 +211,7 @@ def main() -> int:
     args = ap.parse_args()
 
     modem_img = args.images_dir / "modem_a.img"
-    fat = Fat16Image(modem_img)
+    fat = FatImage(modem_img)
     img_dir = fat.list_dir("/image")
     fig_dir = fat.list_dir("/image/fig")
 
@@ -210,14 +228,16 @@ def main() -> int:
             hawi_out.mkdir(parents=True, exist_ok=True)
             (hawi_out / f"{stem}.mbn").write_bytes(mbn)
 
-    # Extract signed soccp.mbn & soccp_dtb.mbn from FAT16 images/soccp_a.img:/image/
+    # Extract signed soccp.mbn & soccp_dtb.mbn from FAT12 images/soccp_a.img:/image/
     soccp_img = args.images_dir / "soccp_a.img"
     if soccp_img.exists():
-        soccp_fat = Fat16Image(soccp_img)
+        soccp_fat = FatImage(soccp_img)
         soccp_dir = soccp_fat.list_dir("/image")
         for fn in ("soccp.mbn", "soccp_dtb.mbn"):
             if any(k.lower() == fn for k in soccp_dir):
                 blob = soccp_fat.read_file(soccp_dir, fn)
+                if blob[:4] != b"\x7fELF":
+                    raise ValueError(f"Unexpected non-ELF header in {fn}")
                 sha = hashlib.sha256(blob).hexdigest()[:16]
                 print(f"  [FAT->MBN] qcom/hawi/{fn:14s} ({len(blob):10d} B)  sha256={sha}...")
                 if not args.list_only:
