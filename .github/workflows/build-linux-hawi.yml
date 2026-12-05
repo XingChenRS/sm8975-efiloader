@@ -1,0 +1,171 @@
+name: Build Mainline Linux (SM8975 Hawi / NX819J)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_ref:
+        description: "torvalds/linux tag or branch (must include Hawi SM8975, e.g. master or v7.4)"
+        type: string
+        default: "master"
+      page_size:
+        description: "ARM64 Kernel Page Size (NX819J supports both 4K and 16K)"
+        type: choice
+        default: "4K"
+        options:
+          - "4K"
+          - "16K"
+      force_usb_peripheral:
+        description: "Force USB-C DWC3 to peripheral mode (for Stage-1 RNDIS/ECM SSH before ADSP fw)"
+        type: boolean
+        default: true
+
+jobs:
+  build-linux-hawi:
+    name: Build Linux Image + hawi-redmagic-nx819j.dtb + GRUB + Initramfs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sm8975-efiloader
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Install ARM64 cross toolchain & GRUB EFI tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev dwarves \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            device-tree-compiler cpio gzip busybox-static \
+            grub-efi-arm64-bin grub-common xz-utils
+
+      - name: Shallow clone mainline Linux (${{ inputs.kernel_ref }})
+        run: |
+          git clone --depth=1 --branch "${{ inputs.kernel_ref }}" \
+            https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git linux-src
+
+      - name: Stage hawi-redmagic-nx819j.dts into kernel tree
+        run: |
+          cp repo/linux/dts/hawi-redmagic-nx819j.dts \
+            linux-src/arch/arm64/boot/dts/qcom/hawi-redmagic-nx819j.dts
+          if [ "${{ inputs.force_usb_peripheral }}" = "true" ]; then
+            cat >> linux-src/arch/arm64/boot/dts/qcom/hawi-redmagic-nx819j.dts << 'EOF'
+
+          &usb_1 {
+          	/delete-property/ usb-role-switch;
+          	dr_mode = "peripheral";
+          	maximum-speed = "high-speed";
+          };
+          EOF
+          fi
+          grep -q "hawi-redmagic-nx819j.dtb" linux-src/arch/arm64/boot/dts/qcom/Makefile || \
+            echo 'dtb-$(CONFIG_ARCH_QCOM) += hawi-redmagic-nx819j.dtb' >> linux-src/arch/arm64/boot/dts/qcom/Makefile
+
+      - name: Configure ARM64 kernel for SM8975 (Hawi) bring-up
+        working-directory: linux-src
+        run: |
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig
+          ./scripts/config \
+            --enable CONFIG_EFI \
+            --enable CONFIG_EFI_STUB \
+            --enable CONFIG_FB \
+            --enable CONFIG_FB_SIMPLE \
+            --enable CONFIG_DRM_SIMPLEDRM \
+            --enable CONFIG_FRAMEBUFFER_CONSOLE \
+            --enable CONFIG_PSTORE \
+            --enable CONFIG_PSTORE_CONSOLE \
+            --enable CONFIG_PSTORE_RAM \
+            --enable CONFIG_CLK_HAWI_GCC \
+            --enable CONFIG_CLK_HAWI_TCSRCC \
+            --enable CONFIG_INTERCONNECT_QCOM_HAWI \
+            --enable CONFIG_SCSI_UFS_QCOM \
+            --enable CONFIG_PHY_QCOM_QMP_UFS \
+            --enable CONFIG_PHY_QCOM_M31_EUSB2 \
+            --enable CONFIG_PHY_QCOM_QMP_COMBO \
+            --enable CONFIG_USB_DWC3 \
+            --enable CONFIG_USB_DWC3_QCOM \
+            --enable CONFIG_USB_GADGET \
+            --enable CONFIG_USB_CONFIGFS \
+            --enable CONFIG_USB_CONFIGFS_RNDIS \
+            --enable CONFIG_USB_CONFIGFS_ECM \
+            --enable CONFIG_USB_ETH \
+            --enable CONFIG_SERIAL_QCOM_GENI \
+            --enable CONFIG_SERIAL_QCOM_GENI_CONSOLE \
+            --enable CONFIG_EXT4_FS \
+            --enable CONFIG_VFAT_FS \
+            --enable CONFIG_TMPFS \
+            --enable CONFIG_DEVTMPFS \
+            --enable CONFIG_DEVTMPFS_MOUNT
+          if [ "${{ inputs.page_size }}" = "16K" ]; then
+            ./scripts/config --disable CONFIG_ARM64_4K_PAGES --enable CONFIG_ARM64_16K_PAGES
+          else
+            ./scripts/config --enable CONFIG_ARM64_4K_PAGES --disable CONFIG_ARM64_16K_PAGES
+          fi
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+
+      - name: Build Image & hawi-redmagic-nx819j.dtb
+        working-directory: linux-src
+        run: |
+          make -j"$(nproc)" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            Image qcom/hawi-redmagic-nx819j.dtb
+
+      - name: Build minimal ARM64 BusyBox debug initramfs
+        run: |
+          sudo apt-get install -y --no-install-recommends qemu-user-static
+          # Download Alpine minirootfs (aarch64) for clean static shell & tools
+          mkdir -p initramfs
+          curl -fsSL https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/alpine-minirootfs-3.21.3-aarch64.tar.gz \
+            | tar -xz -C initramfs || true
+          cat > initramfs/init << 'EOF'
+          #!/bin/sh
+          mount -t proc proc /proc
+          mount -t sysfs sysfs /sys
+          mount -t devtmpfs devtmpfs /dev
+          echo "=== SM8975 (NX819J) Mainline Linux Stage-1 Initramfs ===" > /dev/kmsg
+          uname -a > /dev/kmsg
+          lsblk 2>/dev/null > /dev/kmsg || cat /proc/partitions > /dev/kmsg
+          exec /bin/sh
+          EOF
+          chmod +x initramfs/init
+          (cd initramfs && find . -print0 | cpio --null -ov --format=newc | gzip -9) > initramfs.cpio.gz
+
+      - name: Assemble efi_esp overlay with GRUB ARM64
+        run: |
+          mkdir -p esp_overlay/EFI/BOOT esp_overlay/EFI/LINUX esp_overlay/DTBS
+          cp linux-src/arch/arm64/boot/Image esp_overlay/EFI/LINUX/Image
+          cp linux-src/arch/arm64/boot/dts/qcom/hawi-redmagic-nx819j.dtb \
+            esp_overlay/DTBS/hawi-redmagic-nx819j.dtb
+          cp initramfs.cpio.gz esp_overlay/EFI/LINUX/initramfs.cpio.gz
+
+          cat > esp_overlay/EFI/BOOT/grub.cfg << 'EOF'
+          set timeout=5
+          set default=0
+
+          menuentry "Mainline Linux (SM8975 NX819J - Initramfs Bring-up)" {
+              linux /EFI/LINUX/Image clk_ignore_unused pd_ignore_unused efi=novamap console=tty0 console=ttyMSM0,115200n8 earlycon loglevel=7
+              initrd /EFI/LINUX/initramfs.cpio.gz
+              devicetree /DTBS/hawi-redmagic-nx819j.dtb
+          }
+
+          menuentry "Mainline Linux (SM8975 NX819J - alt_os EXT4 Root)" {
+              linux /EFI/LINUX/Image root=PARTLABEL=alt_os rw rootwait clk_ignore_unused pd_ignore_unused efi=novamap console=tty0 console=ttyMSM0,115200n8 loglevel=7
+              devicetree /DTBS/hawi-redmagic-nx819j.dtb
+          }
+          EOF
+
+          grub-mkstandalone \
+            --format=arm64-efi \
+            --output=esp_overlay/EFI/BOOT/grubaa64.efi \
+            --locales="" --fonts="" \
+            "boot/grub/grub.cfg=esp_overlay/EFI/BOOT/grub.cfg"
+
+          tar -czf sm8975-linux-esp-overlay.tar.gz -C esp_overlay .
+          ls -lh sm8975-linux-esp-overlay.tar.gz esp_overlay/EFI/BOOT/grubaa64.efi esp_overlay/EFI/LINUX/Image esp_overlay/DTBS/hawi-redmagic-nx819j.dtb
+
+      - name: Upload Linux ESP overlay artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sm8975-linux-${{ inputs.page_size }}-esp-overlay
+          path: |
+            sm8975-linux-esp-overlay.tar.gz
+            esp_overlay/
+          retention-days: 14
