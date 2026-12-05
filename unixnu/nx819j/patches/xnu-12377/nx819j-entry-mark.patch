@@ -1,0 +1,54 @@
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -229,6 +229,50 @@ LEXT(ResetHandlerData)
+ 	.align	3
+ 	.globl EXT(_start)
+ LEXT(_start)
++	/* NX819J: DarwinEnter branches here with the MMU off and x0 = boot_args PA.
++	   Mark ramoops@0xD7D00000 and paint a red band before any prologue. x0 stays. */
++	mov	x1, #0xD7D0
++	lsl	x1, x1, #16
++	movz	x2, #0x4E58
++	movk	x2, #0x4555, lsl #16
++	movk	x2, #0x4E54, lsl #32
++	movk	x2, #0x5952, lsl #48
++	str	x2, [x1]
++	mov	w2, #1
++	str	w2, [x1, #8]
++	dsb	sy
++	ldr	x1, [x0, #0x28]
++	cbz	x1, nx819j_entry_skip
++	ldr	x2, [x0, #0x38]
++	cbz	x2, nx819j_entry_skip
++	ldr	x6, [x0, #0x40]
++	cbz	x6, nx819j_entry_skip
++	mov	w3, #0
++	movk	w3, #0xFFFF, lsl #16
++	mov	x4, #128
++nx819j_entry_row:
++	mov	x5, x6
++nx819j_entry_pix:
++	subs	x5, x5, #1
++	str	w3, [x1, x5, lsl #2]
++	b.ne	nx819j_entry_pix
++	add	x1, x1, x2
++	subs	x4, x4, #1
++	b.ne	nx819j_entry_row
++	dsb	sy
++	mov	x1, #0xD7D0
++	lsl	x1, x1, #16
++	mov	w2, #3
++	str	w2, [x1, #8]
++	dsb	sy
++	b	nx819j_entry_done
++nx819j_entry_skip:
++	mov	w2, #2
++	mov	x1, #0xD7D0
++	lsl	x1, x1, #16
++	str	w2, [x1, #8]
++	dsb	sy
++nx819j_entry_done:
+ 	ARM64_PROLOG
+ 	b	EXT(start_first_cpu)
+ 
