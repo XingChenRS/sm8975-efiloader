@@ -11,7 +11,7 @@ index 3f42af8..c407e13 100644
  	mrs		x1, ESR_EL1							// Get the exception syndrome
  	/* If the stack pointer is corrupt, it will manifest either as a data abort
  	 * (syndrome 0x25) or a misaligned pointer (syndrome 0x26). We can check
-@@ -729,7 +731,97 @@ el1_sp0_fiq_vector_long:
+@@ -729,7 +731,98 @@ el1_sp0_fiq_vector_long:
  	mov		x2, #(FLEH_DISPATCH64_OPTION_NONE)
  	b		fleh_dispatch64
  
@@ -69,7 +69,8 @@ index 3f42af8..c407e13 100644
 +	subs	x4, x4, #1
 +	str		w2, [x1, x4, lsl #2]
 +	b.ne	6b
-+	add		x1, x1, #4864
++	add		x1, x1, #1, lsl #12
++	add		x1, x1, #768
 +	subs	x3, x3, #1
 +	b.ne	5b
 +	dsb		sy
@@ -109,7 +110,7 @@ index 3f42af8..c407e13 100644
  	EL1_SP0_VECTOR
  	adrp	x1, EXT(fleh_serror)@page				// Load address for fleh
  	add		x1, x1, EXT(fleh_serror)@pageoff
-@@ -769,6 +861,10 @@ el1_sp1_synchronous_vector_long:
+@@ -769,6 +862,10 @@ el1_sp1_synchronous_vector_long:
  	 * we hit post-spill lockdown point in fleh_synchronous_sp1.
  	 */
  #endif /* CONFIG_SPTM */
@@ -124,7 +125,7 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
 index b1396a5..36a3692 100644
 --- a/osfmk/arm64/start.s
 +++ b/osfmk/arm64/start.s
-@@ -229,6 +229,40 @@ LEXT(ResetHandlerData)
+@@ -229,6 +229,41 @@ LEXT(ResetHandlerData)
  	.align	3
  	.globl EXT(_start)
  LEXT(_start)
@@ -154,7 +155,8 @@ index b1396a5..36a3692 100644
 +	subs	x4, x4, #1
 +	str		w2, [x1, x4, lsl #2]
 +	b.ne	Lnx819j_s1_pix
-+	add		x1, x1, #4864
++	add		x1, x1, #1, lsl #12
++	add		x1, x1, #768
 +	subs	x3, x3, #1
 +	b.ne	Lnx819j_s1_row
 +	dsb		sy
@@ -165,7 +167,7 @@ index b1396a5..36a3692 100644
  	ARM64_PROLOG
  	b	EXT(start_first_cpu)
  
-@@ -243,42 +277,159 @@ LEXT(_start)
+@@ -243,42 +278,159 @@ LEXT(_start)
  	.global	EXT(LowExceptionVectorBase)
  LEXT(LowExceptionVectorBase)
  	/* EL1 SP 0 */
@@ -341,7 +343,7 @@ index b1396a5..36a3692 100644
  #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
  /*
   * Provide a global symbol so that we can narrow the V=P mapping to cover
-@@ -320,6 +471,9 @@ start_cpu:
+@@ -320,6 +472,9 @@ start_cpu:
  	ldr		x22, [x20, BA_VIRT_BASE]			// Get the kernel virt base
  	ldr		x23, [x20, BA_PHYS_BASE]			// Get the kernel phys base
  	ldr		x24, [x20, BA_MEM_SIZE]				// Get the physical memory size
@@ -351,7 +353,7 @@ index b1396a5..36a3692 100644
  	adrp	x25, EXT(bootstrap_pagetables)@page	// Get the start of the page tables
  	ldr		x26, [x20, BA_BOOT_FLAGS]			// Get the kernel boot flags
  
-@@ -624,14 +778,61 @@ Lkernelcache_base_found:
+@@ -624,14 +779,61 @@ Lkernelcache_base_found:
  	lsr		x5,  x24, #(ARM_TT_L2_SHIFT)
  	create_bootstrap_mapping x14, x15, x5, x3, x2, x9, x10, x11, x12, x13
  
@@ -418,7 +420,7 @@ index b1396a5..36a3692 100644
  
  
  	b		common_start
-@@ -757,7 +958,33 @@ common_start:
+@@ -757,7 +959,34 @@ common_start:
  	PAC_INIT_KEY_STATE tmp=x0, tmp2=x1
  #endif /* HAS_APPLE_PAC */
  
@@ -443,7 +445,8 @@ index b1396a5..36a3692 100644
 +	subs	x4, x4, #1
 +	str		w2, [x1, x4, lsl #2]
 +	b.ne	2b
-+	add		x1, x1, #4864
++	add		x1, x1, #1, lsl #12
++	add		x1, x1, #768
 +	subs	x3, x3, #1
 +	b.ne	1b
 +	dsb		sy
@@ -453,7 +456,7 @@ index b1396a5..36a3692 100644
  	MOV64   x0, SCTLR_EL1_DEFAULT
  	MSR_SCTLR_EL1_X0
  	isb		sy
-@@ -768,6 +995,33 @@ common_start:
+@@ -768,6 +997,34 @@ common_start:
  	bne		.
  #endif /* !VMAPPLE */
  
@@ -478,7 +481,8 @@ index b1396a5..36a3692 100644
 +	subs	x4, x4, #1
 +	str		w2, [x1, x4, lsl #2]
 +	b.ne	4b
-+	add		x1, x1, #4864
++	add		x1, x1, #1, lsl #12
++	add		x1, x1, #768
 +	subs	x3, x3, #1
 +	b.ne	3b
 +	dsb		sy
