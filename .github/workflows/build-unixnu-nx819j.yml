@@ -1,0 +1,131 @@
+name: Build UniXNU (NX819J SM8975)
+
+on:
+  workflow_dispatch:
+    inputs:
+      os_profile:
+        description: "UniXNU OS profile"
+        type: choice
+        default: "ipados-27.0.1-24A446"
+        options:
+          - "ipados-27.0.1-24A446"
+          - "ipados-17.7.11-21H461"
+      unixnu_ref:
+        description: "UniXNU/UniXNU branch or commit SHA"
+        type: string
+        default: "main"
+      build_package:
+        description: "Build UniXNU.efi + DarwinBoot UEFI package on Linux"
+        type: boolean
+        default: true
+      build_kernel:
+        description: "Also run XNU kernel build on macOS runner (requires valid IPSW URL or default)"
+        type: boolean
+        default: false
+      ipsw_url:
+        description: "Optional Apple IPSW URL override (never committed to repo)"
+        type: string
+        default: ""
+
+jobs:
+  unixnu-uefi-package:
+    name: Resolve Format-2 & Build UniXNU.efi (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sm8975-efiloader
+        uses: actions/checkout@v4
+        with:
+          path: device-repo
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential python3 python3-pip python3-venv \
+            device-tree-compiler clang lld llvm nasm uuid-dev \
+            gcc-aarch64-linux-gnu git curl ca-certificates
+
+      - name: Compile NX819J UniXNU DeviceTree (sanity check)
+        run: |
+          mkdir -p out-artifacts/EFI/UNIXNU
+          dtc -I dts -O dtb -o out-artifacts/EFI/UNIXNU/nx819j.dtb \
+            device-repo/unixnu/nx819j/dts/nx819j.dts
+          ls -lh out-artifacts/EFI/UNIXNU/nx819j.dtb
+
+      - name: Checkout UniXNU/UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.unixnu_ref }}
+          submodules: recursive
+          path: UniXNU
+
+      - name: Resolve UniXNU Format-2 config & fetch components
+        working-directory: UniXNU
+        run: |
+          DEFCONFIG="nx819j_ipados27_defconfig"
+          if [ "${{ inputs.os_profile }}" = "ipados-17.7.11-21H461" ]; then
+            DEFCONFIG="nx819j_ipados17_defconfig"
+          fi
+          ./unixnu defconfig "$DEFCONFIG" -D ../device-repo/unixnu/nx819j
+          ./unixnu fetch --os "${{ inputs.os_profile }}"
+          ./unixnu status --os "${{ inputs.os_profile }}" --json | tee ../out-artifacts/unixnu-status.json
+
+      - name: Build UniXNU UEFI package (UniXNU.efi + DarwinBoot)
+        if: ${{ inputs.build_package }}
+        working-directory: UniXNU
+        run: |
+          ./unixnu build package --os "${{ inputs.os_profile }}" --target RELEASE 2>&1 | tee ../out-artifacts/build-package.log
+          find out -type f \( -name "UniXNU.efi" -o -name "DarwinBoot*.efi" \) -exec cp -v {} ../out-artifacts/EFI/UNIXNU/ \;
+          ls -la ../out-artifacts/EFI/UNIXNU/
+
+      - name: Upload UniXNU UEFI package & DTB artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-nx819j-uefi-${{ inputs.os_profile }}
+          path: out-artifacts/
+          retention-days: 14
+
+  unixnu-xnu-kernel:
+    name: Build XNU Kernel (macOS Xcode)
+    if: ${{ inputs.build_kernel }}
+    needs: unixnu-uefi-package
+    runs-on: macos-15
+    steps:
+      - name: Checkout sm8975-efiloader
+        uses: actions/checkout@v4
+        with:
+          path: device-repo
+
+      - name: Checkout UniXNU/UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.unixnu_ref }}
+          submodules: recursive
+          path: UniXNU
+
+      - name: Prepare & build XNU kernel
+        working-directory: UniXNU
+        env:
+          UNIXNU_IPSW: ${{ inputs.ipsw_url }}
+        run: |
+          mkdir -p ../kernel-logs
+          DEFCONFIG="nx819j_ipados27_defconfig"
+          if [ "${{ inputs.os_profile }}" = "ipados-17.7.11-21H461" ]; then
+            DEFCONFIG="nx819j_ipados17_defconfig"
+          fi
+          ./unixnu defconfig "$DEFCONFIG" -D ../device-repo/unixnu/nx819j
+          ./unixnu fetch --os "${{ inputs.os_profile }}"
+          ./unixnu ipsw info --os "${{ inputs.os_profile }}" 2>&1 | tee ../kernel-logs/ipsw-info.log
+          ./unixnu ipsw fetch --os "${{ inputs.os_profile }}" 2>&1 | tee ../kernel-logs/ipsw-fetch.log
+          ./unixnu build kernel --os "${{ inputs.os_profile }}" 2>&1 | tee ../kernel-logs/build-kernel.log
+
+      - name: Upload XNU build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-nx819j-kernel-logs-${{ inputs.os_profile }}
+          path: kernel-logs/
+          retention-days: 14

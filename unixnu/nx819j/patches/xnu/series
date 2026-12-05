@@ -1,0 +1,2 @@
+# SM8975 (NX819J) XNU 10063 (iPadOS 17 arm64 4K) board-specific patches
+# Keep empty until bring-up checkpoints require SM8975-specific XNU patches.
