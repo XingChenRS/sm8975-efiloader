@@ -76,10 +76,23 @@ jobs:
           ./scripts/config \
             --enable CONFIG_EFI \
             --enable CONFIG_EFI_STUB \
-            --enable CONFIG_FB \
-            --enable CONFIG_FB_SIMPLE \
+            --enable CONFIG_EFI_EARLYCON \
+            --enable CONFIG_SYSFB \
+            --enable CONFIG_SYSFB_SIMPLEFB \
+            --enable CONFIG_DRM \
+            --enable CONFIG_DRM_CLIENT_SETUP \
+            --enable CONFIG_DRM_FBDEV_EMULATION \
             --enable CONFIG_DRM_SIMPLEDRM \
+            --enable CONFIG_FB \
+            --enable CONFIG_FB_CORE \
+            --enable CONFIG_FB_SIMPLE \
+            --enable CONFIG_FB_EFI \
+            --enable CONFIG_VT \
+            --enable CONFIG_VT_CONSOLE \
             --enable CONFIG_FRAMEBUFFER_CONSOLE \
+            --enable CONFIG_FONTS \
+            --enable CONFIG_FONT_8x16 \
+            --enable CONFIG_FONT_TER16x32 \
             --enable CONFIG_PSTORE \
             --enable CONFIG_PSTORE_CONSOLE \
             --enable CONFIG_PSTORE_RAM \
@@ -110,6 +123,8 @@ jobs:
             ./scripts/config --enable CONFIG_ARM64_4K_PAGES --disable CONFIG_ARM64_16K_PAGES
           fi
           make olddefconfig
+          echo "=== VERIFY DISPLAY/FB BUILT-IN CONFIGS ==="
+          grep -E "^CONFIG_(DRM|DRM_SIMPLEDRM|DRM_FBDEV_EMULATION|FB|FB_SIMPLE|FB_EFI|SYSFB_SIMPLEFB|FRAMEBUFFER_CONSOLE|EFI_EARLYCON|FONT_TER16x32)=" .config || true
 
       - name: Build Image & hawi-redmagic-nx819j.dtb
         working-directory: linux-src
@@ -167,7 +182,7 @@ jobs:
 
           menuentry "Mainline Linux (SM8975 NX819J - Initramfs Bring-up)" {
               echo "Loading SM8975 Hawi mainline Linux Image..."
-              linux /EFI/LINUX/Image clk_ignore_unused pd_ignore_unused efi=novamap console=tty0 console=ttyMSM0,115200n8 earlycon loglevel=7
+              linux /EFI/LINUX/Image clk_ignore_unused pd_ignore_unused efi=novamap earlycon=efifb console=tty0 fbcon=font:TER16x32 loglevel=7
               echo "Loading BusyBox ARM64 initramfs..."
               initrd /EFI/LINUX/initramfs.cpio.gz
               echo "Loading hawi-redmagic-nx819j.dtb..."
@@ -176,7 +191,7 @@ jobs:
           }
 
           menuentry "Mainline Linux (SM8975 NX819J - alt_os EXT4 Root)" {
-              linux /EFI/LINUX/Image root=PARTLABEL=alt_os rw rootwait clk_ignore_unused pd_ignore_unused efi=novamap console=tty0 console=ttyMSM0,115200n8 loglevel=7
+              linux /EFI/LINUX/Image root=PARTLABEL=alt_os rw rootwait clk_ignore_unused pd_ignore_unused efi=novamap earlycon=efifb console=tty0 fbcon=font:TER16x32 loglevel=7
               devicetree /DTBS/hawi-redmagic-nx819j.dtb
           }
           EOF
