@@ -46,8 +46,10 @@
 #include <Protocol/SimpleFileSystem.h>
 
 #if !defined(SFB_MINIMAL_BUILD) || (SFB_MINIMAL_BUILD == 0)
+#include "SfbDiagUi.h"
 #include "SfbLogFs.h"
 #include "SuperFbMenu.h"
+#include <Library/SfbHwDiag.h>
 #include <Library/SfbMemFixup.h>
 #endif
 
@@ -79,6 +81,24 @@ SfbEnsurePartitionsEnumerated (
     mPartitionsEnumerated = TRUE;
   }
 }
+
+#if !defined(SFB_MINIMAL_BUILD) || (SFB_MINIMAL_BUILD == 0)
+EFI_STATUS
+SfbRefreshAllStorage (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+
+  SfbEnsurePartitionsEnumerated ();
+  Status = SfbDiagRefreshPartitions ();
+  if (!EFI_ERROR (Status)) {
+    mPartitionsEnumerated = TRUE;
+  }
+  SfbConnectAll ();
+  return Status;
+}
+#endif
 
 /**
  * Load and start the target resident driver (\efisp\MemPatchDrv.efi) from the
@@ -180,9 +200,9 @@ RunSuperfastbootSession (
   UnicodeSPrint (ProdLine, sizeof (ProdLine),
                  L"Product: %a   USB Transport: Active", PRODUCT_NAME);
   Lines[0] = ProdLine;
-  Lines[1] = L"Commands: getvar / flash / erase / fetch / boot / reboot";
-  Lines[2] = L"Exit on-device: Power (Return to Boot Menu)";
-  Lines[3] = L"Exit from host: fastboot oem exit";
+  Lines[1] = L"Cmds: getvar / flash / erase / fetch / boot / oem refresh";
+  Lines[2] = L"Fetch: <part> | lun0..5 | gpt0..5 | ramoops | hwdiag";
+  Lines[3] = L"Exit: Power (Return to Menu)  |  Host: fastboot oem exit";
 
   UiDrawStatusScreen (UiAccentGreen, L"SUPERFASTBOOT MODE",
                       L"WAITING FOR FASTBOOT HOST",
@@ -281,12 +301,13 @@ RunUnifiedRescueMenu (
     }
   }
 #else
-  STATIC CONST UI_MENU_ITEM  Items[6] = {
+  STATIC CONST UI_MENU_ITEM  Items[7] = {
     { L"[FB ]", L"Superfastboot" },
     { L"[OS ]", L"No Patch (Native Android)" },
     { L"[MSC]", L"USB Mass Storage" },
     { L"[FS ]", L"Volumes & EFI Browser" },
     { L"[LOG]", L"LogFS View & Dump" },
+    { L"[DBG]", L"Hardware & Ramoops Diag" },
     { L"[PWR]", L"Power & Reboot" }
   };
   UINTN  Cursor = 0;
@@ -321,6 +342,9 @@ RunUnifiedRescueMenu (
       SfbRunLogFsViewer (ImageHandle);
       break;
     case 5:
+      SfbRunDiagMenu (ImageHandle);
+      break;
+    case 6:
       RunPowerRebootMenu ();
       break;
     default:

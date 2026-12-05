@@ -14,6 +14,9 @@
 | [docs/BUILD_OPTIONS.md](docs/BUILD_OPTIONS.md) | `full` vs `minimal` 双配置差异、`ENABLE_PMIC_WDOG_DISABLE` 与 `ENABLE_NVRAM_PERSIST` 编译开关及构建命令 |
 | [docs/TARGETS.md](docs/TARGETS.md) | 按 Target 编译规范（`redmagic-sm8975` / `vivo-pd2606`）、`target.json` 协议、驱动子变体扩展规范 |
 | [docs/PERSISTENCE_PLAN.md](docs/PERSISTENCE_PLAN.md) | 标准 UEFI `BootOrder`/`BootNext` 维护、Authenticode 双签规范与红魔 SM8975 NVRAM 实测结论 |
+| [docs/SM8975_HARDWARE_BASELINE.md](docs/SM8975_HARDWARE_BASELINE.md) | SM8975 (`Hawi` / `NX819J`) 硬件与固件基线（CPU/GICv3.1 ESPI/内存图/GOP/UFS/USB/触控/Wi-Fi/Ramoops，供主线 Linux 7.4+ 与 UniXNU 共用） |
+| [docs/MULTIBOOT_STORAGE_PLAN.md](docs/MULTIBOOT_STORAGE_PLAN.md) | 零侵入 Android 分区的 LUN4 保留尾区无损多系统存储方案、安全操作警示与一键回滚流程 |
+| [linux/README.md](linux/README.md) | 主线 Linux 7.4+ (Arch Linux ARM) 4K ESP 刷写、内核/DTB (`hawi-redmagic-nx819j.dts`) 编译与 ramoops 排错指引 |
 
 ---
 
@@ -38,6 +41,9 @@ efiloader/
 │       └── vivo_pd2606.rs             # vivo PD2606 驱动骨架
 ├── tools/
 │   ├── pack_qmcs.py                   # 30 MiB 4K 扇区 FAT12 打包与回读 SHA-256 校验脚本
+│   ├── sfb_fetch.py                   # Superfastboot 全能回读与诊断包抓取脚本（支持自动分片）
+│   ├── plan_multiboot_gpt.py          # LUN4 保留尾区无损多系统 GPT 生成与 CRC32 校验脚本
+│   ├── mk_efi_esp_4k.py               # 4K 扇区 512 MiB FAT32 Android Sparse ESP 镜像生成器
 │   ├── templates/qmcs_bpb_4k.bin      # 4 KiB 扇区 0 BPB 模板
 │   ├── build_basetools.bat            # Windows 原生编译 EDK2 BaseTools (VS nmake)
 │   ├── build_loader.bat               # Windows 原生编译统一 BootMenu.efi (NDK clang/lld)

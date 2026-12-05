@@ -232,6 +232,12 @@ SfbUsbMsdExportBlkIo (IN EFI_BLOCK_IO_PROTOCOL *BlkIo,
     }
   }
 
+  /* Flush any host writes before tearing down the USB gadget so data is
+   * guaranteed persistent on UFS before returning to the menu. */
+  if (BlkIo->FlushBlocks != NULL) {
+    (VOID)BlkIo->FlushBlocks (BlkIo);
+  }
+
   CleanupStatus = Msd->StopDevice (Msd);
   if (Msd->AssignBlkIoHandle != NULL) {
     (VOID)Msd->AssignBlkIoHandle (Msd, NULL, 0);

@@ -117,10 +117,15 @@ SfbRunVolumesMenu (
   VOID
   );
 
-/* ---- Partition table lazy initializer (LinuxLoader.c) ------------------- */
+/* ---- Partition table lazy initializer & hot-refresh (LinuxLoader.c) ----- */
 
 VOID
 SfbEnsurePartitionsEnumerated (
+  VOID
+  );
+
+EFI_STATUS
+SfbRefreshAllStorage (
   VOID
   );
 

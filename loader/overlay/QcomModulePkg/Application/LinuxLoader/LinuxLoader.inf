@@ -30,6 +30,8 @@
 	PmicWdog.c
 	SfbLogFs.h
 	SfbLogFs.c
+	SfbDiagUi.h
+	SfbDiagUi.c
 	SuperFbMenu.h
 	SuperFbFat.c
 	SuperFbBrowser.c
