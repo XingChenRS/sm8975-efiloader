@@ -187,8 +187,18 @@ jobs:
           ./unixnu status --os "${{ inputs.os_profile }}" --json > ../kernel-out/logs/status.json
           ./unixnu ipsw info --os "${{ inputs.os_profile }}" 2>&1 | tee ../kernel-out/logs/ipsw-info.log
           ./unixnu ipsw fetch --os "${{ inputs.os_profile }}" 2>&1 | tee ../kernel-out/logs/ipsw-fetch.log
-          ./unixnu build kernel --os "${{ inputs.os_profile }}" 2>&1 | tee ../kernel-out/logs/build-kernel.log
           OUT_ROOT=$(python3 -c 'import json; print(json.load(open("../kernel-out/logs/status.json"))["output"])')
+          if ! ./unixnu build kernel --os "${{ inputs.os_profile }}" 2>&1 | tee ../kernel-out/logs/build-kernel.log; then
+            echo "=== TAIL OF INTERNAL BUILD LOGS ==="
+            for lf in "$OUT_ROOT"/logs/*.log "$OUT_ROOT"/tree/build/xnu/fileset-reference/*/lto-build.log; do
+              if [ -f "$lf" ]; then
+                echo "----- $lf (last 60 lines) -----"
+                tail -n 60 "$lf" || true
+                cp -f "$lf" ../kernel-out/logs/ || true
+              fi
+            done
+            exit 1
+          fi
           if [ -f "$OUT_ROOT/kernel/kernel.macho" ]; then
             cp -v "$OUT_ROOT/kernel/kernel.macho" ../kernel-out/
             ls -lh ../kernel-out/kernel.macho
