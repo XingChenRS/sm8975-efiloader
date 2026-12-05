@@ -105,3 +105,9 @@ patch_series = [
 [payload.adt]
 chip_id = "8975"
 unique_chip_id = "required"
+# DarwinBoot takes the first EfiConventionalMemory run that can hold this
+# window. The default 256 MiB fits the 761 MiB bank at 0x880000000, which is
+# outside the DTS memory node (0x8C0000000, 4 GiB), so the handoff dies with
+# no kernel console. 2 GiB fits only the 7664 MiB bank, and stays under the
+# 6 GiB limit of the 4 KiB bootstrap page tables.
+owned_memory_size = "0x80000000"
