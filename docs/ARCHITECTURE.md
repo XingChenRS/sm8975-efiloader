@@ -9,28 +9,29 @@ XBL -> Qualcomm BDS
   │  (当前阶段：RedMagic 由 uefisecapp_a 内存注入 BootNext=0x7777 -> \EFI\Boot\BootMenu.efi，零 RPMB 写)
   ▼
 qmcs:\EFI\Boot\BootMenu.efi
-  │  1. 关闭 UEFI 软件看门狗 (SetWatchdogTimer(0))
-  │  2. [可选宏 ENABLE_PMIC_WDOG_DISABLE=1] 关闭高通 PMIC 硬件 PON 看门狗
-  │  3. [预留宏 ENABLE_NVRAM_PERSIST=1] 维护 NVRAM Boot####/BootNext
-  │  4. 静默轮询音量下 1000 ms（不触碰 GOP/ConOut，零闪烁）
+  │  1. 易失 RAM 单次启动防重入标记 (mBootMenuSessionGuardGuid)，防 BootNext+BootOrder 双执行
+  │  2. 关闭 UEFI 软件看门狗 (SetWatchdogTimer(0))
+  │  3. [可选宏 ENABLE_PMIC_WDOG_DISABLE=1] 关闭高通 PMIC 硬件 PON 看门狗
+  │  4. [可选宏 ENABLE_NVRAM_PERSIST=1] 维护标准 UEFI Boot#### / BootOrder[0] / BootNext
+  │  5. 静默轮询音量下 1000 ms（不触碰 GOP/ConOut，零闪烁）
   │
   ├─ [正常开机：未按音量下]
   │    • 通过 FileDevicePath(+FromBuffer兜底) 加载并启动 qmcs:\efisp\MemPatchDrv.efi（驻留不卸载）
-  │    • 立即返回 EFI_WARN_STALE_DATA（不触碰分区表、不装 Ext4/MemFixup，零悬空指针）
+  │    • 排空残留按键后立即返回 EFI_WARN_STALE_DATA（不触碰分区表、不装 Ext4/MemFixup，零悬空指针）
   │    • 交还原生 BDS -> 原生 abl LinuxLoader -> Android
   │
-  └─ [救砖 / 高级菜单：按住音量下] -> 大字体 GOP 卡片菜单 (mistyluna&sd nw group)
+  └─ [救砖 / 高级菜单：按住音量下] -> 排空长按残留 -> 大字体 GOP 卡片菜单 (mistyluna&sd nw group)
        │
        ├─ [MINIMAL Profile — 仅 2 项，其余模块完全不编入]
        │    1. Superfastboot              -> 延迟枚举分区 -> GOP 状态屏 -> FastbootInitialize()
-       │    2. No Patch (Native Android)  -> 直接返回 EFI_WARN_STALE_DATA
+       │    2. No Patch (Native Android)  -> 排空按键 -> 返回 EFI_WARN_STALE_DATA
        │
        └─ [FULL Profile — 6 项完整救砖能力]
-            1. Superfastboot              -> 延迟枚举分区 -> SM8975 Fastboot (getvar/flash/erase/fetch/boot/reboot/exit)
-            2. No Patch (Native Android)  -> 干净卸载延迟挂载的 Ext4/MemFixup -> 返回 EFI_WARN_STALE_DATA
-            3. USB Mass Storage           -> 导出单分区（RAM 伪 GPT）/ 导出整块 UFS LUN（RO/RW，音量下退出）
-            4. Volumes & EFI Browser      -> 延迟拉起 DiskIo+Ext4Dxe -> 按 LUN/外部盘分组浏览 FAT/EXT4 并启动 .efi
-            5. LogFS View & Dump          -> 读 logfs:\UefiLog_last.txt 尾部转储至 qmcs:\UEFILOG.DUMP 并可滚动屏显
+            1. Superfastboot              -> 延迟枚举分区 -> SM8975 Fastboot (机身默认第 0 项 Return to Boot Menu，支持 SimpleTextInputEx + 高通扫描码)
+            2. No Patch (Native Android)  -> 干净卸载延迟挂载的 Ext4/MemFixup -> 排空按键 -> 返回 EFI_WARN_STALE_DATA
+            3. USB Mass Storage           -> 导出单分区（RAM 伪 GPT）/ 导出整块 UFS LUN（RO/RW，音量下或电源键退出）
+            4. Volumes & EFI Browser      -> 延迟拉起 DiskIo+Ext4Dxe -> 扁平卷列表（[BOOT] qmcs 置顶 -> [FAT ] -> [EXT4]），双端 [<] Back 返回
+            5. LogFS View & Dump          -> 懒挂载扫描 \UefiLog_last.txt 与 \ULg*.txt，二分跳过末尾 NUL 填充，转储至 qmcs:\UEFILOG.DUMP 并可滚动屏显
             6. Power & Reboot             -> Normal / Fastboot / Recovery / EDL (9008) / Power Off
 ```
 
@@ -60,6 +61,7 @@ qmcs:\EFI\Boot\BootMenu.efi
    - `CmdErase` 失败时直接回传真实 `EFI_STATUS`（`Erase failed: %r`）。
 4. **`LoadImage` 非空 `DevicePath` 约束**：
    - 高通 SM8975 `CoreLoadImage` 拒绝 `FilePath == NULL`。驻留驱动加载与文件浏览器统一构造 `FileDevicePath(DeviceHandle, RelPath)`，并在需要缓冲读取兜底时同样携带非空 `DevicePath`。
-5. **高通 EDK2 GOP UI 与按键输入规范 (`UiGop.c`)**：
+5. **高通 EDK2 GOP UI 与按键消抖规范 (`UiGop.c` / `FastbootMain.c`)**：
    - 渲染完全基于 `EFI_GRAPHICS_OUTPUT_PROTOCOL::Blt`，8×8 点阵字库按屏幕分辨率自适应缩放，支持长列表滚动窗口与 `ConOut` 自动回退。
-   - 输入同时支持 `EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL` 与 `ConIn`，以周期 Timer 轮询驱动（规避红魔固件 `WaitForKey` 不触发问题），并将红魔 Power 键 `ScanCode 0x102` (`SCAN_SUSPEND`) 与回车统一映射为确认键。
+   - 输入同时支持 `EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL` 与 `ConIn`，以周期 Timer 轮询驱动（规避红魔固件 `WaitForKey` 不触发问题），识别 `SCAN_UP`/`0x09`/`0x104`（音量上）、`SCAN_DOWN`/`0x0A`/`0x105`（音量下）与 `0x102`/`\r`（电源/确认）。
+   - 提供静默窗口消抖 `UiSettleAndDrainKeys()`（吸收高通 `ButtonsDxe` 单次按键附带的 30–150 ms 尾随事件），彻底消除菜单穿透与退出回弹；返回 `NATIVE_FALLBACK_STATUS` 前排空按键，防止残留音量下误触原厂 Fastboot。

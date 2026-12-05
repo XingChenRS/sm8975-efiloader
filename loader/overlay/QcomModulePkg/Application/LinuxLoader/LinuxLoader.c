@@ -25,7 +25,7 @@
  *
  * Optional compile-time flags:
  *   - ENABLE_PMIC_WDOG_DISABLE (0/1): Disable Qualcomm PMIC PON watchdog.
- *   - ENABLE_NVRAM_PERSIST     (0/1): Reserved hook for Phase-2 RPMB persistence.
+ *   - ENABLE_NVRAM_PERSIST     (0/1): Maintain standard UEFI BootOrder/BootNext.
  */
 
 #include "AutoGen.h"
@@ -181,15 +181,16 @@ RunSuperfastbootSession (
                  L"Product: %a   USB Transport: Active", PRODUCT_NAME);
   Lines[0] = ProdLine;
   Lines[1] = L"Commands: getvar / flash / erase / fetch / boot / reboot";
-  Lines[2] = L"Return to menu: fastboot oem exit";
-  Lines[3] = L"Storage: qmcs isolated (persist & RPMB untouched)";
+  Lines[2] = L"Exit on-device: Power (Return to Boot Menu)";
+  Lines[3] = L"Exit from host: fastboot oem exit";
 
   UiDrawStatusScreen (UiAccentGreen, L"SUPERFASTBOOT MODE",
                       L"WAITING FOR FASTBOOT HOST",
                       Lines, 4,
-                      L"RUN: fastboot devices   |   EXIT: fastboot oem exit");
+                      L"POWER: RETURN TO MENU   |   HOST: fastboot oem exit");
 
   Status = FastbootInitialize ();
+  UiSettleAndDrainKeys (200);
   if (EFI_ERROR (Status)) {
     UiShowNotice (L"SUPERFASTBOOT FAILED",
                   L"FastbootInitialize returned an error.", Status, TRUE);
@@ -252,18 +253,27 @@ RunUnifiedRescueMenu (
 {
   CHAR16  Subtitle[96];
 
+  /* Absorb the Volume-Down hold that entered the rescue menu so it cannot
+   * immediately move the cursor off row 0. */
+  UiSettleAndDrainKeys (180);
+
 #if defined(SFB_MINIMAL_BUILD) && (SFB_MINIMAL_BUILD == 1)
   STATIC CONST UI_MENU_ITEM  Items[2] = {
     { L"[FB ]", L"Superfastboot" },
     { L"[OS ]", L"No Patch (Native Android)" }
   };
+  UINTN  Cursor = 0;
 
   UnicodeSPrint (Subtitle, sizeof (Subtitle),
                  L"PRODUCT: %a   [MINIMAL RELEASE]", PRODUCT_NAME);
 
   while (TRUE) {
     INTN  Chosen = UiRunChoiceMenu (L"SM8975 EFI LOADER", Subtitle,
-                                    Items, ARRAY_SIZE (Items), 0, FALSE);
+                                    Items, ARRAY_SIZE (Items), Cursor, FALSE);
+    if (Chosen < 0) {
+      continue;
+    }
+    Cursor = (UINTN)Chosen;
     if (Chosen == 0) {
       RunSuperfastbootSession ();
     } else {
@@ -320,6 +330,13 @@ RunUnifiedRescueMenu (
 #endif
 }
 
+/* Volatile boot-session guard: prevents double execution within one boot when
+ * BDS launches BootNext and then falls through to BootOrder[0] (same entry). */
+STATIC CONST EFI_GUID mBootMenuSessionGuardGuid = {
+  0x7c41a8e2, 0x3b19, 0x4d77,
+  { 0x91, 0x2f, 0x60, 0x8a, 0x5c, 0x31, 0x4e, 0x77 }
+};
+
 EFI_STATUS
 EFIAPI
 __attribute__ ((no_sanitize ("safe-stack")))
@@ -329,8 +346,21 @@ LinuxLoaderEntry (
   )
 {
   EFI_STATUS  Status;
+  VOID        *GuardMarker = NULL;
 
   (VOID)SystemTable;
+
+  if (!EFI_ERROR (gBS->LocateProtocol ((EFI_GUID *)&mBootMenuSessionGuardGuid,
+                                       NULL, &GuardMarker))) {
+    return NATIVE_FALLBACK_STATUS;
+  }
+  {
+    EFI_HANDLE  GuardHandle = NULL;
+    (VOID)gBS->InstallProtocolInterface (&GuardHandle,
+                                         (EFI_GUID *)&mBootMenuSessionGuardGuid,
+                                         EFI_NATIVE_INTERFACE,
+                                         NULL);
+  }
 
   DEBUG ((EFI_D_INFO, "Unified Loader Build: %a %a (product=%a)\n",
           __DATE__, __TIME__, PRODUCT_NAME));
@@ -357,6 +387,7 @@ LinuxLoaderEntry (
   RunUnifiedRescueMenu (ImageHandle);
 
 ExitFallback:
+  UiDrainKeys ();
   __stack_chk_guard = DEFAULT_STACK_CHK_GUARD;
   DeInitThreadUnsafeStack ();
   return NATIVE_FALLBACK_STATUS;

@@ -487,10 +487,8 @@ SfbListVolumes (OUT SFB_VOLUME **Table, OUT UINTN *Count)
   SFB_VOLUME  *Vols;
   UINT32      Lun;
   UINT32      MaxLuns = GetMaxLuns ();
-  UINT32      ConfigDisk = 0;
   UINTN       Used = 0;
   UINTN       j;
-  EFI_HANDLE  Config = NULL;
 
   *Table = NULL;
   *Count = 0;
@@ -501,20 +499,20 @@ SfbListVolumes (OUT SFB_VOLUME **Table, OUT UINTN *Count)
 
   for (Lun = 0; Lun < MaxLuns && Lun < MAX_LUNS; Lun++) {
     for (j = 0; j < Ptable[Lun].MaxHandles; j++) {
+      if (Used >= MAX_NUM_PARTITIONS) {
+        break;
+      }
       if (Ptable[Lun].HandleInfoList[j].Handle != NULL) {
         Vols[Used].Handle = Ptable[Lun].HandleInfoList[j].Handle;
         Vols[Used].Disk = Lun;
         Vols[Used].Part = (UINT32)j;
         Used++;
-        if (Lun + 1 > ConfigDisk) {
-          ConfigDisk = Lun + 1;
-        }
       }
     }
+    if (Used >= MAX_NUM_PARTITIONS) {
+      break;
+    }
   }
-
-  (VOID)ConfigDisk;
-  (VOID)Config;
 
   *Table = Vols;
   *Count = Used;

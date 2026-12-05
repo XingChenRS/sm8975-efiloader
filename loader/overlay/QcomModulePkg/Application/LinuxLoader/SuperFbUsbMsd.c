@@ -103,14 +103,15 @@ STATIC
 VOID
 SfbMsdDrainKeys (VOID)
 {
-  UiDrainKeys ();
+  UiSettleAndDrainKeys (220);
 }
 
 STATIC
 BOOLEAN
 SfbMsdCancelled (VOID)
 {
-  return (BOOLEAN)(UiPollKey () == UiKeyDown);
+  UI_KEY  Key = UiPollKey ();
+  return (BOOLEAN)(Key == UiKeyDown || Key == UiKeySelect);
 }
 
 EFI_STATUS
@@ -178,7 +179,7 @@ SfbUsbMsdExportBlkIo (IN EFI_BLOCK_IO_PROTOCOL *BlkIo,
       L"USB MSC EXPORT ACTIVE",
       Lines,
       LineCount,
-      L"VOLUME DOWN: STOP EXPORT   (OR EJECT ON HOST)"
+      L"VOL-DOWN / POWER: STOP EXPORT  (OR EJECT ON HOST)"
       );
   }
 

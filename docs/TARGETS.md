@@ -36,7 +36,8 @@
     "enabled": true,
     "feature": "target-redmagic-sm8975",
     "bin": "redmagic-sm8975",
-    "stage_path": "efisp/MemPatchDrv.efi"
+    "stage_path": "efisp/MemPatchDrv.efi",
+    "patch_variants": ["patch-fake-relock"]
   },
   "loader_options": {
     "enable_pmic_wdog_disable": false,
@@ -47,6 +48,7 @@
 
 - `product_name`：透传给 EDK2 `BOARD_BOOTLOADER_PRODUCT_NAME`，决定 `fastboot getvar product` 返回值及菜单副标题。
 - `driver.stage_path`：驱动在 `qmcs` 分区中的固定落盘路径（当前统一为 `efisp/MemPatchDrv.efi`，主引导正常开机时自动加载并驻留）。
+- `driver.patch_variants`：可选字符串数组，对应 `driver/Cargo.toml` 中的 `patch-<variant>` feature；`build.ps1` 会把它追加到 `cargo --features`。当前实现：`patch-fake-relock`（RPMB 已解锁 + 显示层伪回锁）与 `patch-no-unlock`（RPMB 保持锁定 + AVB 放行），二者互斥。
 - `loader_options`：该机型的默认编译开关，可通过 `build.ps1` 命令行参数临时覆盖。
 
 ---

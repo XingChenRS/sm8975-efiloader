@@ -1,14 +1,15 @@
 /**
  * @file PmicWdog.h
- * Optional Qualcomm PMIC PON hardware watchdog disable & NVRAM persistence
- * hook slots for SM8975/Qcom targets.
+ * Optional Qualcomm PMIC PON hardware watchdog disable & standard UEFI
+ * BootOrder/BootNext maintenance for SM8975/Qcom targets.
  *
  * Compile-time flags:
  * - ENABLE_PMIC_WDOG_DISABLE (0 or 1): Disable hardware PMIC PON watchdog on
  *   targets (e.g. vivo-pd2606) where prolonged menu/fastboot sessions trip a
  *   hardware reset. Safe read-only PE validation before invoking protocol fn.
- * - ENABLE_NVRAM_PERSIST (0 or 1): Reserved slot for next-phase RPMB/NVRAM
- *   BootOrder/BootNext persistence. Disabled (0) until persistence phase.
+ * - ENABLE_NVRAM_PERSIST (0 or 1): Maintain standard UEFI Boot#### / BootOrder
+ *   / BootNext variables via RuntimeServices so subsequent boots keep entering
+ *   this loader before native OS Loader App.
  */
 
 #ifndef __PMIC_WDOG_H__
@@ -26,8 +27,8 @@ SfbDisablePmicWatchdog (
   );
 
 /**
- * Reserved persistence hook: ensure Boot#### / BootNext points to this loader.
- * No-op returning EFI_SUCCESS when ENABLE_NVRAM_PERSIST==0.
+ * Ensure standard UEFI Boot#### / BootOrder[0] / BootNext point to this loader
+ * when ENABLE_NVRAM_PERSIST==1. No-op returning EFI_SUCCESS when disabled.
  */
 EFI_STATUS
 SfbPersistEnsureBootEntry (

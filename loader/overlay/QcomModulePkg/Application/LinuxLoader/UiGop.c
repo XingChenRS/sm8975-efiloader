@@ -180,16 +180,54 @@ UiDrainKeys (
   VOID
   )
 {
-  UINTN  Guard = 0;
+  EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL  *InputEx;
+  UINTN                              Guard = 0;
 
+  InputEx = UiGetInputEx ();
   while (Guard < 64 && UiPollKey () != UiKeyNone) {
     Guard++;
   }
-  if (mInputEx != NULL) {
-    (VOID)mInputEx->Reset (mInputEx, FALSE);
-  } else if (gST != NULL && gST->ConIn != NULL) {
+  if (InputEx != NULL) {
+    (VOID)InputEx->Reset (InputEx, FALSE);
+  }
+  if (gST != NULL && gST->ConIn != NULL) {
     (VOID)gST->ConIn->Reset (gST->ConIn, FALSE);
   }
+}
+
+VOID
+UiSettleAndDrainKeys (
+  IN UINT32  SettleMs
+  )
+{
+  UINT32  Elapsed = 0;
+  UINT32  QuietMs = 0;
+  UINT32  MaxMs;
+
+  MaxMs = SettleMs + 300;
+  UiDrainKeys ();
+
+  while (Elapsed < MaxMs) {
+    BOOLEAN  SawKey = FALSE;
+    UINTN    Burst = 0;
+
+    while (Burst < 16 && UiPollKey () != UiKeyNone) {
+      SawKey = TRUE;
+      Burst++;
+    }
+    if (SawKey) {
+      QuietMs = 0;
+    } else {
+      QuietMs += 20;
+    }
+    if (Elapsed >= SettleMs && QuietMs >= 80) {
+      break;
+    }
+    gBS->Stall (20 * 1000);
+    Elapsed += 20;
+  }
+
+  UiDrainKeys ();
 }
 
 STATIC
@@ -770,15 +808,14 @@ UiShowNotice (
     NULL,
     Lines,
     Count,
-    WaitForKey ? L"PRESS POWER TO CONTINUE" : L"PLEASE WAIT..."
+    WaitForKey ? L"PRESS ANY KEY (VOL / POWER) TO CONTINUE" : L"PLEASE WAIT..."
     );
 
   if (WaitForKey) {
-    gBS->Stall (250 * 1000);
-    UiDrainKeys ();
-    while (UiWaitForKey (0) != UiKeySelect) {
+    UiSettleAndDrainKeys (220);
+    while (UiWaitForKey (0) == UiKeyNone) {
     }
-    UiDrainKeys ();
+    UiSettleAndDrainKeys (200);
   } else {
     gBS->Stall (1500 * 1000);
   }
@@ -803,46 +840,51 @@ UiShowTextViewer (
   UINTN                         VisLines;
   UINTN                         Offset;
   UINTN                         Idx;
+  BOOLEAN                       FirstDraw = TRUE;
   UI_KEY                        Key;
   CHAR16                        Footer[96];
 
   Gop = UiGetGop (&W, &H);
   Scale = (Gop != NULL) ? UiClamp (W / 540, 2, 3) : 1;
   LineH = (Gop != NULL) ? (8 * Scale + 10) : 1;
+  VisLines = 18;
+  Offset = 0;
 
-  /* Start at tail so most recent log entries are immediately visible */
-  if (Gop != NULL) {
-    UINTN  ApproxBodyH = (H * 70) / 100;
-    VisLines = (ApproxBodyH / LineH);
-    if (VisLines < 4) {
-      VisLines = 4;
-    }
-  } else {
-    VisLines = 18;
-  }
-
-  Offset = (LineCount > VisLines) ? (LineCount - VisLines) : 0;
+  UiDrainKeys ();
 
   while (TRUE) {
-    UnicodeSPrint (Footer, sizeof (Footer),
-                   L"VOL+/-: SCROLL (%u-%u/%u)   POWER: BACK",
-                   (UINT32)(LineCount == 0 ? 0 : Offset + 1),
-                   (UINT32)((Offset + VisLines < LineCount) ? (Offset + VisLines) : LineCount),
-                   (UINT32)LineCount);
-
     Gop = UiGetGop (&W, &H);
     if (Gop != NULL) {
       UINTN  Y;
-      UiDrawChrome (Gop, W, H, UiAccentCyan, Title, Subtitle, Footer,
-                    &BodyTop, &BodyBottom);
       MarginX = UiClamp (W / 28, 20, 48);
-      VisLines = (BodyBottom > BodyTop) ? ((BodyBottom - BodyTop) / LineH) : 1;
-      if (VisLines == 0) {
-        VisLines = 1;
+      if (FirstDraw) {
+        /* Measure real BodyTop/BodyBottom once to snap Offset to the true tail */
+        UiDrawChrome (Gop, W, H, UiAccentCyan, Title, Subtitle,
+                      L"VOL+/-: SCROLL   POWER: BACK",
+                      &BodyTop, &BodyBottom);
+        VisLines = (BodyBottom > BodyTop) ? ((BodyBottom - BodyTop) / LineH) : 1;
+        if (VisLines == 0) {
+          VisLines = 1;
+        }
+        Offset = (LineCount > VisLines) ? (LineCount - VisLines) : 0;
+        FirstDraw = FALSE;
       }
       if (Offset + VisLines > LineCount && LineCount > VisLines) {
         Offset = LineCount - VisLines;
       }
+
+      UnicodeSPrint (Footer, sizeof (Footer),
+                     L"VOL+/-: SCROLL (%u-%u/%u)   POWER: BACK",
+                     (UINT32)(LineCount == 0 ? 0 : Offset + 1),
+                     (UINT32)((Offset + VisLines < LineCount) ? (Offset + VisLines) : LineCount),
+                     (UINT32)LineCount);
+      UiDrawChrome (Gop, W, H, UiAccentCyan, Title, Subtitle, Footer,
+                    &BodyTop, &BodyBottom);
+      VisLines = (BodyBottom > BodyTop) ? ((BodyBottom - BodyTop) / LineH) : 1;
+      if (VisLines == 0) {
+        VisLines = 1;
+      }
+
       Y = BodyTop;
       for (Idx = 0; Idx < VisLines && (Offset + Idx) < LineCount; Idx++) {
         UiDrawTextWide (Gop, Lines[Offset + Idx], MarginX, Y, Scale, FALSE,
@@ -850,6 +892,15 @@ UiShowTextViewer (
         Y += LineH;
       }
     } else {
+      if (FirstDraw) {
+        Offset = (LineCount > VisLines) ? (LineCount - VisLines) : 0;
+        FirstDraw = FALSE;
+      }
+      UnicodeSPrint (Footer, sizeof (Footer),
+                     L"VOL+/-: SCROLL (%u-%u/%u)   POWER: BACK",
+                     (UINT32)(LineCount == 0 ? 0 : Offset + 1),
+                     (UINT32)((Offset + VisLines < LineCount) ? (Offset + VisLines) : LineCount),
+                     (UINT32)LineCount);
       gST->ConOut->ClearScreen (gST->ConOut);
       Print (L"=== %s ===\r\n", (Title != NULL) ? Title : L"VIEWER");
       if (Subtitle != NULL) {
@@ -872,7 +923,7 @@ UiShowTextViewer (
                                                          : (LineCount - VisLines);
       }
     } else if (Key == UiKeySelect) {
-      UiDrainKeys ();
+      UiSettleAndDrainKeys (200);
       return;
     }
   }
@@ -922,7 +973,7 @@ UiRunChoiceMenu (
     } else if (Key == UiKeyDown) {
       Cursor = (Cursor + 1 >= Total) ? 0 : (Cursor + 1);
     } else if (Key == UiKeySelect) {
-      UiDrainKeys ();
+      UiSettleAndDrainKeys (200);
       FreePool (AllItems);
       if (WithBack && Cursor == Count) {
         return -1;

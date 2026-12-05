@@ -36,6 +36,10 @@ set PYTHONWARNINGS=ignore::SyntaxWarning
 
 if not defined ANDROID_NDK_ROOT set ANDROID_NDK_ROOT=%LOCALAPPDATA%\Android\Sdk\ndk\30.0.16248370
 set CLANG35_BIN=%ANDROID_NDK_ROOT%\toolchains\llvm\prebuilt\windows-x86_64\bin\
+REM tools_def parses *_CLANG35_*_*_DLL = ENV(CLANG35_DLL). If it is empty, BaseTools
+REM prepends an empty entry to PATH (leading ';') and cmd then fails to resolve
+REM extensionless tools such as Trim by name on Windows 11.
+if not defined CLANG35_DLL set CLANG35_DLL=%CLANG35_BIN%
 set MAKEPATH=%ANDROID_NDK_ROOT%\prebuilt\windows-x86_64\bin\
 set FUSE_LD=lld
 set CLANG_EXTRA_DLINK_FLAGS=-Wl,--no-relax -Wl,--apply-dynamic-relocs

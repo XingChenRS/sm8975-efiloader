@@ -9,11 +9,14 @@
     "enabled": true,
     "feature": "target-redmagic-sm8975",
     "bin": "redmagic-sm8975",
-    "stage_path": "efisp/MemPatchDrv.efi"
+    "stage_path": "efisp/MemPatchDrv.efi",
+    "patch_variants": [
+      "patch-no-unlock"
+    ]
   },
   "loader_options": {
     "enable_pmic_wdog_disable": false,
     "enable_nvram_persist": false
   },
-  "notes": "RedMagic SM8975 uses RAM-hooked uefisecapp_a for BootNext=0x7777 -> \\EFI\\Boot\\BootMenu.efi (zero RPMB writes). PMIC watchdog does not trip on RedMagic, so enable_pmic_wdog_disable defaults to false."
+  "notes": "RedMagic SM8975 runs UEFI NV variable tables in VOLATILE RAM-only mode (logfs: UEFI NV tables are enabled as VOLATILE), so enable_nvram_persist defaults to false and BootNext=Boot7777 is supplied via bootmenu-only uefisecapp_a. PMIC watchdog does not trip on RedMagic, so enable_pmic_wdog_disable defaults to false."
 }

@@ -1,7 +1,8 @@
 /**
  * @file SuperFbAdvanced.c
  * USB Mass Storage export (single partition behind RAM fake-GPT or whole UFS
- * LUN) and grouped FAT/EXT4 volume browser, rendered through UiGop.
+ * LUN) and flat FAT/EXT4 volume browser (own boot volume prioritized first),
+ * rendered through UiGop.
  */
 
 #include "SuperFbMenu.h"
@@ -20,11 +21,11 @@
 #include <Library/UefiBootServicesTableLib.h>
 #include <Protocol/BlockIo.h>
 #include <Protocol/DevicePath.h>
+#include <Protocol/LoadedImage.h>
 #include <Uefi/UefiGpt.h>
 
 #define SFB_ADV_ROW_CHARS   80
 #define SFB_ADV_MAX_LUNS    MAX_LUNS
-#define SFB_ADV_GROUPS_MAX  16
 #define SFB_ADV_VOLS_MAX    128
 
 typedef struct {
@@ -41,9 +42,12 @@ typedef struct {
 } SFB_ADV_LUN;
 
 typedef struct {
-  EFI_HANDLE  Key;
-  CHAR16      Title[SFB_ADV_ROW_CHARS];
-} SFB_ADV_VOL_GROUP;
+  EFI_HANDLE  Handle;
+  BOOLEAN     IsOwn;
+  BOOLEAN     IsFat;
+  INTN        Lun;
+  CHAR16      Label[SFB_ADV_ROW_CHARS];
+} SFB_ADV_VOL_ITEM;
 
 STATIC
 VOID
@@ -251,7 +255,8 @@ SfbAdvCollectPartitions (
       continue;
     }
     if (Ptable[Lun].HandleInfoList[j].BlkIo == NULL ||
-        Ptable[Lun].HandleInfoList[j].BlkIo->Media == NULL) {
+        Ptable[Lun].HandleInfoList[j].BlkIo->Media == NULL ||
+        Entry->EndingLBA < Entry->StartingLBA) {
       continue;
     }
     Parts[Count].Entry = Entry;
@@ -360,12 +365,15 @@ SfbAdvExportPartitionFlow (
   CHAR16             (*Rows)[SFB_ADV_ROW_CHARS];
   UINTN              LunCount;
   UINTN              Idx;
+  UINTN              LunCursor = 0;
   INTN               Chosen;
   UINT32             Lun;
   SFB_ADV_PARTITION  *Parts;
   UINTN              PartCount;
 
   while (TRUE) {
+    UINTN  PartCursor = 0;
+
     LunCount = SfbAdvCollectLuns (Luns);
     if (LunCount == 0) {
       UiShowNotice (L"NO UFS LUNS FOUND", NULL, EFI_NOT_FOUND, TRUE);
@@ -383,12 +391,16 @@ SfbAdvExportPartitionFlow (
                      Luns[Idx].Lun, SizeStr);
     }
 
+    if (LunCursor >= LunCount) {
+      LunCursor = 0;
+    }
     Chosen = SfbAdvChooseRows (L"EXPORT PARTITION", L"Select UFS LUN",
-                               L"[LUN]", Rows, LunCount, 0);
+                               L"[LUN]", Rows, LunCount, LunCursor);
     FreePool (Rows);
     if (Chosen < 0) {
       return;
     }
+    LunCursor = (UINTN)Chosen;
 
     Lun = Luns[Chosen].Lun;
     while (TRUE) {
@@ -412,14 +424,18 @@ SfbAdvExportPartitionFlow (
                        Parts[Idx].Entry->PartitionName, SizeStr);
       }
 
+      if (PartCursor >= PartCount) {
+        PartCursor = 0;
+      }
       UnicodeSPrint (Title, sizeof (Title), L"LUN %u PARTITIONS", Lun);
       Chosen = SfbAdvChooseRows (Title, L"Select partition to export over USB",
-                                 L"[PTN]", Rows, PartCount, 0);
+                                 L"[PTN]", Rows, PartCount, PartCursor);
       FreePool (Rows);
       if (Chosen < 0) {
         FreePool (Parts);
         break;
       }
+      PartCursor = (UINTN)Chosen;
 
       SfbAdvExportPartition (&Parts[Chosen]);
       FreePool (Parts);
@@ -437,6 +453,7 @@ SfbAdvExportLunFlow (
   CHAR16       (*Rows)[SFB_ADV_ROW_CHARS];
   UINTN        LunCount;
   UINTN        Idx;
+  UINTN        Cursor = 0;
   INTN         Chosen;
 
   while (TRUE) {
@@ -456,12 +473,16 @@ SfbAdvExportLunFlow (
                      Luns[Idx].Lun, SizeStr);
     }
 
+    if (Cursor >= LunCount) {
+      Cursor = 0;
+    }
     Chosen = SfbAdvChooseRows (L"EXPORT WHOLE LUN", L"Select LUN to export 1:1 over USB",
-                               L"[LUN]", Rows, LunCount, 0);
+                               L"[LUN]", Rows, LunCount, Cursor);
     FreePool (Rows);
     if (Chosen < 0) {
       return;
     }
+    Cursor = (UINTN)Chosen;
     SfbAdvExportLun (&Luns[Chosen]);
   }
 }
@@ -557,14 +578,12 @@ SfbAdvLunOfDisk (
 
   for (Lun = 0; Lun < MaxLuns && Lun < MAX_LUNS; Lun++) {
     for (j = 0; j < Ptable[Lun].MaxHandles; j++) {
-      EFI_BLOCK_IO_PROTOCOL  *ParentBlkIo = NULL;
       if (Ptable[Lun].HandleInfoList[j].Handle == NULL) {
         continue;
       }
       if (SfbAdvParentDiskHandle (Ptable[Lun].HandleInfoList[j].Handle) == Disk) {
         return (INTN)Lun;
       }
-      (VOID)ParentBlkIo;
     }
   }
   return -1;
@@ -572,7 +591,7 @@ SfbAdvLunOfDisk (
 
 STATIC
 VOID
-SfbAdvVolumeLabel (
+SfbAdvVolumeBaseName (
   IN  EFI_HANDLE  Volume,
   OUT CHAR16      *Out,
   IN  UINTN       OutChars
@@ -581,16 +600,13 @@ SfbAdvVolumeLabel (
   EFI_PARTITION_ENTRY  *PartEntry = NULL;
   EFI_FILE_PROTOCOL    *Root = NULL;
   CHAR16               FsLabel[SFB_DESC_CHARS];
-  CONST CHAR16         *FsKind;
 
   Out[0]     = L'\0';
   FsLabel[0] = L'\0';
-  FsKind     = SfbIsExt4Volume (Volume) ? L"ext4" : L"FAT";
 
   if (!EFI_ERROR (GetHandlePartitionEntry (Volume, &PartEntry)) &&
       PartEntry != NULL && PartEntry->PartitionName[0] != L'\0') {
-    UnicodeSPrint (Out, OutChars * sizeof (CHAR16), L"%s  (%s)",
-                   PartEntry->PartitionName, FsKind);
+    StrnCpyS (Out, OutChars, PartEntry->PartitionName, OutChars - 1);
     return;
   }
 
@@ -599,9 +615,52 @@ SfbAdvVolumeLabel (
     Root->Close (Root);
   }
   if (FsLabel[0] != L'\0') {
-    UnicodeSPrint (Out, OutChars * sizeof (CHAR16), L"%s  (%s)", FsLabel, FsKind);
+    StrnCpyS (Out, OutChars, FsLabel, OutChars - 1);
   } else {
-    UnicodeSPrint (Out, OutChars * sizeof (CHAR16), L"Volume (%s)", FsKind);
+    StrnCpyS (Out, OutChars, L"Volume", OutChars - 1);
+  }
+}
+
+STATIC
+INTN
+SfbAdvCompareVolItems (
+  IN CONST SFB_ADV_VOL_ITEM  *A,
+  IN CONST SFB_ADV_VOL_ITEM  *B
+  )
+{
+  UINTN  RankA = A->IsOwn ? 0 : (A->IsFat ? 1 : 2);
+  UINTN  RankB = B->IsOwn ? 0 : (B->IsFat ? 1 : 2);
+
+  if (RankA != RankB) {
+    return (RankA < RankB) ? -1 : 1;
+  }
+  if (A->Lun != B->Lun) {
+    if (A->Lun < 0) return 1;
+    if (B->Lun < 0) return -1;
+    return (A->Lun < B->Lun) ? -1 : 1;
+  }
+  return StrCmp (A->Label, B->Label);
+}
+
+STATIC
+VOID
+SfbAdvSortVolItems (
+  IN OUT SFB_ADV_VOL_ITEM  *List,
+  IN UINTN                 Count
+  )
+{
+  UINTN             Idx;
+  UINTN             Probe;
+  SFB_ADV_VOL_ITEM  Pending;
+
+  for (Idx = 1; Idx < Count; Idx++) {
+    CopyMem (&Pending, &List[Idx], sizeof (Pending));
+    for (Probe = Idx;
+         Probe > 0 && SfbAdvCompareVolItems (&List[Probe - 1], &Pending) > 0;
+         Probe--) {
+      CopyMem (&List[Probe], &List[Probe - 1], sizeof (Pending));
+    }
+    CopyMem (&List[Probe], &Pending, sizeof (Pending));
   }
 }
 
@@ -610,44 +669,56 @@ SfbRunVolumesMenu (
   VOID
   )
 {
-  EFI_STATUS         Status;
-  EFI_HANDLE         *AllFs = NULL;
-  UINTN              AllCount = 0;
-  SFB_ADV_VOL_GROUP  Groups[SFB_ADV_GROUPS_MAX];
-  EFI_HANDLE         Vols[SFB_ADV_VOLS_MAX];
-  EFI_HANDLE         VolGroup[SFB_ADV_VOLS_MAX];
-  CHAR16             (*Labels)[SFB_ADV_ROW_CHARS] = NULL;
-  CHAR16             (*Rows)[SFB_ADV_ROW_CHARS] = NULL;
-  UINTN              GroupCount;
-  UINTN              VolCount;
-  UINTN              Idx;
-  UINTN              g;
-  INTN               ChosenGrp;
-  INTN               ChosenVol;
+  EFI_STATUS                 Status;
+  EFI_LOADED_IMAGE_PROTOCOL  *Li = NULL;
+  EFI_HANDLE                 OwnDev = NULL;
+  EFI_HANDLE                 *AllFs = NULL;
+  UINTN                      AllCount = 0;
+  SFB_ADV_VOL_ITEM           *Vols = NULL;
+  UI_MENU_ITEM               *MenuItems = NULL;
+  UINTN                      VolCount;
+  UINTN                      Idx;
+  UINTN                      Cursor = 0;
+  INTN                       ChosenVol;
+
+  if (!EFI_ERROR (gBS->HandleProtocol (gImageHandle, &gEfiLoadedImageProtocolGuid,
+                                       (VOID **)&Li)) && Li != NULL) {
+    OwnDev = Li->DeviceHandle;
+  }
 
   /* Lazy bring-up of partitions + DiskIo + Ext4Dxe */
   SfbEnsurePartitionsEnumerated ();
   (VOID)SfbStartFatStack ();
 
+  Vols      = AllocateZeroPool (SFB_ADV_VOLS_MAX * sizeof (*Vols));
+  MenuItems = AllocateZeroPool (SFB_ADV_VOLS_MAX * sizeof (*MenuItems));
+  if (Vols == NULL || MenuItems == NULL) {
+    if (Vols != NULL) FreePool (Vols);
+    if (MenuItems != NULL) FreePool (MenuItems);
+    UiShowNotice (L"OUT OF MEMORY", NULL, EFI_OUT_OF_RESOURCES, TRUE);
+    return;
+  }
+
   while (TRUE) {
-    GroupCount = 0;
-    VolCount   = 0;
-    AllFs      = NULL;
-    AllCount   = 0;
+    VolCount = 0;
+    AllFs    = NULL;
+    AllCount = 0;
 
     Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid,
                                       NULL, &AllCount, &AllFs);
     if (EFI_ERROR (Status) || AllFs == NULL || AllCount == 0) {
       UiShowNotice (L"NO VOLUMES FOUND", NULL,
                     EFI_ERROR (Status) ? Status : EFI_NOT_FOUND, TRUE);
-      return;
+      break;
     }
 
     for (Idx = 0; Idx < AllCount && VolCount < SFB_ADV_VOLS_MAX; Idx++) {
       EFI_HANDLE  Parent;
       BOOLEAN     IsFat;
       BOOLEAN     IsExt4;
-      BOOLEAN     Seen = FALSE;
+      BOOLEAN     IsOwn;
+      INTN        Lun;
+      CHAR16      BaseName[SFB_DESC_CHARS];
 
       IsFat  = SfbIsFatVolume (AllFs[Idx]);
       IsExt4 = !IsFat && SfbIsExt4Volume (AllFs[Idx]);
@@ -655,113 +726,61 @@ SfbRunVolumesMenu (
         continue;
       }
 
+      IsOwn  = (BOOLEAN)(OwnDev != NULL && AllFs[Idx] == OwnDev);
       Parent = SfbAdvParentDiskHandle (AllFs[Idx]);
-      if (Parent == NULL) {
-        Parent = AllFs[Idx];
-      }
+      Lun    = (Parent != NULL) ? SfbAdvLunOfDisk (Parent) : -1;
+      SfbAdvVolumeBaseName (AllFs[Idx], BaseName, ARRAY_SIZE (BaseName));
 
-      for (g = 0; g < GroupCount; g++) {
-        if (Groups[g].Key == Parent) {
-          Seen = TRUE;
-          break;
-        }
-      }
-      if (!Seen && GroupCount < SFB_ADV_GROUPS_MAX) {
-        INTN  Lun = SfbAdvLunOfDisk (Parent);
-        Groups[GroupCount].Key = Parent;
-        if (Lun >= 0) {
-          UnicodeSPrint (Groups[GroupCount].Title, sizeof (Groups[GroupCount].Title),
-                         L"UFS LUN %d", (INT32)Lun);
-        } else {
-          UnicodeSPrint (Groups[GroupCount].Title, sizeof (Groups[GroupCount].Title),
-                         L"External / Other Disk %u", (UINT32)GroupCount);
-        }
-        GroupCount++;
-      }
+      Vols[VolCount].Handle = AllFs[Idx];
+      Vols[VolCount].IsOwn  = IsOwn;
+      Vols[VolCount].IsFat  = IsFat;
+      Vols[VolCount].Lun    = Lun;
 
-      Vols[VolCount]     = AllFs[Idx];
-      VolGroup[VolCount] = Parent;
+      if (Lun >= 0) {
+        UnicodeSPrint (Vols[VolCount].Label, sizeof (Vols[VolCount].Label),
+                       L"%s  (LUN %d%s)",
+                       BaseName, (INT32)Lun, IsOwn ? L", boot" : L"");
+      } else {
+        UnicodeSPrint (Vols[VolCount].Label, sizeof (Vols[VolCount].Label),
+                       L"%s  (external%s)",
+                       BaseName, IsOwn ? L", boot" : L"");
+      }
       VolCount++;
     }
     FreePool (AllFs);
 
-    if (VolCount == 0 || GroupCount == 0) {
+    if (VolCount == 0) {
       UiShowNotice (L"NO FAT/EXT4 VOLUMES", NULL, EFI_NOT_FOUND, TRUE);
-      return;
+      break;
     }
 
-    Labels = AllocateZeroPool (VolCount * sizeof (*Labels));
-    Rows   = AllocateZeroPool (GroupCount * sizeof (*Rows));
-    if (Labels == NULL || Rows == NULL) {
-      if (Labels != NULL) FreePool (Labels);
-      if (Rows != NULL) FreePool (Rows);
-      return;
-    }
+    SfbAdvSortVolItems (Vols, VolCount);
+
     for (Idx = 0; Idx < VolCount; Idx++) {
-      SfbAdvVolumeLabel (Vols[Idx], Labels[Idx], SFB_ADV_ROW_CHARS);
-    }
-    for (Idx = 0; Idx < GroupCount; Idx++) {
-      StrCpyS (Rows[Idx], SFB_ADV_ROW_CHARS, Groups[Idx].Title);
-    }
-
-    ChosenGrp = SfbAdvChooseRows (L"VOLUMES & EFI BROWSER",
-                                  L"Select storage group (FAT & read-only EXT4)",
-                                  L"[DISK]", Rows, GroupCount, 0);
-    FreePool (Rows);
-    if (ChosenGrp < 0) {
-      FreePool (Labels);
-      return;
+      if (Vols[Idx].IsOwn) {
+        MenuItems[Idx].Tag = L"[BOOT]";
+      } else if (Vols[Idx].IsFat) {
+        MenuItems[Idx].Tag = L"[FAT ]";
+      } else {
+        MenuItems[Idx].Tag = L"[EXT4]";
+      }
+      MenuItems[Idx].Label = Vols[Idx].Label;
     }
 
-    while (TRUE) {
-      UINTN       Count = 0;
-      UINTN       Member = 0;
-      EFI_HANDLE  TargetVol = NULL;
-      CHAR16      TargetLabel[SFB_ADV_ROW_CHARS];
-
-      for (Idx = 0; Idx < VolCount; Idx++) {
-        if (VolGroup[Idx] == Groups[ChosenGrp].Key) {
-          Count++;
-        }
-      }
-      if (Count == 0) {
-        break;
-      }
-
-      Rows = AllocateZeroPool (Count * sizeof (*Rows));
-      if (Rows == NULL) {
-        break;
-      }
-      for (Idx = 0; Idx < VolCount; Idx++) {
-        if (VolGroup[Idx] == Groups[ChosenGrp].Key) {
-          StrCpyS (Rows[Member++], SFB_ADV_ROW_CHARS, Labels[Idx]);
-        }
-      }
-
-      ChosenVol = SfbAdvChooseRows (Groups[ChosenGrp].Title,
-                                    L"Select volume to browse files / run .efi",
-                                    L"[VOL]", Rows, Count, 0);
-      FreePool (Rows);
-      if (ChosenVol < 0) {
-        break;
-      }
-
-      Member = 0;
-      for (Idx = 0; Idx < VolCount; Idx++) {
-        if (VolGroup[Idx] == Groups[ChosenGrp].Key) {
-          if ((INTN)Member == ChosenVol) {
-            TargetVol = Vols[Idx];
-            StrCpyS (TargetLabel, ARRAY_SIZE (TargetLabel), Labels[Idx]);
-            break;
-          }
-          Member++;
-        }
-      }
-      if (TargetVol != NULL) {
-        (VOID)SfbBrowseVolume (TargetVol, TargetLabel, L"\\");
-      }
+    if (Cursor >= VolCount) {
+      Cursor = 0;
     }
+    ChosenVol = UiRunChoiceMenu (L"VOLUMES & EFI BROWSER",
+                                 L"Select volume to browse files / launch .efi",
+                                 MenuItems, VolCount, Cursor, TRUE);
+    if (ChosenVol < 0 || (UINTN)ChosenVol >= VolCount) {
+      break;
+    }
+    Cursor = (UINTN)ChosenVol;
 
-    FreePool (Labels);
+    (VOID)SfbBrowseVolume (Vols[Cursor].Handle, Vols[Cursor].Label, L"\\");
   }
+
+  FreePool (MenuItems);
+  FreePool (Vols);
 }

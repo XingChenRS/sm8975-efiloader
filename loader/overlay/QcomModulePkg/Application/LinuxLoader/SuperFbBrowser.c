@@ -193,10 +193,23 @@ SfbJoinPath (
   IN CONST CHAR16  *Name
   )
 {
-  if (!SfbIsRootPath (Path)) {
-    StrnCatS (Path, PathChars, L"\\", PathChars - StrLen (Path) - 1);
+  UINTN  CurLen;
+
+  if (Path == NULL || Name == NULL || PathChars == 0) {
+    return;
   }
-  StrnCatS (Path, PathChars, Name, PathChars - StrLen (Path) - 1);
+  CurLen = StrLen (Path);
+  if (CurLen + 1 >= PathChars) {
+    return;
+  }
+  if (!SfbIsRootPath (Path)) {
+    StrnCatS (Path, PathChars, L"\\", PathChars - CurLen - 1);
+    CurLen = StrLen (Path);
+    if (CurLen + 1 >= PathChars) {
+      return;
+    }
+  }
+  StrnCatS (Path, PathChars, Name, PathChars - CurLen - 1);
 }
 
 STATIC
@@ -317,39 +330,50 @@ SfbReadDirectory (
     return Status;
   }
 
-  while (TRUE) {
-    BufSize = InfoSize;
-    Status = Dir->Read (Dir, &BufSize, Info);
-    if (Status == EFI_BUFFER_TOO_SMALL) {
-      EFI_FILE_INFO  *Bigger = AllocateZeroPool (BufSize);
-      if (Bigger == NULL) {
-        Status = EFI_OUT_OF_RESOURCES;
+  {
+    UINTN  ResizeRetries = 0;
+
+    while (TRUE) {
+      BufSize = InfoSize;
+      Status = Dir->Read (Dir, &BufSize, Info);
+      if (Status == EFI_BUFFER_TOO_SMALL) {
+        EFI_FILE_INFO  *Bigger;
+        if (BufSize <= InfoSize || BufSize > 65536 || ResizeRetries >= 4) {
+          Status = EFI_DEVICE_ERROR;
+          break;
+        }
+        Bigger = AllocateZeroPool (BufSize);
+        if (Bigger == NULL) {
+          Status = EFI_OUT_OF_RESOURCES;
+          break;
+        }
+        FreePool (Info);
+        Info     = Bigger;
+        InfoSize = BufSize;
+        ResizeRetries++;
+        continue;
+      }
+      ResizeRetries = 0;
+      if (EFI_ERROR (Status) || BufSize == 0) {
+        if (BufSize == 0) {
+          Status = EFI_SUCCESS;
+        }
         break;
       }
-      FreePool (Info);
-      Info     = Bigger;
-      InfoSize = BufSize;
-      continue;
-    }
-    if (EFI_ERROR (Status) || BufSize == 0) {
-      if (BufSize == 0) {
-        Status = EFI_SUCCESS;
+      if (StrCmp (Info->FileName, L".") == 0 ||
+          StrCmp (Info->FileName, L"..") == 0) {
+        continue;
       }
-      break;
+      if (*Count >= Max) {
+        Status = EFI_SUCCESS;
+        break;
+      }
+      ZeroMem (&List[*Count], sizeof (List[*Count]));
+      StrnCpyS (List[*Count].Name, SFB_DIR_NAME_CHARS, Info->FileName,
+                SFB_DIR_NAME_CHARS - 1);
+      List[*Count].IsDir = (BOOLEAN)((Info->Attribute & EFI_FILE_DIRECTORY) != 0);
+      (*Count)++;
     }
-    if (StrCmp (Info->FileName, L".") == 0 ||
-        StrCmp (Info->FileName, L"..") == 0) {
-      continue;
-    }
-    if (*Count >= Max) {
-      Status = EFI_SUCCESS;
-      break;
-    }
-    ZeroMem (&List[*Count], sizeof (List[*Count]));
-    StrnCpyS (List[*Count].Name, SFB_DIR_NAME_CHARS, Info->FileName,
-              SFB_DIR_NAME_CHARS - 1);
-    List[*Count].IsDir = (BOOLEAN)((Info->Attribute & EFI_FILE_DIRECTORY) != 0);
-    (*Count)++;
   }
 
   FreePool (Info);
@@ -493,15 +517,20 @@ SfbBrowseVolume (
       }
 
       for (Idx = 0; Idx < Count; Idx++) {
-        Items[Idx].Label = List[Idx].Name;
         if (List[Idx].IsParent) {
-          Items[Idx].Tag = L"[<]";
+          Items[Idx].Tag   = L"[<]";
+          Items[Idx].Label = (StrCmp (Path, BrowseRoot) == 0)
+                               ? L"..  (Back to Volumes)"
+                               : L"..  (Parent Directory)";
         } else if (List[Idx].IsDir) {
-          Items[Idx].Tag = L"[D]";
+          Items[Idx].Tag   = L"[D]";
+          Items[Idx].Label = List[Idx].Name;
         } else if (SfbIsEfiFile (List[Idx].Name)) {
-          Items[Idx].Tag = L"[E]";
+          Items[Idx].Tag   = L"[E]";
+          Items[Idx].Label = List[Idx].Name;
         } else {
-          Items[Idx].Tag = L"   ";
+          Items[Idx].Tag   = L"   ";
+          Items[Idx].Label = List[Idx].Name;
         }
       }
 
@@ -509,8 +538,16 @@ SfbBrowseVolume (
       Reload = FALSE;
     }
 
-    Chosen = UiRunChoiceMenu (VolumeLabel, Path, Items, Count, Cursor, FALSE);
-    if (Chosen < 0 || (UINTN)Chosen >= Count) {
+    Chosen = UiRunChoiceMenu (VolumeLabel, Path, Items, Count, Cursor, TRUE);
+    if (Chosen < 0) {
+      if (StrCmp (Path, BrowseRoot) == 0) {
+        break;
+      }
+      SfbParentPath (Path);
+      Reload = TRUE;
+      continue;
+    }
+    if ((UINTN)Chosen >= Count) {
       break;
     }
     Cursor = (UINTN)Chosen;

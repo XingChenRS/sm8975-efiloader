@@ -13,6 +13,12 @@ default = []
 target-redmagic-sm8975 = []
 target-vivo-pd2606 = []
 
+# Optional LinuxLoader patch variants (additive to the always-on QR/relock base set).
+# Select via targets/<target>/target.json -> driver.patch_variants, which build.ps1
+# appends to --features. The two variants are mutually exclusive.
+patch-fake-relock = []   # config A: RPMB unlocked + display-layer fake re-lock
+patch-no-unlock = []     # config B: RPMB locked + AVB allow-verification-error
+
 [[bin]]
 name = "redmagic-sm8975"
 path = "src/targets/redmagic_sm8975.rs"
