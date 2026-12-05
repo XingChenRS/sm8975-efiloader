@@ -52,10 +52,11 @@
 
 ---
 
-## 4. 真机 `hwdiag.txt` 实测回填的 4 个动态参数（已全部锁定）
+## 4. 真机 `hwdiag.txt` 实测回填的动态参数（已全部锁定）
 
-来自 2026-12-05 真机实测 `dumps/sm8975_diag/hwdiag.txt`：
+来自 2026-12-05 真机实测 `fastboot oem hwdiag` / `dumps/sm8975_diag/hwdiag.txt`：
 1. **`ID_AA64MMFR0_EL1 = 0x2100122200101024`**：**`TGran4=0 / TGran16=1 / TGran64=0` 全支持**，44-bit PA — 原生 16K 与 4K XNU 均可选择！
-2. **`CurrentEL = EL1 (0x4)`**：确认 Gunyah EL2 托管下采用 `NO_MONITOR` EL1 入口，配合 `SfbMemFixupLib`。
-3. **GOP 精确参数**：`FrameBufferBase = 0xF8C7A000`、`FrameBufferSize = 0xC78000`、`1216 x 2688`、`PixelsPerScanLine = 1216` (`Stride = 4864`)、`BGRA8888 (PixelFormat=1)`。
-4. **连续大块物理 RAM 窗口**：`0x08C0000000 .. 0x0A9F000000`（单块连续 **7664 MiB** `EfiConventionalMemory`，外加 `0x0880000000` 761 MiB 等），XNU 与 `DarwinBoot` 加载空间极其充裕。
+2. **`ID_AA64ISAR2_EL1 = 0x0010000011005110`**：**`APA3=5 / GPA3=1`（QARMA3 PAC + FEAT_PAuth2 + FPAC 满血支持）** — 满足 UniXNU **`arm64e` (`ipados-27.0.1-24A446` / iOS 27)** 硬件 PAC 门槛！
+3. **`CurrentEL = EL1 (0x4)`**：确认 Gunyah EL2 托管下采用 `NO_MONITOR` EL1 入口，配合 `SfbMemFixupLib`。
+4. **GOP 精确参数**：`FrameBufferBase = 0xF8C7A000`、`FrameBufferSize = 0xC78000`、`1216 x 2688`、`PixelsPerScanLine = 1216` (`Stride = 4864`)、`BGRA8888 (PixelFormat=1)`。
+5. **连续大块物理 RAM 窗口**：`0x08C0000000 .. 0x0A9F000000`（单块连续 **7664 MiB** `EfiConventionalMemory`，外加 `0x0880000000` 761 MiB 等），XNU 与 `DarwinBoot` 加载空间极其充裕。
