@@ -13,27 +13,25 @@ qmcs:\EFI\Boot\BootMenu.efi
   │  2. 关闭 UEFI 软件看门狗 (SetWatchdogTimer(0))
   │  3. [可选宏 ENABLE_PMIC_WDOG_DISABLE=1] 关闭高通 PMIC 硬件 PON 看门狗
   │  4. [可选宏 ENABLE_NVRAM_PERSIST=1] 维护标准 UEFI Boot#### / BootOrder[0] / BootNext
-  │  5. 静默轮询音量下 1000 ms（不触碰 GOP/ConOut，零闪烁）
+  │  5. [MINIMAL Profile] 静默轮询音量下 1000 ms（未按自动挂 MemPatchDrv.efi 进 Android；按住音量下进 2 项极简菜单）
+  │     [FULL Profile (multiboot-dev)] 正常开机直接进入大字体 GOP 菜单，方便多系统调试；手动选 Patched Boot Continue 才挂驱动进 Android
   │
-  ├─ [正常开机：未按音量下]
-  │    • 通过 FileDevicePath(+FromBuffer兜底) 加载并启动 qmcs:\efisp\MemPatchDrv.efi（驻留不卸载）
-  │    • 排空残留按键后立即返回 EFI_WARN_STALE_DATA（不触碰分区表、不装 Ext4/MemFixup，零悬空指针）
-  │    • 交还原生 BDS -> 原生 abl LinuxLoader -> Android
+  ├─ [MINIMAL Profile — 仅 2 项，严格保持纯粹，零拓展代码编入]
+  │    • 正常开机：加载驻留 \efisp\MemPatchDrv.efi -> 返回 EFI_WARN_STALE_DATA -> 原生 abl LinuxLoader -> Android
+  │    • 音量下菜单：
+  │         1. Superfastboot              -> 标准 getvar/flash/erase/fetch/boot/reboot/exit
+  │         2. No Patch (Native Android)  -> 排空按键 -> 返回 EFI_WARN_STALE_DATA
   │
-  └─ [救砖 / 高级菜单：按住音量下] -> 排空长按残留 -> 大字体 GOP 卡片菜单 (mistyluna&sd nw group)
+  └─ [FULL Profile (multiboot-dev) — 开机直进 8 项大字体 GOP 菜单 (mistyluna&sd nw group)]
        │
-       ├─ [MINIMAL Profile — 仅 2 项，其余模块完全不编入]
-       │    1. Superfastboot              -> 延迟枚举分区 -> GOP 状态屏 -> FastbootInitialize()
-       │    2. No Patch (Native Android)  -> 排空按键 -> 返回 EFI_WARN_STALE_DATA
-       │
-       └─ [FULL Profile — 7 项完整救砖与多系统 Bring-up 能力]
-            1. Superfastboot              -> 延迟枚举分区 -> SM8975 Fastboot（支持 fetch <part|lun0..5|gpt0..5|ramoops|hwdiag> 回读与 oem refresh）
-            2. No Patch (Native Android)  -> 干净卸载延迟挂载的 Ext4/MemFixup -> 排空按键 -> 返回 EFI_WARN_STALE_DATA
-            3. USB Mass Storage           -> 一键 Quick RW 导出 efi_esp/qmcs/alt_os + 任意分区/整 LUN（RO/RW）；FAT/ESP 临时 RAM 伪 GPT 映射 Basic Data GUID 使 Windows 自动弹盘符，退出前强制 FlushBlocks 并自动热刷新 GPT/卷缓存
-            4. Volumes & EFI Browser      -> 延迟拉起 DiskIo+Ext4Dxe -> 扁平卷列表（[BOOT] qmcs 置顶 -> [FAT ] -> [EXT4] -> [REF] 一键重扫）
-            5. LogFS View & Dump          -> 懒挂载扫描 \UefiLog_last.txt 与 \ULg*.txt，二分跳过末尾 NUL 填充，转储至 qmcs:\UEFILOG.DUMP 并可滚动屏显
-            6. Hardware & Ramoops Diag    -> CPU/CurrentEL/ID_AA64MMFR0(16K 页检测)/GOP/ConfigTables/UFS 尾区诊断 + 0xD7D00000 Ramoops 崩溃日志查看/转储 + 存储热刷新
-            7. Power & Reboot             -> Normal / Fastboot / Recovery / EDL (9008) / Power Off
+       └─ 1. Patched Boot Continue (Android) -> 清理懒加载模块 -> 驻留 \efisp\MemPatchDrv.efi -> 返回 EFI_WARN_STALE_DATA 带 hook 进 Android
+          2. Superfastboot                   -> Google 官方 fastboot 直通：fetch <part|lun0..5|gpt0..5|ramoops|hwdiag|readbuf> + oem help/hwdiag/parts/read/dump/refresh/edl/exit
+          3. USB Mass Storage                -> 一键 Quick RW 导出 efi_esp/qmcs/alt_os + 任意分区/整 LUN（RO/RW）；FAT/ESP 临时 RAM 伪 GPT 映射 Basic Data GUID 使 Windows 自动弹盘符，退出前强制 FlushBlocks 并自动热刷新 GPT/卷缓存
+          4. Volumes & EFI Browser           -> 延迟拉起 DiskIo+Ext4Dxe -> 扁平卷列表（[BOOT] qmcs 置顶 -> [FAT ] -> [EXT4] -> [REF] 一键重扫）
+          5. LogFS View & Dump               -> 懒挂载扫描 \UefiLog_last.txt 与 \ULg*.txt，二分跳过末尾 NUL 填充，转储至 qmcs:\UEFILOG.DUMP 并可滚动屏显
+          6. Hardware & Ramoops Diag         -> CPU/CurrentEL/ID_AA64MMFR0(16K 页检测)/GOP/ConfigTables/UFS 尾区诊断 + 0xD7D00000 Ramoops 崩溃日志查看/转储 + 存储热刷新
+          7. No Patch (Native Android)       -> 干净卸载延迟挂载的 Ext4/MemFixup -> 排空按键 -> 返回 EFI_WARN_STALE_DATA（不挂 hook 驱动）
+          8. Power & Reboot                  -> Normal / Fastboot / Recovery / EDL (9008) / Power Off
 ```
 
 ---
