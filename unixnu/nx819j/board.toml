@@ -4,8 +4,8 @@ schema_version = 2
 name = "nx819j"
 soc = "SM8975"
 soc_source = "sm8550"
-os_profile = "ipados-27.0.1-24A446"
-description = "RedMagic 12 (NX819J), Qualcomm SM8975 (Hawi / Oryon PartNum 3, native 4K+16K+64K, GOP 0xF8C7A000)"
+os_profile = "ios-27.0.1-24A446"
+description = "RedMagic 12 (NX819J), Qualcomm SM8975 (Hawi / Oryon PartNum 3, native 4K+16K+64K, QARMA3 PAC APA3=5, GOP 0xF8C7A000)"
 kit = "nx819j"
 
 [components]
@@ -20,7 +20,7 @@ include = [
 ]
 
 [kernel]
-defconfig = "nx819j_ipados27_defconfig"
+defconfig = "nx819j_ios27_defconfig"
 archives = [
   "build-corecrypto-14.py",
   "build-corecrypto-14.py --namespace",
@@ -31,7 +31,7 @@ archives = [
   "component:AppleKeyStoreState",
   "build-fileset-release-reference.py --tree . --lto",
 ]
-config_fragments = ["arch:configs/common.config", "os:configs/ipados.config"]
+config_fragments = ["arch:configs/common.config", "os:configs/ios.config"]
 patch_series = [
   "arch:patches/xnu/series",
   "soc:patches/xnu-12377/series",
@@ -47,7 +47,7 @@ include_dirs = ["device:dts", "soc:dts"]
 volume = "EFI_ESP"
 size_mib = 512
 loader = "firmware"
-title = "UniXNU SM8975 (NX819J)"
+title = "UniXNU iOS 27 (SM8975 NX819J)"
 dram_size = "0x80000000"
 panic_screen = true
 kernel_args = [
@@ -63,8 +63,13 @@ kernel_args = [
 unixnu = "../UniXNU"
 
 [package.defconfig]
+"ios-27.0.1-24A446" = "nx819j_ios27_defconfig"
 "ipados-27.0.1-24A446" = "nx819j_ipados27_defconfig"
 "ipados-17.7.11-21H461" = "nx819j_ipados17_defconfig"
+
+[os_overrides."ipados-27.0.1-24A446".kernel]
+defconfig = "nx819j_ipados27_defconfig"
+config_fragments = ["arch:configs/common.config", "os:configs/ipados.config"]
 
 [os_overrides."ipados-17.7.11-21H461".components]
 include = [

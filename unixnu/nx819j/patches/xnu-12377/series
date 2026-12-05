@@ -1,2 +1,2 @@
 # SM8975 (NX819J) XNU 12377 (iOS/iPadOS 27 arm64e) board-specific patches
-# Keep empty until bring-up checkpoints require SM8975-specific XNU patches.
+nx819j-platform-sleep.patch

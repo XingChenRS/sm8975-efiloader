@@ -158,13 +158,21 @@ jobs:
           cp initramfs.cpio.gz esp_overlay/EFI/LINUX/initramfs.cpio.gz
 
           cat > esp_overlay/EFI/BOOT/grub.cfg << 'EOF'
-          set timeout=5
+          set timeout=3
           set default=0
+          set gfxpayload=keep
+
+          # grub-mkstandalone defaults $root to (memdisk); locate the real FAT32 efi_esp!
+          search --no-floppy --file --set=root /EFI/LINUX/Image
 
           menuentry "Mainline Linux (SM8975 NX819J - Initramfs Bring-up)" {
+              echo "Loading SM8975 Hawi mainline Linux Image..."
               linux /EFI/LINUX/Image clk_ignore_unused pd_ignore_unused efi=novamap console=tty0 console=ttyMSM0,115200n8 earlycon loglevel=7
+              echo "Loading BusyBox ARM64 initramfs..."
               initrd /EFI/LINUX/initramfs.cpio.gz
+              echo "Loading hawi-redmagic-nx819j.dtb..."
               devicetree /DTBS/hawi-redmagic-nx819j.dtb
+              echo "Booting kernel..."
           }
 
           menuentry "Mainline Linux (SM8975 NX819J - alt_os EXT4 Root)" {
@@ -177,6 +185,7 @@ jobs:
             --format=arm64-efi \
             --output=esp_overlay/EFI/BOOT/grubaa64.efi \
             --locales="" --fonts="" \
+            --modules="part_gpt part_msdos fat ext2 search search_fs_file search_label linux fdt normal boot echo sleep test configfile gzio" \
             "boot/grub/grub.cfg=esp_overlay/EFI/BOOT/grub.cfg"
 
           tar -czf sm8975-linux-esp-overlay.tar.gz -C esp_overlay .
