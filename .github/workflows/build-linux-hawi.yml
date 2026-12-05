@@ -22,20 +22,19 @@ on:
 jobs:
   build-linux-hawi:
     name: Build Linux Image + hawi-redmagic-nx819j.dtb + GRUB + Initramfs
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout sm8975-efiloader
         uses: actions/checkout@v4
         with:
           path: repo
 
-      - name: Install ARM64 cross toolchain & GRUB EFI tools
+      - name: Install native ARM64 kernel & GRUB EFI build tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison flex libssl-dev libelf-dev dwarves \
-            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
-            device-tree-compiler cpio gzip busybox-static \
+            build-essential bc bison flex libssl-dev libelf-dev dwarves \
+            device-tree-compiler cpio gzip curl ca-certificates \
             grub-efi-arm64-bin grub-common xz-utils
 
       - name: Shallow clone mainline Linux (${{ inputs.kernel_ref }})
@@ -63,7 +62,7 @@ jobs:
       - name: Configure ARM64 kernel for SM8975 (Hawi) bring-up
         working-directory: linux-src
         run: |
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig
+          make defconfig
           ./scripts/config \
             --enable CONFIG_EFI \
             --enable CONFIG_EFI_STUB \
@@ -100,21 +99,18 @@ jobs:
           else
             ./scripts/config --enable CONFIG_ARM64_4K_PAGES --disable CONFIG_ARM64_16K_PAGES
           fi
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          make olddefconfig
 
       - name: Build Image & hawi-redmagic-nx819j.dtb
         working-directory: linux-src
         run: |
-          make -j"$(nproc)" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
-            Image qcom/hawi-redmagic-nx819j.dtb
+          make -j"$(nproc)" Image qcom/hawi-redmagic-nx819j.dtb
 
-      - name: Build minimal ARM64 BusyBox debug initramfs
+      - name: Build minimal ARM64 Alpine debug initramfs
         run: |
-          sudo apt-get install -y --no-install-recommends qemu-user-static
-          # Download Alpine minirootfs (aarch64) for clean static shell & tools
           mkdir -p initramfs
           curl -fsSL https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/alpine-minirootfs-3.21.3-aarch64.tar.gz \
-            | tar -xz -C initramfs || true
+            | tar -xz -C initramfs
           cat > initramfs/init << 'EOF'
           #!/bin/sh
           mount -t proc proc /proc
