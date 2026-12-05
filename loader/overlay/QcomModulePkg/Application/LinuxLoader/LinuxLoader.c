@@ -200,8 +200,13 @@ RunSuperfastbootSession (
   UnicodeSPrint (ProdLine, sizeof (ProdLine),
                  L"Product: %a   USB Transport: Active", PRODUCT_NAME);
   Lines[0] = ProdLine;
-  Lines[1] = L"Cmds: getvar / flash / erase / fetch / boot / oem refresh";
-  Lines[2] = L"Fetch: <part> | lun0..5 | gpt0..5 | ramoops | hwdiag";
+#if defined(SFB_MINIMAL_BUILD) && (SFB_MINIMAL_BUILD == 1)
+  Lines[1] = L"Cmds: getvar / flash / erase / fetch / boot / reboot";
+  Lines[2] = L"Exit on-device: Power (Return to Boot Menu)";
+#else
+  Lines[1] = L"Fetch: <part> | lun0..5 | gpt0..5 | ramoops | hwdiag | readbuf";
+  Lines[2] = L"OEM: help | hwdiag | parts | read | dump | refresh | edl | exit";
+#endif
   Lines[3] = L"Exit: Power (Return to Menu)  |  Host: fastboot oem exit";
 
   UiDrawStatusScreen (UiAccentGreen, L"SUPERFASTBOOT MODE",
@@ -301,19 +306,20 @@ RunUnifiedRescueMenu (
     }
   }
 #else
-  STATIC CONST UI_MENU_ITEM  Items[7] = {
+  STATIC CONST UI_MENU_ITEM  Items[8] = {
+    { L"[PAT]", L"Patched Boot Continue (Android)" },
     { L"[FB ]", L"Superfastboot" },
-    { L"[OS ]", L"No Patch (Native Android)" },
     { L"[MSC]", L"USB Mass Storage" },
     { L"[FS ]", L"Volumes & EFI Browser" },
     { L"[LOG]", L"LogFS View & Dump" },
     { L"[DBG]", L"Hardware & Ramoops Diag" },
+    { L"[OS ]", L"No Patch (Native Android)" },
     { L"[PWR]", L"Power & Reboot" }
   };
   UINTN  Cursor = 0;
 
   UnicodeSPrint (Subtitle, sizeof (Subtitle),
-                 L"PRODUCT: %a   [FULL RESCUE]", PRODUCT_NAME);
+                 L"PRODUCT: %a   [FULL MULTIBOOT-DEV]", PRODUCT_NAME);
 
   while (TRUE) {
     INTN  Chosen = UiRunChoiceMenu (L"SM8975 EFI LOADER", Subtitle,
@@ -325,13 +331,15 @@ RunUnifiedRescueMenu (
 
     switch (Chosen) {
     case 0:
-      RunSuperfastbootSession ();
-      break;
-    case 1:
-      /* Cleanly remove any lazy-installed drivers/hooks before unload */
+      /* Cleanly tear down lazy drivers/hooks, arm resident LinuxLoader patch
+       * driver, and continue booting native Android with hook active. */
       SfbStopFatStack ();
       SfbMemFixupUninstall ();
+      ArmResidentDriver (ImageHandle);
       return;
+    case 1:
+      RunSuperfastbootSession ();
+      break;
     case 2:
       SfbRunMassStorageMenu ();
       break;
@@ -345,6 +353,12 @@ RunUnifiedRescueMenu (
       SfbRunDiagMenu (ImageHandle);
       break;
     case 6:
+      /* Cleanly remove any lazy-installed drivers/hooks and boot stock Android
+       * without loading MemPatchDrv.efi. */
+      SfbStopFatStack ();
+      SfbMemFixupUninstall ();
+      return;
+    case 7:
       RunPowerRebootMenu ();
       break;
     default:
@@ -400,14 +414,18 @@ LinuxLoaderEntry (
     goto ExitFallback;
   }
 
-  /* Normal boot path: silent Volume-Down poll -> arm resident driver ->
-   * return EFI_WARN_STALE_DATA to continue native Android boot cleanly. */
+#if defined(SFB_MINIMAL_BUILD) && (SFB_MINIMAL_BUILD == 1)
+  /* MINIMAL profile: normal boot silently arms resident driver and falls back
+   * to native Android; only holding Volume Down enters the 2-item menu. */
   if (!UiDetectVolDownSilent (VOL_DOWN_WINDOW_MS)) {
     ArmResidentDriver (ImageHandle);
     goto ExitFallback;
   }
+#endif
 
-  /* Volume Down held: enter unified large-font GOP Rescue Menu. */
+  /* FULL (multiboot-dev) always opens BootMenu directly on normal boot so
+   * multi-OS bring-up & debugging never require holding Volume Down. Choose
+   * "Patched Boot Continue" in the menu to arm MemPatchDrv and boot Android. */
   RunUnifiedRescueMenu (ImageHandle);
 
 ExitFallback:
