@@ -14,11 +14,11 @@
 | 音量下触发大字 GOP 菜单（签名：`mistyluna&sd nw group`） | ✅（6 项） | ✅（极简 2 项） |
 | Superfastboot（`getvar`/`flash`/`erase`/`fetch`/`boot`/`reboot`/`exit`） | ✅ | ✅ |
 | No Patch（不挂驱动直进原生 Android） | ✅ | ✅ |
-| USB Mass Storage（导出分区 / 导出整 LUN，支持 RO/RW） | ✅ | ❌ 不编入 |
-| Volumes & EFI Browser（FAT + 只读 EXT4 浏览与临时启动 `.efi`） | ✅ | ❌ 不编入 |
+| USB Mass Storage（导出分区 / 导出整 LUN，支持 RO/RW，音量下或电源键退出） | ✅ | ❌ 不编入 |
+| Volumes & EFI Browser（扁平卷列表，`qmcs` 置顶，FAT + 只读 EXT4 浏览与启动 `.efi`） | ✅ | ❌ 不编入 |
 | `Ext4DxeLib` + `DiskIoDxeLib` + `UnicodeCollationEngLib` | ✅ | ❌ 不编入 |
 | `SfbMemFixupLib`（UEFI 2.10 `MemoryAttribute` + TZ DDR 合并） | ✅ | ❌ 不编入 |
-| LogFS 查看与转储（`\UefiLog_last.txt` → `\UEFILOG.DUMP`） | ✅ | ❌ 不编入 |
+| LogFS 查看与转储（`\UefiLog_last.txt` / `\ULg*.txt` → `\UEFILOG.DUMP`，自动跳过 NUL 填充） | ✅ | ❌ 不编入 |
 | Power & Reboot 子菜单（Normal / Fastboot / Recovery / EDL / Power Off） | ✅ | ❌ 不编入 |
 
 > [!WARNING]
@@ -37,9 +37,14 @@
 - **覆盖方式**：`.\build.ps1 -Target redmagic-sm8975 -Profile full -PmicWdog 1`
 
 ### `ENABLE_NVRAM_PERSIST`（`0` / `1`）
-- **作用**：下一阶段（RPMB / NVRAM `Boot####`、`BootOrder`、`BootNext` 持久化）预留编译槽位，位于 `PmicWdog.c` 中的 `SfbPersistEnsureBootEntry()`。
-- **当前状态**：所有 target 默认严格为 **`0`**（零 RPMB/NVRAM 写入）；详见 [PERSISTENCE_PLAN.md](PERSISTENCE_PLAN.md)。
-- **覆盖方式**：`.\build.ps1 -Target vivo-pd2606 -Profile full -NvramPersist 1`
+- **作用**：通过标准 UEFI `RuntimeServices` 维护 `Boot####`、`BootOrder[0]` 与 `BootNext`（位于 `PmicWdog.c` 的 `SfbPersistEnsureBootEntry()`，配合 `LinuxLoader.c` 易失 RAM 防重入标记），确保支持持久化 NVRAM 的机型稳定先进入本引导器。
+- **默认值**：
+  - `redmagic-sm8975`：`0`（实测红魔 SM8975 UEFI NV 表当前运行在 RAM `VOLATILE` 模式，详见 [PERSISTENCE_PLAN.md](PERSISTENCE_PLAN.md)）。
+  - `vivo-pd2606`：`1`（vivo 机型启用标准 UEFI `BootOrder`/`BootNext` 维护）。
+- **覆盖方式**：`.\build.ps1 -Target redmagic-sm8975 -Profile full -NvramPersist 1`
+
+### Authenticode 自动双签（`build.ps1`）
+- 本机存在 PFX 证书（默认 `keys/mistyluna_uefi_db.pfx`，可通过 `-SignPfx <path>` 指定，均已入 `.gitignore`）时，`build.ps1` 自动调用 Windows SDK `signtool.exe`（`/fd SHA256`，无时间戳/无页哈希）同时签名 `BootMenu.efi` 和 `MemPatchDrv.efi` 后再打包进 `qmcs-*.img`；如需临时跳过签名可传 `-SkipSign`。
 
 ---
 

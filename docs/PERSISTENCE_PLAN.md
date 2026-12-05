@@ -1,31 +1,36 @@
-# 下一阶段：RPMB / NVRAM 持久化接入规划 (`PERSISTENCE_PLAN.md`)
+# UEFI 启动项维护与签名构建说明 (`PERSISTENCE_PLAN.md`)
 
-当前阶段所有目标配置均保持 **`ENABLE_NVRAM_PERSIST=0`**（零 RPMB/NVRAM 写入），待红魔 `full`/`minimal` 与 vivo 实机稳定性验证完毕后，进入持久化阶段。
-
----
-
-## 1. 现状与目标差异
-
-| 维度 | 当前阶段（临时引导） | 下一阶段（RPMB / NVRAM 持久化） |
-| :--- | :--- | :--- |
-| RedMagic 入口机制 | 修改 `uefisecapp_a` 内存伪造 `BootNext=0x7777` | 可选维持内存注入，或写入持久 `Boot####` / `BootOrder` / `BootNext` |
-| vivo PD2606 入口机制 | 需预先在 `uefivarstore` 注入 `BootNext` | 主引导自维护 `Boot####` 与 `BootNext`（参考 `reference/vivopd2606/src/Preload/Preload.c`） |
-| 看门狗处理 | RedMagic 默认关闭 (`0`)，vivo 默认开启 (`1`) | 随 `target.json` 自动配置，必要时可独立覆盖 |
-| 回退与退出安全 | 刷回原厂 `qmcs`/`uefisecapp_a` 即可 | **必须内置菜单级“安全恢复原生 BootOrder / 自卸载”选项** |
+本仓库在 UEFI 侧严格保持**零特权逻辑、零证书/底层写入代码**：所有运行期行为均仅调用标准 UEFI Boot Manager 变量（`Boot####` / `BootOrder` / `BootNext`），产物统一经本机 Authenticode 双签以配合标准 UEFI Secure Boot 验签流程。
 
 ---
 
-## 2. 持久化模块实现清单（`ENABLE_NVRAM_PERSIST=1` 时启用）
+## 1. 标准 UEFI `BootOrder` + `BootNext` 双保险维护
 
-接入点已预留在 `PmicWdog.c` 的 `SfbPersistEnsureBootEntry(ImageHandle)`：
-1. **检查并复用现有 `Boot####`**：
-   - 枚举 `BootOrder` 及 `Boot0000..BootFFFF`，比对 `FilePathList` 与当前 `LoadedImage->DeviceHandle + FilePath`，避免每次开机重复创建冗余 `Boot####` 耗尽 RPMB/NVRAM 空间。
-2. **写入 `BootNext`（优先）或置顶 `BootOrder`**：
-   - 优先使用 `BootNext` 递归维持下次启动指向自己（单次变量覆盖，且失败时 BDS 自动回退 `BootOrder[0]` 即原生 `abl`，风险最低）。
-   - 仅当固件策略清除/忽略 `BootNext` 时再考虑调整 `BootOrder`。
-3. **强制前置护栏（进入 RPMB 前必须实现）**：
-   - 在 `full` 菜单新增 **`Uninstall / Restore Stock BootOrder`** 项：删除自定义 `BootNext` 与 `Boot####`、恢复 `BootOrder` 指向原生 `OS Loader App`，无需 EDL 即可干净退出持久化。
-   - 首次写入前强制备份原始 `uefivarstore`（存入 `dumps/`），并用 `reference/vivopd2606/src/varstore_fs.py` 验证格式完整。
-   - **绝不**在正常启动的静默循环中无条件重复刷写相同值的 NVRAM 变量（写入前先 `GetVariable` 比对，值已一致则跳过 `SetVariable`，保护 RPMB 写寿命）。
-4. **PMIC 硬件看门狗核验**：
-   - vivo 等机型开启 `ENABLE_PMIC_WDOG_DISABLE=1` 时，`SfbDisablePmicWatchdog()` 已内置对 `PmicDxe` 可执行段的边界检查，若新固件调整了 `QCOM_PMIC_PWRON_RAW` 偏移会自动安全跳过并打印日志，不会触发异常重启。
+当 `ENABLE_NVRAM_PERSIST=1`（按 target 独立配置：`vivo-pd2606` 默认 `1`，`redmagic-sm8975` 默认 `0`）时，`PmicWdog.c` 中的 `SfbPersistEnsureBootEntry(ImageHandle)` 在每次启动时执行纯标准 UEFI 维护：
+
+1. **复用已有 `Boot####`**：遍历当前 `BootOrder` 与 `Boot7777`，匹配 `FilePathList` 指向 `\EFI\Boot\BootMenu.efi` 的启动项（若被固件/OTA 清除则按短路径重建 `Boot7777`）。
+2. **仅在顺序偏移时修复 `BootOrder[0]`**：若 `BootOrder[0]` 已经指向自己且无重复项，则**跳过写入**（减少 NVRAM 写放大）；仅当固件把原生 `OS Loader App` 顶回首位时重新置顶。
+3. **同步写入 `BootNext`**：同时将 `BootNext` 指向该 `Boot####`。即使 OEM 的 `PlatformBootManager` 在下次开机时强行重排 `BootOrder`，UEFI 规范保证 `BootNext` 始终先于 `BootOrder` 执行；而若 `BootNext` 因异常断电丢失，`BootOrder[0]` 仍可兜底。
+4. **易失 RAM 防重入保护**：`LinuxLoader.c` 入口通过无数据指针的私有 DXE Protocol GUID 做单次启动防重入。即使同一次启动中 BDS 先跑完 `BootNext` 又顺延到 `BootOrder[0]`，第二次进入会立即返回 `EFI_WARN_STALE_DATA`，保证 `BootMenu.efi` 与 `MemPatchDrv.efi` **单次开机只执行一次**，随后平稳进入原生 `OS Loader App`。
+
+---
+
+## 2. UEFI Secure Boot Authenticode 双签规范
+
+- **双文件必须同证书签名**：在标准 `SecureBoot=1` 环境下，BDS 会验签 `\EFI\Boot\BootMenu.efi`，而 `BootMenu.efi` 调用 `gBS->LoadImage(\efisp\MemPatchDrv.efi)` 时 DXE Core 同样会验签驱动。因此构建脚本会对两份 `.efi` 自动执行 SHA-256 PE/COFF Authenticode 双签（不附加 `/tr` 时间戳和 `/ph` 页哈希）。
+- **密钥隔离**：私钥与证书（`keys/`、`*.key`、`*.pem`、`*.pfx`、`*.der` 等）严格列入 `.gitignore`，绝不入库，也绝不将任何签名或底层部署逻辑编入 `.efi` 产物。
+- **备份护栏**：任何涉及 NVRAM 的实机变更前，务必备份原始 `uefivarstore` 至 `dumps/`，可用 `reference/vivopd2606/src/varstore_fs.py` 校验结构完整。
+
+---
+
+## 3. 红魔 SM8975 平台 NVRAM / `BootOrder` 实测结论
+
+通过对实机 `uefi_dtb_a`、`uefi_a`（`VariableDxe` / `BdsDxe`）、`uefivarstore`、`logfs` 与运行时变量枚举的交叉核验，红魔 SM8975（UEFI 7.0 / OSSUEFI 3.2）行为如下：
+
+1. **配置来源**：SM8975 将 UEFI 平台配置编译在 `uefi_dtb_a` 的 `/sw/uefi/` 与 `/sw/secparti/` 节点中（非文本 `uefiplat.cfg`），其中 `/sw/uefi/int_param/AllowNonPersistentVarsInRetail = 1`，且未显式配置 `VarStoreQseeStorId`。
+2. **默认存储路由**：`VariableDxe` 按 `LA + UFS` 默认策略将 `VarStoreQseeStorId` 设为 `4`（指向 UFS LUN4 的 GPT 分区 `uefivarstore`，而非 RPMB），软分区表 `PTBL`（`LBA 0`）划分 `id = 2, 3, 4, 6` 四张表。
+3. **当前退化为 `VOLATILE` 的原因**：
+   - `uefivarstore` 在 `DStr` v`0x0105` 头部的 `+0x2c..+0x4c` 含 32 字节硬件密钥 HMAC；熔丝生效后，原分区残留的产线未熔断期全零 HMAC 表触发校验失败（`0x107`）。
+   - 固件策略对校验失败拒绝自动覆写重建，而是静默降级为纯内存表（置位 `VolatileTables`）；配合 `AllowNonPersistentVarsInRetail = 1`，`BdsDxe` 仅记录 `INFO: UEFI NV tables are enabled as VOLATILE!` 后继续开机。
+   - 整分区擦空（抹掉 `LBA 0` 的 `PTBL`）后完整开机回读亦保持全零，不自动写盘。
+4. **对 `BootOrder` 的实际影响**：在 `VOLATILE` 模式下，`SetVariable` 仅驻留本次启动内存、`SyncTable` 为空操作，`BdsDxe` 每次冷启动都会在内存中重新生成 `Boot0000..Boot0007`（`Boot0007 = OS Loader App`）。因此 `targets/redmagic-sm8975/target.json` 默认关闭 `enable_nvram_persist`（`false`），避免无意义的易失写操作。

@@ -105,7 +105,7 @@ SfbLoadDriverFile (
   IN CONST CHAR16  *FullPath
   );
 
-/* ---- SuperFbAdvanced.c: USB Mass Storage & Grouped Volumes -------------- */
+/* ---- SuperFbAdvanced.c: USB Mass Storage & Volumes Browser -------------- */
 
 VOID
 SfbRunMassStorageMenu (

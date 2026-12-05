@@ -51,6 +51,15 @@ UiDrainKeys (
   );
 
 /**
+ * Wait at least SettleMs while discarding trailing/bouncing keystrokes until
+ * the keypad has been quiet, then reset both InputEx and ConIn queues.
+ */
+VOID
+UiSettleAndDrainKeys (
+  IN UINT32  SettleMs
+  );
+
+/**
  * Non-blocking single poll of keypad input. Returns UiKeyNone if idle.
  */
 UI_KEY

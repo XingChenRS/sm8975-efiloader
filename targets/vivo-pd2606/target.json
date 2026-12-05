@@ -13,7 +13,7 @@
   },
   "loader_options": {
     "enable_pmic_wdog_disable": true,
-    "enable_nvram_persist": false
+    "enable_nvram_persist": true
   },
-  "notes": "vivo PD2606 enables PMIC PON watchdog disable by default (matching reference Preload.c). NVRAM/RPMB BootOrder persistence remains disabled until explicitly enabled in the persistence phase."
+  "notes": "vivo PD2606 enables PMIC PON watchdog disable and standard UEFI BootOrder/BootNext maintenance by default (matching reference Preload.c)."
 }

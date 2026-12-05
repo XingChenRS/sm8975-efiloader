@@ -41,8 +41,8 @@ const LOG_PATH: &CStr16 = cstr16!(r"\MEMPATCH.LOG");
 
 // RVAs in the NX819J stock LinuxLoader. The original words are strict fingerprints:
 // an image that does not match every one of them is never patched.
-// This build only disables the QR second-level check and the relock branch; the unlock
-// state itself is expected to come from RPMB (patched keymaster TA).
+// Base set (always on): disables the QR second-level check and the relock branch, so a
+// keymaster-TA RPMB unlock is not undone by the stock root check.
 const LL_CODE_PATCHES: [(usize, u32, u32); 3] = [
     // QRCodeAuthenticationPassed -> always return 1.
     (0x34430, 0xD503_233F, 0x5280_0020), // paciasp               -> mov w0, #1
@@ -50,6 +50,49 @@ const LL_CODE_PATCHES: [(usize, u32, u32); 3] = [
     // Relock branch (SetUnlockValue(0,0)) -> never taken.
     (0x75B4, 0x3400_0268, 0xD503_201F), // cbz w8, 0x7600        -> nop
 ];
+
+// Optional variant selected from target.json -> driver.patch_variants.
+// All variant sites are pre-validated together with the base set: a foreign image is
+// never partially patched.
+#[cfg(all(feature = "patch-fake-relock", feature = "patch-no-unlock"))]
+compile_error!("patch-fake-relock and patch-no-unlock are mutually exclusive");
+
+#[cfg(feature = "patch-fake-relock")]
+const LL_VARIANT_NAME: &str = "fake-relock";
+#[cfg(feature = "patch-no-unlock")]
+const LL_VARIANT_NAME: &str = "no-unlock";
+#[cfg(not(any(feature = "patch-fake-relock", feature = "patch-no-unlock")))]
+const LL_VARIANT_NAME: &str = "base";
+
+// Config A: RPMB is really unlocked (is_unlocked/is_critical=1). Hide that from every
+// reporting point while leaving the AVB allow-error behaviour untouched.
+#[cfg(feature = "patch-fake-relock")]
+const LL_VARIANT_PATCHES: &[(usize, u32, u32)] = &[
+    // androidboot.vbmeta.device_state -> "locked".
+    (0x22D68, 0x9A89_0142, 0xAA0A_03E2), // csel x2,x10,x9,eq      -> mov x2,x10
+    // verifiedbootstate -> green and Keymaster Set Boot State state field -> 0.
+    (0x150F8, 0xB904_3A68, 0xB904_3A7F), // str w8,[x19,#0x438]    -> str wzr,[x19,#0x438]
+    // Keymaster "Set Boot State" unlock byte -> 0.
+    (0x151E4, 0x3900_C3F5, 0x3900_C3FF), // strb w21,[sp,#0x30]    -> strb wzr,[sp,#0x30]
+];
+
+// Config B: RPMB stays locked; AVB is made to always succeed. sub_22164 is the
+// common AvbSlotVerify wrapper called by both boot paths. Force its internal
+// allow-verification-error bit so verification errors still populate slot data,
+// and force its return value to OK so both locked and unlocked callers take the
+// success path. No caller, qtvm or boot-state patches.
+#[cfg(feature = "patch-no-unlock")]
+const LL_VARIANT_PATCHES: &[(usize, u32, u32)] = &[
+    (0x223AC, 0x1200_0359, 0x5280_0039), // and w25,w26,#1 -> mov w25,#1 (always allow)
+    (0x2234C, 0x2A16_03E0, 0x5280_0000), // mov w0,w22     -> mov w0,#0 (AvbSlotVerify OK)
+];
+
+#[cfg(not(any(feature = "patch-fake-relock", feature = "patch-no-unlock")))]
+const LL_VARIANT_PATCHES: &[(usize, u32, u32)] = &[];
+
+fn all_code_patches() -> impl Iterator<Item = &'static (usize, u32, u32)> {
+    LL_CODE_PATCHES.iter().chain(LL_VARIANT_PATCHES.iter())
+}
 
 // Stock "boot loader is unlocked" warning in .data (C string at 0x6B288, 219 bytes
 // including the leading newlines). Replaced in memory and zero-padded to the same size.
@@ -506,14 +549,14 @@ unsafe fn patch_code_word(
     Ok((true, attrs))
 }
 
-unsafe fn apply_qr_relock_patches(
+unsafe fn apply_loader_patches(
     bt: *mut RawBootServices,
     base: usize,
     size: usize,
 ) -> (&'static str, u32, u64) {
     // Pre-validate every site first so a foreign image is never partially patched.
     let mut todo = 0usize;
-    for (rva, orig, new) in LL_CODE_PATCHES {
+    for &(rva, orig, new) in all_code_patches() {
         if rva.checked_add(4).is_none_or(|end| end > size) {
             return ("RVA_OOB", 0, 0);
         }
@@ -535,7 +578,7 @@ unsafe fn apply_qr_relock_patches(
     };
     let mut changed = 0u32;
     let mut attrs_seen = 0u64;
-    for (rva, orig, new) in LL_CODE_PATCHES {
+    for &(rva, orig, new) in all_code_patches() {
         let cur = unsafe { core::ptr::read_volatile((base + rva) as *const u32) };
         if cur == new {
             continue;
@@ -619,7 +662,7 @@ fn apply_linuxloader_patch(stage: &str, base: usize, size: usize) {
 
     let bt_addr = BOOT_SERVICES_PTR.load(Ordering::Acquire);
     let (code_res, code_changed, code_attrs) = if bt_addr != 0 {
-        unsafe { apply_qr_relock_patches(bt_addr as *mut RawBootServices, base, size) }
+        unsafe { apply_loader_patches(bt_addr as *mut RawBootServices, base, size) }
     } else {
         ("NO_BT", 0, 0)
     };
@@ -645,7 +688,7 @@ fn apply_linuxloader_patch(stage: &str, base: usize, size: usize) {
 
     let warn_res = unsafe { patch_unlock_warning(base, size) };
     let entry = format!(
-        "[HIT {stage}] LinuxLoader base=0x{base:X} size=0x{size:X} code={code_res} patched={code_changed} code_attrs=0x{code_attrs:X} warn={warn_res} qr=off relock=off\n"
+        "[HIT {stage}] LinuxLoader base=0x{base:X} size=0x{size:X} code={code_res} patched={code_changed} variant={LL_VARIANT_NAME} code_attrs=0x{code_attrs:X} warn={warn_res} qr=off relock=off\n"
     );
     log_to_qmcs(&entry, false);
 }

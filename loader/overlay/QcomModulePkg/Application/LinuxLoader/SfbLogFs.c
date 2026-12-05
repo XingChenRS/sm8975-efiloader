@@ -4,6 +4,7 @@
  */
 
 #include "SfbLogFs.h"
+#include "SuperFbMenu.h"
 #include "UiGop.h"
 
 #include <Guid/FileInfo.h>
@@ -84,6 +85,266 @@ WriteDumpToOwnVolume (
 }
 
 STATIC
+BOOLEAN
+BufferHasPrintable (
+  IN CONST UINT8  *Buf,
+  IN UINTN        Len
+  )
+{
+  UINTN  Idx;
+
+  for (Idx = 0; Idx < Len; Idx++) {
+    if (Buf[Idx] >= 0x20 && Buf[Idx] <= 0x7E) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+STATIC
+BOOLEAN
+BufferHasNonZero (
+  IN CONST UINT8  *Buf,
+  IN UINTN        Len
+  )
+{
+  UINTN  Idx;
+
+  for (Idx = 0; Idx < Len; Idx++) {
+    if (Buf[Idx] != 0) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+/* Qualcomm logfs preallocates 1-8 MiB files padded with trailing NUL bytes.
+ * Binary-search the last non-NUL 4 KiB block so we read the real tail of text
+ * instead of 64 KiB of trailing NULs. */
+STATIC
+UINT64
+FindLogEffectiveEnd (
+  IN EFI_FILE_PROTOCOL  *File,
+  IN UINT64             FileSize
+  )
+{
+  UINT8   Probe[4096];
+  UINT64  Lo;
+  UINT64  Hi;
+  UINTN   ReadLen;
+
+  if (FileSize <= SFB_LOGFS_MAX_DUMP_BYTES) {
+    return FileSize;
+  }
+
+  /* Fast path: if the final 4 KiB already contains data, file is not NUL-padded */
+  ReadLen = sizeof (Probe);
+  if (!EFI_ERROR (File->SetPosition (File, FileSize - ReadLen)) &&
+      !EFI_ERROR (File->Read (File, &ReadLen, Probe)) &&
+      ReadLen > 0 &&
+      BufferHasNonZero (Probe, ReadLen)) {
+    return FileSize;
+  }
+
+  Lo = 0;
+  Hi = FileSize;
+  while (Hi > Lo + sizeof (Probe)) {
+    UINT64  Mid = (Lo + ((Hi - Lo) / 2)) & ~((UINT64)sizeof (Probe) - 1);
+    if (Mid <= Lo || Mid >= Hi) {
+      break;
+    }
+    ReadLen = sizeof (Probe);
+    if (EFI_ERROR (File->SetPosition (File, Mid)) ||
+        EFI_ERROR (File->Read (File, &ReadLen, Probe))) {
+      break;
+    }
+    if (ReadLen > 0 && BufferHasNonZero (Probe, ReadLen)) {
+      Lo = Mid + ReadLen;
+    } else {
+      Hi = Mid;
+    }
+  }
+
+  return (Hi > 0) ? Hi : FileSize;
+}
+
+STATIC
+EFI_STATUS
+ReadLogFileTail (
+  IN  EFI_FILE_PROTOCOL  *Root,
+  IN  CONST CHAR16       *FilePath,
+  OUT UINT8              **OutBuf,
+  OUT UINTN              *OutSize
+  )
+{
+  EFI_STATUS         Status = EFI_NOT_FOUND;
+  EFI_FILE_PROTOCOL  *File = NULL;
+  EFI_FILE_INFO      *Info = NULL;
+  UINTN              InfoSize = SIZE_OF_EFI_FILE_INFO + 256;
+  UINT64             EffectiveEnd;
+  UINTN              ReadSize;
+  UINT8              *Buf;
+
+  if (EFI_ERROR (Root->Open (Root, &File, (CHAR16 *)FilePath,
+                             EFI_FILE_MODE_READ, 0)) || File == NULL) {
+    return EFI_NOT_FOUND;
+  }
+
+  Info = AllocateZeroPool (InfoSize);
+  if (Info != NULL &&
+      !EFI_ERROR (File->GetInfo (File, &gEfiFileInfoGuid, &InfoSize, Info)) &&
+      Info->FileSize > 0) {
+    EffectiveEnd = FindLogEffectiveEnd (File, Info->FileSize);
+    if (EffectiveEnd > SFB_LOGFS_MAX_DUMP_BYTES) {
+      (VOID)File->SetPosition (File, EffectiveEnd - SFB_LOGFS_MAX_DUMP_BYTES);
+      ReadSize = SFB_LOGFS_MAX_DUMP_BYTES;
+    } else {
+      (VOID)File->SetPosition (File, 0);
+      ReadSize = (UINTN)EffectiveEnd;
+    }
+
+    if (ReadSize > 0) {
+      Buf = AllocatePool (ReadSize + 1);
+      if (Buf != NULL) {
+        if (!EFI_ERROR (File->Read (File, &ReadSize, Buf)) && ReadSize > 0) {
+          while (ReadSize > 0 && Buf[ReadSize - 1] == 0) {
+            ReadSize--;
+          }
+          if (ReadSize > 0 && BufferHasPrintable (Buf, ReadSize)) {
+            Buf[ReadSize] = '\0';
+            *OutBuf  = Buf;
+            *OutSize = ReadSize;
+            Status   = EFI_SUCCESS;
+          } else {
+            FreePool (Buf);
+          }
+        } else {
+          FreePool (Buf);
+        }
+      }
+    }
+  }
+
+  if (Info != NULL) {
+    FreePool (Info);
+  }
+  File->Close (File);
+  return Status;
+}
+
+STATIC
+BOOLEAN
+IsLogTxtFileName (
+  IN CONST CHAR16  *Name
+  )
+{
+  UINTN  Len;
+
+  if (Name == NULL) {
+    return FALSE;
+  }
+  Len = StrLen (Name);
+  if (Len < 8) {
+    return FALSE;
+  }
+  /* Must end with .txt (case-insensitive) */
+  if (Name[Len - 4] != L'.' ||
+      (Name[Len - 3] != L't' && Name[Len - 3] != L'T') ||
+      (Name[Len - 2] != L'x' && Name[Len - 2] != L'X') ||
+      (Name[Len - 1] != L't' && Name[Len - 1] != L'T')) {
+    return FALSE;
+  }
+  /* Match ULg*.txt (RedMagic/Qualcomm rolling logs) or UefiLog*.txt */
+  if ((Name[0] == L'U' || Name[0] == L'u') &&
+      (Name[1] == L'L' || Name[1] == L'l') &&
+      (Name[2] == L'g' || Name[2] == L'G')) {
+    return TRUE;
+  }
+  if (Len >= 11 &&
+      (Name[0] == L'U' || Name[0] == L'u') &&
+      (Name[1] == L'e' || Name[1] == L'E') &&
+      (Name[2] == L'f' || Name[2] == L'F') &&
+      (Name[3] == L'i' || Name[3] == L'I') &&
+      (Name[4] == L'L' || Name[4] == L'l') &&
+      (Name[5] == L'o' || Name[5] == L'O') &&
+      (Name[6] == L'g' || Name[6] == L'G')) {
+    return TRUE;
+  }
+  return FALSE;
+}
+
+STATIC
+EFI_STATUS
+FindLatestRollingLog (
+  IN  EFI_FILE_PROTOCOL  *Root,
+  OUT CHAR16             *OutPath,
+  IN  UINTN              OutPathChars
+  )
+{
+  EFI_STATUS     Status;
+  EFI_FILE_INFO  *Info;
+  UINTN          InfoSize = SIZE_OF_EFI_FILE_INFO + 256;
+  UINTN          BufSize;
+  UINTN          ResizeRetries = 0;
+  CHAR16         BestName[64];
+
+  BestName[0] = L'\0';
+  OutPath[0]  = L'\0';
+
+  Info = AllocateZeroPool (InfoSize);
+  if (Info == NULL) {
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  Status = Root->SetPosition (Root, 0);
+  if (EFI_ERROR (Status)) {
+    FreePool (Info);
+    return Status;
+  }
+
+  while (TRUE) {
+    BufSize = InfoSize;
+    Status = Root->Read (Root, &BufSize, Info);
+    if (Status == EFI_BUFFER_TOO_SMALL) {
+      EFI_FILE_INFO  *Bigger;
+      if (BufSize <= InfoSize || BufSize > 65536 || ResizeRetries >= 4) {
+        break;
+      }
+      Bigger = AllocateZeroPool (BufSize);
+      if (Bigger == NULL) {
+        break;
+      }
+      FreePool (Info);
+      Info     = Bigger;
+      InfoSize = BufSize;
+      ResizeRetries++;
+      continue;
+    }
+    ResizeRetries = 0;
+    if (EFI_ERROR (Status) || BufSize == 0) {
+      break;
+    }
+    if ((Info->Attribute & EFI_FILE_DIRECTORY) != 0 || Info->FileSize == 0) {
+      continue;
+    }
+    if (IsLogTxtFileName (Info->FileName)) {
+      if (BestName[0] == L'\0' || StrCmp (Info->FileName, BestName) > 0) {
+        StrnCpyS (BestName, ARRAY_SIZE (BestName), Info->FileName,
+                  ARRAY_SIZE (BestName) - 1);
+      }
+    }
+  }
+
+  FreePool (Info);
+  if (BestName[0] == L'\0') {
+    return EFI_NOT_FOUND;
+  }
+
+  UnicodeSPrint (OutPath, OutPathChars * sizeof (CHAR16), L"\\%s", BestName);
+  return EFI_SUCCESS;
+}
+
+STATIC
 EFI_STATUS
 ReadLogTail (
   IN  EFI_HANDLE  ImageHandle,
@@ -93,13 +354,14 @@ ReadLogTail (
   IN  UINTN       SourceChars
   )
 {
-  EFI_STATUS                       Status;
-  EFI_LOADED_IMAGE_PROTOCOL        *Li = NULL;
-  EFI_HANDLE                       OwnDev = NULL;
-  EFI_HANDLE                       *Handles = NULL;
-  UINTN                            Count = 0;
-  UINTN                            Idx;
-  UINTN                            Cand;
+  EFI_STATUS                 Status;
+  EFI_LOADED_IMAGE_PROTOCOL  *Li = NULL;
+  EFI_HANDLE                 OwnDev = NULL;
+  EFI_HANDLE                 *Handles = NULL;
+  UINTN                      Count = 0;
+  UINTN                      Idx;
+  UINTN                      Cand;
+  CHAR16                     RollingPath[64];
 
   *OutBuf  = NULL;
   *OutSize = 0;
@@ -134,50 +396,18 @@ ReadLogTail (
     }
 
     for (Cand = 0; Cand < ARRAY_SIZE (mLogCandidates); Cand++) {
-      EFI_FILE_PROTOCOL  *File = NULL;
-      EFI_FILE_INFO      *Info = NULL;
-      UINTN              InfoSize = SIZE_OF_EFI_FILE_INFO + 256;
-      UINT64             FileSize;
-      UINTN              ReadSize;
-      UINT8              *Buf;
-
-      if (EFI_ERROR (Root->Open (Root, &File, (CHAR16 *)mLogCandidates[Cand],
-                                 EFI_FILE_MODE_READ, 0)) || File == NULL) {
-        continue;
-      }
-
-      Info = AllocateZeroPool (InfoSize);
-      if (Info != NULL &&
-          !EFI_ERROR (File->GetInfo (File, &gEfiFileInfoGuid, &InfoSize, Info))) {
-        FileSize = Info->FileSize;
-        if (FileSize > SFB_LOGFS_MAX_DUMP_BYTES) {
-          (VOID)File->SetPosition (File, FileSize - SFB_LOGFS_MAX_DUMP_BYTES);
-          ReadSize = SFB_LOGFS_MAX_DUMP_BYTES;
-        } else {
-          ReadSize = (UINTN)FileSize;
-        }
-
-        if (ReadSize > 0) {
-          Buf = AllocatePool (ReadSize + 1);
-          if (Buf != NULL) {
-            if (!EFI_ERROR (File->Read (File, &ReadSize, Buf)) && ReadSize > 0) {
-              Buf[ReadSize] = '\0';
-              *OutBuf  = Buf;
-              *OutSize = ReadSize;
-              StrnCpyS (SourceName, SourceChars, mLogCandidates[Cand], SourceChars - 1);
-              Status = EFI_SUCCESS;
-            } else {
-              FreePool (Buf);
-            }
-          }
-        }
-      }
-      if (Info != NULL) {
-        FreePool (Info);
-      }
-      File->Close (File);
-      if (!EFI_ERROR (Status)) {
+      if (!EFI_ERROR (ReadLogFileTail (Root, mLogCandidates[Cand], OutBuf, OutSize))) {
+        StrnCpyS (SourceName, SourceChars, mLogCandidates[Cand], SourceChars - 1);
+        Status = EFI_SUCCESS;
         break;
+      }
+    }
+
+    if (EFI_ERROR (Status) &&
+        !EFI_ERROR (FindLatestRollingLog (Root, RollingPath, ARRAY_SIZE (RollingPath)))) {
+      if (!EFI_ERROR (ReadLogFileTail (Root, RollingPath, OutBuf, OutSize))) {
+        StrnCpyS (SourceName, SourceChars, RollingPath, SourceChars - 1);
+        Status = EFI_SUCCESS;
       }
     }
 
@@ -209,8 +439,14 @@ SfbRunLogFsViewer (
 
   Status = ReadLogTail (ImageHandle, &Raw, &RawSize, SourceName, ARRAY_SIZE (SourceName));
   if (EFI_ERROR (Status) || Raw == NULL || RawSize == 0) {
+    /* Lazy bring-up in case logfs FAT volume was not yet connected by BDS */
+    SfbEnsurePartitionsEnumerated ();
+    (VOID)SfbStartFatStack ();
+    Status = ReadLogTail (ImageHandle, &Raw, &RawSize, SourceName, ARRAY_SIZE (SourceName));
+  }
+  if (EFI_ERROR (Status) || Raw == NULL || RawSize == 0) {
     UiShowNotice (L"LOGFS UNAVAILABLE",
-                  L"No \\UefiLog_last.txt found on mounted volumes.",
+                  L"No UefiLog / ULg*.txt found on mounted volumes.",
                   EFI_ERROR (Status) ? Status : EFI_NOT_FOUND,
                   TRUE);
     return;

@@ -5,6 +5,17 @@
 *.efi
 *.img
 
+# Private signing keys, certificates, and provisioning material (NEVER commit)
+/keys/
+/private/
+*.key
+*.pem
+*.pfx
+*.p12
+*.der
+*.crt
+*.cer
+
 # Vendor EDK2 build intermediates (vendor/gbl_root_canoe is tracked as an independent repo)
 /vendor/
 
