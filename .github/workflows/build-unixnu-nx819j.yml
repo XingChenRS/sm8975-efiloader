@@ -101,7 +101,7 @@ jobs:
           cp -v "$PKG_OUT/UniXNURamDiskDxe.efi" ../out-artifacts/EFI/UNIXNU/drivers/
 
           # Build DarwinBoot.efi using upstream UniXNU scripts/build-darwinboot.sh
-          EDK2=$(find "$PWD" "$OUT_ROOT" -maxdepth 4 -type f -name "MdePkg.dec" 2>/dev/null | head -n 1 | xargs -r dirname | xargs -r dirname || true)
+          EDK2=$(find "$PWD" "$OUT_ROOT" -maxdepth 8 -type f -name "MdePkg.dec" 2>/dev/null | head -n 1 | xargs -r dirname | xargs -r dirname || true)
           echo "Located EDK2=$EDK2"
           if [ -n "$EDK2" ] && [ -f "$OUT_ROOT/tree/scripts/build-darwinboot.sh" ]; then
             UNIXNU_EDK2="$EDK2" \
