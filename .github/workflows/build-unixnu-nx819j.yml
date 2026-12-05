@@ -100,25 +100,17 @@ jobs:
           cp -v "$PKG_OUT/UniXNUDxe.efi" ../out-artifacts/EFI/UNIXNU/drivers/
           cp -v "$PKG_OUT/UniXNURamDiskDxe.efi" ../out-artifacts/EFI/UNIXNU/drivers/
 
-          # Locate Mu_Basecore & DarwinBoot.dsc dynamically and compile DarwinBoot.efi
-          EDK2=$(find "$PWD" "$OUT_ROOT" -maxdepth 4 -type d -name "Mu_Basecore" 2>/dev/null | head -n 1 || true)
-          DB_ROOT="$OUT_ROOT/tree/drivers/DarwinBoot"
-          echo "Located EDK2=$EDK2  DB_ROOT=$DB_ROOT"
-          if [ -n "$EDK2" ] && [ -f "$DB_ROOT/DarwinBootPkg/DarwinBoot.dsc" ]; then
-            export WORKSPACE="$OUT_ROOT/darwinboot-build"
-            mkdir -p "$WORKSPACE/Build/Conf"
-            export PACKAGES_PATH="$DB_ROOT:$OUT_ROOT/tree/package:$EDK2"
-            export EDK_TOOLS_PATH="$EDK2/BaseTools"
-            export CONF_PATH="$WORKSPACE/Build/Conf"
-            export PYTHON_COMMAND=python3
-            export PATH="$EDK_TOOLS_PATH/BinWrappers/PosixLike:$EDK_TOOLS_PATH/Source/C/bin:$PATH"
-            export CLANG_BIN="$(dirname "$(command -v clang)")/"
-            for f in target tools_def build_rule; do
-              cp "$EDK_TOOLS_PATH/Conf/$f.template" "$CONF_PATH/$f.txt"
-            done
-            build -p DarwinBootPkg/DarwinBoot.dsc -a AARCH64 -b RELEASE -t CLANGPDB -n "$(nproc)" \
-              2>&1 | tee ../out-artifacts/build-darwinboot.log
-            find "$WORKSPACE/Build" -name "DarwinBoot.efi" -exec cp -v {} ../out-artifacts/EFI/UNIXNU/drivers/ \;
+          # Build DarwinBoot.efi using upstream UniXNU scripts/build-darwinboot.sh
+          EDK2=$(find "$PWD" "$OUT_ROOT" -maxdepth 4 -type f -name "MdePkg.dec" 2>/dev/null | head -n 1 | xargs -r dirname | xargs -r dirname || true)
+          echo "Located EDK2=$EDK2"
+          if [ -n "$EDK2" ] && [ -f "$OUT_ROOT/tree/scripts/build-darwinboot.sh" ]; then
+            UNIXNU_EDK2="$EDK2" \
+            CONF_PATH="$OUT_ROOT/package/Build/Conf" \
+            CLANG_BIN="$(dirname "$(command -v clang)")/" \
+            TARGET=RELEASE \
+            JOBS="$(nproc)" \
+              bash "$OUT_ROOT/tree/scripts/build-darwinboot.sh" 2>&1 | tee ../out-artifacts/build-darwinboot.log
+            find "$OUT_ROOT/tree/Build" -name "DarwinBoot.efi" -exec cp -v {} ../out-artifacts/EFI/UNIXNU/drivers/ \;
           fi
           ls -laR ../out-artifacts/EFI/UNIXNU/
 
