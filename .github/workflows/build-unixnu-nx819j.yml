@@ -6,8 +6,9 @@ on:
       os_profile:
         description: "UniXNU OS profile"
         type: choice
-        default: "ipados-27.0.1-24A446"
+        default: "ios-27.0.1-24A446"
         options:
+          - "ios-27.0.1-24A446"
           - "ipados-27.0.1-24A446"
           - "ipados-17.7.11-21H461"
       unixnu_ref:
@@ -64,6 +65,12 @@ jobs:
           submodules: recursive
           path: UniXNU
 
+      - name: Install device-bundled OS profiles (iOS 27 iPhone 16 Pro Max)
+        run: |
+          if [ -d device-repo/unixnu/nx819j/profiles/os ]; then
+            cp -rv device-repo/unixnu/nx819j/profiles/os/* UniXNU/profiles/os/
+          fi
+
       - name: Cache UniXNU feeds & EDK2 build outputs (incremental)
         uses: actions/cache@v4
         with:
@@ -80,11 +87,12 @@ jobs:
         working-directory: UniXNU
         run: |
           set -euo pipefail
-          DEFCONFIG="nx819j_ipados27_defconfig"
-          if [ "${{ inputs.os_profile }}" = "ipados-17.7.11-21H461" ]; then
-            DEFCONFIG="nx819j_ipados17_defconfig"
-          fi
-          ./unixnu defconfig "$DEFCONFIG" -D ../device-repo/unixnu/nx819j
+          case "${{ inputs.os_profile }}" in
+            ios-27.0.1-24A446)    DEFCONFIG="nx819j_ios27_defconfig" ;;
+            ipados-27.0.1-24A446) DEFCONFIG="nx819j_ipados27_defconfig" ;;
+            *)                    DEFCONFIG="nx819j_ipados17_defconfig" ;;
+          esac
+          ./unixnu defconfig "$DEFCONFIG" --os "${{ inputs.os_profile }}" -D ../device-repo/unixnu/nx819j
           ./unixnu fetch --os "${{ inputs.os_profile }}"
           ./unixnu status --os "${{ inputs.os_profile }}" --json | tee ../out-artifacts/unixnu-status.json
 
@@ -147,6 +155,12 @@ jobs:
           submodules: recursive
           path: UniXNU
 
+      - name: Install device-bundled OS profiles (iOS 27 iPhone 16 Pro Max)
+        run: |
+          if [ -d device-repo/unixnu/nx819j/profiles/os ]; then
+            cp -rv device-repo/unixnu/nx819j/profiles/os/* UniXNU/profiles/os/
+          fi
+
       - name: Cache UniXNU feeds, IPSW extracts & incremental XNU objects
         uses: actions/cache@v4
         with:
@@ -178,11 +192,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p ../kernel-out/logs
-          DEFCONFIG="nx819j_ipados27_defconfig"
-          if [ "${{ inputs.os_profile }}" = "ipados-17.7.11-21H461" ]; then
-            DEFCONFIG="nx819j_ipados17_defconfig"
-          fi
-          ./unixnu defconfig "$DEFCONFIG" -D ../device-repo/unixnu/nx819j
+          case "${{ inputs.os_profile }}" in
+            ios-27.0.1-24A446)    DEFCONFIG="nx819j_ios27_defconfig" ;;
+            ipados-27.0.1-24A446) DEFCONFIG="nx819j_ipados27_defconfig" ;;
+            *)                    DEFCONFIG="nx819j_ipados17_defconfig" ;;
+          esac
+          ./unixnu defconfig "$DEFCONFIG" --os "${{ inputs.os_profile }}" -D ../device-repo/unixnu/nx819j
           ./unixnu fetch --os "${{ inputs.os_profile }}"
           ./unixnu status --os "${{ inputs.os_profile }}" --json > ../kernel-out/logs/status.json
           ./unixnu ipsw info --os "${{ inputs.os_profile }}" 2>&1 | tee ../kernel-out/logs/ipsw-info.log
