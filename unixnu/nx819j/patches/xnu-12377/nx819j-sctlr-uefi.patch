@@ -1,0 +1,29 @@
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -812,17 +812,16 @@ common_start:
+ 	mov	w3, #5
+ 	str	w3, [x2, #8]
+ 	dsb	sy
+-	// Enable caches, MMU, ROP and JOP
+-	MOV64   x0, SCTLR_EL1_DEFAULT
+-	MSR_SCTLR_EL1_X0
++	/* NX819J: use the SCTLR value UEFI already runs with under Gunyah
++	   (0x0000100030D0198D), not SCTLR_EL1_DEFAULT. Drop the post-enable
++	   compare: it reloads the constant through the new translation and
++	   spins at bne . if that fetch misses. */
++	movz	x0, #0x198D
++	movk	x0, #0x30D0, lsl #16
++	movk	x0, #0x1000, lsl #32
++	msr		SCTLR_EL1, x0
+ 	isb		sy
+ 
+-#if !VMAPPLE
+-	MOV64	x1, SCTLR_EL1_DEFAULT
+-	cmp		x0, x1
+-	bne		.
+-#endif /* !VMAPPLE */
+-
+ #if (!CONFIG_KERNEL_INTEGRITY || (CONFIG_KERNEL_INTEGRITY && !defined(KERNEL_INTEGRITY_WT)))
+ 	/* Watchtower
+ 	 *
