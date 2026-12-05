@@ -33,9 +33,19 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential bc bison flex libssl-dev libelf-dev dwarves \
+            build-essential ccache bc bison flex libssl-dev libelf-dev dwarves \
             device-tree-compiler cpio gzip curl ca-certificates \
             grub-efi-arm64-bin grub-common xz-utils
+
+      - name: Cache ccache for fast incremental kernel builds
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: linux-hawi-ccache-${{ inputs.kernel_ref }}-${{ inputs.page_size }}-${{ hashFiles('repo/linux/dts/hawi-redmagic-nx819j.dts') }}
+          restore-keys: |
+            linux-hawi-ccache-${{ inputs.kernel_ref }}-${{ inputs.page_size }}-
+            linux-hawi-ccache-${{ inputs.kernel_ref }}-
+            linux-hawi-ccache-
 
       - name: Shallow clone mainline Linux (${{ inputs.kernel_ref }})
         run: |
@@ -104,7 +114,10 @@ jobs:
       - name: Build Image & hawi-redmagic-nx819j.dtb
         working-directory: linux-src
         run: |
-          make -j"$(nproc)" Image qcom/hawi-redmagic-nx819j.dtb
+          ccache -M 4G
+          ccache -z
+          make -j"$(nproc)" CC="ccache gcc" Image qcom/hawi-redmagic-nx819j.dtb
+          ccache -s
 
       - name: Build minimal ARM64 Alpine debug initramfs
         run: |

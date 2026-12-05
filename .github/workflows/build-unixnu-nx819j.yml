@@ -27,6 +27,10 @@ on:
         type: string
         default: ""
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   unixnu-uefi-package:
     name: Resolve Format-2 & Build UniXNU + DarwinBoot (Linux)
@@ -60,9 +64,22 @@ jobs:
           submodules: recursive
           path: UniXNU
 
+      - name: Cache UniXNU feeds & EDK2 build outputs (incremental)
+        uses: actions/cache@v4
+        with:
+          path: |
+            UniXNU/out/feeds
+            UniXNU/out/nx819j
+            UniXNU/package/Mu_Basecore/BaseTools/Source/C/bin
+          key: unixnu-linux-${{ inputs.os_profile }}-${{ hashFiles('device-repo/unixnu/nx819j/**') }}
+          restore-keys: |
+            unixnu-linux-${{ inputs.os_profile }}-
+            unixnu-linux-
+
       - name: Resolve UniXNU Format-2 config & fetch components
         working-directory: UniXNU
         run: |
+          set -euo pipefail
           DEFCONFIG="nx819j_ipados27_defconfig"
           if [ "${{ inputs.os_profile }}" = "ipados-17.7.11-21H461" ]; then
             DEFCONFIG="nx819j_ipados17_defconfig"
@@ -75,19 +92,22 @@ jobs:
         if: ${{ inputs.build_package }}
         working-directory: UniXNU
         run: |
+          set -euo pipefail
           ./unixnu build package --os "${{ inputs.os_profile }}" --target RELEASE 2>&1 | tee ../out-artifacts/build-package.log
           OUT_ROOT=$(python3 -c 'import json; print(json.load(open("../out-artifacts/unixnu-status.json"))["output"])')
           PKG_OUT="$OUT_ROOT/package/Build/Out/AARCH64-RELEASE"
           cp -v "$PKG_OUT/UniXNU.efi" ../out-artifacts/EFI/UNIXNU/
-          cp -v "$PKG_OUT/UniXNUDxe.efi" ../out-artifacts/EFI/UNIXNU/drivers/ || true
-          cp -v "$PKG_OUT/UniXNURamDiskDxe.efi" ../out-artifacts/EFI/UNIXNU/drivers/ || true
+          cp -v "$PKG_OUT/UniXNUDxe.efi" ../out-artifacts/EFI/UNIXNU/drivers/
+          cp -v "$PKG_OUT/UniXNURamDiskDxe.efi" ../out-artifacts/EFI/UNIXNU/drivers/
 
-          # Build DarwinBoot.efi using the same Mu_Basecore EDK2 checkout
-          EDK2="$PWD/package/Mu_Basecore"
-          if [ -d "$EDK2" ] && [ -f "$OUT_ROOT/tree/drivers/DarwinBoot/DarwinBootPkg/DarwinBoot.dsc" ]; then
+          # Locate Mu_Basecore & DarwinBoot.dsc dynamically and compile DarwinBoot.efi
+          EDK2=$(find "$PWD" "$OUT_ROOT" -maxdepth 4 -type d -name "Mu_Basecore" 2>/dev/null | head -n 1 || true)
+          DB_ROOT="$OUT_ROOT/tree/drivers/DarwinBoot"
+          echo "Located EDK2=$EDK2  DB_ROOT=$DB_ROOT"
+          if [ -n "$EDK2" ] && [ -f "$DB_ROOT/DarwinBootPkg/DarwinBoot.dsc" ]; then
             export WORKSPACE="$OUT_ROOT/darwinboot-build"
             mkdir -p "$WORKSPACE/Build/Conf"
-            export PACKAGES_PATH="$OUT_ROOT/tree/drivers/DarwinBoot:$OUT_ROOT/tree/package:$EDK2"
+            export PACKAGES_PATH="$DB_ROOT:$OUT_ROOT/tree/package:$EDK2"
             export EDK_TOOLS_PATH="$EDK2/BaseTools"
             export CONF_PATH="$WORKSPACE/Build/Conf"
             export PYTHON_COMMAND=python3
@@ -97,8 +117,8 @@ jobs:
               cp "$EDK_TOOLS_PATH/Conf/$f.template" "$CONF_PATH/$f.txt"
             done
             build -p DarwinBootPkg/DarwinBoot.dsc -a AARCH64 -b RELEASE -t CLANGPDB -n "$(nproc)" \
-              2>&1 | tee ../out-artifacts/build-darwinboot.log || true
-            find "$WORKSPACE/Build" -name "DarwinBoot.efi" -exec cp -v {} ../out-artifacts/EFI/UNIXNU/drivers/ \; || true
+              2>&1 | tee ../out-artifacts/build-darwinboot.log
+            find "$WORKSPACE/Build" -name "DarwinBoot.efi" -exec cp -v {} ../out-artifacts/EFI/UNIXNU/drivers/ \;
           fi
           ls -laR ../out-artifacts/EFI/UNIXNU/
 
@@ -134,6 +154,18 @@ jobs:
           submodules: recursive
           path: UniXNU
 
+      - name: Cache UniXNU feeds, IPSW extracts & incremental XNU objects
+        uses: actions/cache@v4
+        with:
+          path: |
+            UniXNU/out/feeds
+            UniXNU/out/ipsw
+            UniXNU/out/nx819j
+          key: unixnu-macos26-${{ inputs.os_profile }}-${{ hashFiles('device-repo/unixnu/nx819j/**') }}
+          restore-keys: |
+            unixnu-macos26-${{ inputs.os_profile }}-
+            unixnu-macos26-
+
       - name: Locate Xcode 26
         run: |
           XCODE_APP=""
@@ -151,6 +183,7 @@ jobs:
         env:
           UNIXNU_IPSW: ${{ inputs.ipsw_url }}
         run: |
+          set -euo pipefail
           mkdir -p ../kernel-out/logs
           DEFCONFIG="nx819j_ipados27_defconfig"
           if [ "${{ inputs.os_profile }}" = "ipados-17.7.11-21H461" ]; then
