@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * UniXNU Format-2 Device Tree for RedMagic 12 (NX819J, Qualcomm SM8975 / Hawi)
+ *
+ * All hardware values below are live-verified on NX819J via BootMenu.efi
+ * `hwdiag.txt` and stock DTB/DTBO cross-checks:
+ *   - CurrentEL        : EL1 (Gunyah EL2 hypervisor @ 0x80000000)
+ *   - Page Granules    : ID_AA64MMFR0_EL1 = 0x2100122200101024 (4K + 16K + 64K)
+ *   - GICv3.1          : Dist 0x17000000 (0x10000), Redist 0x17080000 (0x200000)
+ *   - Arch Timer       : 19.2 MHz (CNTFRQ_EL0 = 19200000), mem 0x17810000
+ *   - TLMM (real base) : 0x0f100000 (size 0x102000, 227 GPIOs, ESPI 272)
+ *   - UEFI GOP FB      : 0xF8C7A000 (size 0xC78000, 1216x2688, Stride 4864, BGRA8888)
+ *   - Panic/Ramoops    : 0xD7D00000 (size 0x200000, readable in BootMenu.efi)
+ *   - High Contig RAM  : 0x08C0000000 .. 0x0A9F000000 (7664 MiB EfiConventionalMemory)
+ *   - UFS 4.10         : 0x01d84000 (apps_smmu SID 0x60, ESPI 329)
+ *   - Debug UART7      : 0x00a9c000 (ESPI 899)
+ *   - Touch (Phase 2)  : Synaptics TCM on qupv3_4/spi19 @ 0x01a80000 (IRQ GPIO 158, RST 66)
+ */
+
+/dts-v1/;
+
+/ {
+	compatible = "nubia,nx819j", "qcom,sm8975", "qcom,hawi";
+	model = "RedMagic NX819J (SM8975 Hawi)";
+	#address-cells = <2>;
+	#size-cells = <2>;
+	interrupt-parent = <&intc>;
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	aliases {
+		serial0 = &uart7;
+	};
+
+	/* Contiguous 4 GiB high-memory window carved inside UEFI's 7664 MiB block */
+	memory@8c0000000 {
+		device_type = "memory";
+		reg = <0x08 0xc0000000 0x01 0x00000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		gunyah_hyp: gunyah-hyp@80000000 {
+			reg = <0x0 0x80000000 0x0 0x00e00000>;
+			no-map;
+		};
+
+		/* 2 MiB ramoops / XNU panic region readable via BootMenu.efi & fastboot */
+		panic_region: panic-region@d7d00000 {
+			compatible = "unixnu,panic-region", "ramoops";
+			reg = <0x0 0xd7d00000 0x0 0x00200000>;
+			no-map;
+		};
+
+		splash_region: splash-region@f8c60000 {
+			reg = <0x0 0xf8c60000 0x0 0x02b00000>;
+			no-map;
+		};
+	};
+
+	framebuffer@f8c7a000 {
+		compatible = "simple-framebuffer";
+		reg = <0x0 0xf8c7a000 0x0 0x00c78000>;
+		width = <1216>;
+		height = <2688>;
+		stride = <4864>;
+		format = "a8r8g8b8";
+	};
+
+	psci {
+		compatible = "arm,psci-1.0", "arm,psci-0.2";
+		method = "smc";
+	};
+
+	cpus {
+		#address-cells = <2>;
+		#size-cells = <0>;
+
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			compatible = "qcom,oryon-3-2", "arm,armv8";
+			reg = <0x0 0x300>;
+			enable-method = "psci";
+		};
+
+		cpu1: cpu@1 {
+			device_type = "cpu";
+			compatible = "qcom,oryon-3-2", "arm,armv8";
+			reg = <0x0 0x500>;
+			enable-method = "psci";
+		};
+
+		cpu2: cpu@2 {
+			device_type = "cpu";
+			compatible = "qcom,oryon-3-2", "arm,armv8";
+			reg = <0x0 0x700>;
+			enable-method = "psci";
+		};
+
+		cpu3: cpu@3 {
+			device_type = "cpu";
+			compatible = "qcom,oryon-3-1", "arm,armv8";
+			reg = <0x0 0x200>;
+			enable-method = "psci";
+		};
+
+		cpu4: cpu@4 {
+			device_type = "cpu";
+			compatible = "qcom,oryon-3-1", "arm,armv8";
+			reg = <0x0 0x400>;
+			enable-method = "psci";
+		};
+
+		cpu5: cpu@5 {
+			device_type = "cpu";
+			compatible = "qcom,oryon-3-1", "arm,armv8";
+			reg = <0x0 0x600>;
+			enable-method = "psci";
+		};
+
+		cpu6: cpu@6 {
+			device_type = "cpu";
+			compatible = "qcom,oryon-3-0", "arm,armv8";
+			reg = <0x0 0x0>;
+			enable-method = "psci";
+		};
+
+		cpu7: cpu@7 {
+			device_type = "cpu";
+			compatible = "qcom,oryon-3-0", "arm,armv8";
+			reg = <0x0 0x100>;
+			enable-method = "psci";
+		};
+	};
+
+	timer {
+		compatible = "arm,armv8-timer";
+		clock-frequency = <19200000>;
+		interrupts = <1 13 0x4>, /* Secure phys */
+			     <1 14 0x4>, /* Non-secure phys */
+			     <1 11 0x4>, /* Virtual (INTID 27) */
+			     <1 10 0x4>; /* Hypervisor */
+	};
+
+	soc@0 {
+		compatible = "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		intc: interrupt-controller@17000000 {
+			compatible = "arm,gic-v3";
+			#interrupt-cells = <3>;
+			interrupt-controller;
+			#redistributor-regions = <1>;
+			reg = <0x0 0x17000000 0x0 0x00010000>,
+			      <0x0 0x17080000 0x0 0x00200000>;
+			interrupts = <1 9 0x4>;
+		};
+
+		tlmm: pinctrl@f100000 {
+			compatible = "qcom,hawi-tlmm";
+			reg = <0x0 0x0f100000 0x0 0x00102000>;
+			gpio-controller;
+			#gpio-cells = <2>;
+		};
+
+		uart7: serial@a9c000 {
+			compatible = "qcom,geni-debug-uart";
+			reg = <0x0 0x00a9c000 0x0 0x00004000>;
+			status = "okay";
+		};
+
+		/* Phase-2 storage note: UFSHCI @ 0x01d84000 (apps_smmu SID 0x60, ESPI 329) */
+		ufshc@1d84000 {
+			compatible = "qcom,hawi-ufshc", "jedec,ufs-2.0";
+			reg = <0x0 0x01d84000 0x0 0x00003000>;
+			status = "disabled";
+		};
+	};
+};

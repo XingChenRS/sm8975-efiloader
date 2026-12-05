@@ -420,10 +420,14 @@ AppendCpuSection (
   UINT64  Pfr0 = 0;
   UINT64  Pfr1 = 0;
   UINT64  Isar1 = 0;
+  UINT64  Isar2 = 0;
+  UINT64  Sctlr = 0;
   UINTN   TGran4;
   UINTN   TGran16;
   UINTN   TGran64;
   UINTN   PaRange;
+  UINTN   Apa3;
+  UINTN   Gpa3;
 
   READ_SYSREG_U64 ("CurrentEL", CurEl);
   READ_SYSREG_U64 ("midr_el1", Midr);
@@ -433,11 +437,15 @@ AppendCpuSection (
   READ_SYSREG_U64 ("id_aa64pfr0_el1", Pfr0);
   READ_SYSREG_U64 ("id_aa64pfr1_el1", Pfr1);
   READ_SYSREG_U64 ("id_aa64isar1_el1", Isar1);
+  READ_SYSREG_U64 ("s3_0_c0_c6_2", Isar2); /* ID_AA64ISAR2_EL1 */
+  READ_SYSREG_U64 ("sctlr_el1", Sctlr);
 
   PaRange = (UINTN)(Mmfr0 & 0xFU);
   TGran64 = (UINTN)((Mmfr0 >> 24) & 0xFU);
   TGran16 = (UINTN)((Mmfr0 >> 20) & 0xFU);
   TGran4  = (UINTN)((Mmfr0 >> 28) & 0xFU);
+  Gpa3    = (UINTN)((Isar2 >> 8) & 0xFU);
+  Apa3    = (UINTN)((Isar2 >> 12) & 0xFU);
 
   SfbAppendFmt (Sb, "=== [1] AARCH64 CPU & MMU CAPABILITIES ===\n");
   SfbAppendFmt (Sb, "CurrentEL        : EL%u (raw=0x%Lx)\n",
@@ -470,12 +478,23 @@ AppendCpuSection (
                 (UINT32)(Pfr1 & 0xFU),
                 (UINT32)((Pfr1 >> 8) & 0xFU),
                 (UINT32)((Pfr1 >> 24) & 0xFU));
-  SfbAppendFmt (Sb, "ID_AA64ISAR1_EL1 : 0x%016Lx (APA=%u API=%u GPA=%u GPI=%u)\n\n",
+  SfbAppendFmt (Sb, "ID_AA64ISAR1_EL1 : 0x%016Lx (APA=%u API=%u GPA=%u GPI=%u)\n",
                 Isar1,
                 (UINT32)((Isar1 >> 4) & 0xFU),
                 (UINT32)((Isar1 >> 8) & 0xFU),
                 (UINT32)((Isar1 >> 24) & 0xFU),
                 (UINT32)((Isar1 >> 28) & 0xFU));
+  SfbAppendFmt (Sb, "ID_AA64ISAR2_EL1 : 0x%016Lx (APA3=%u GPA3=%u -> QARMA3 PAC: %a)\n",
+                Isar2,
+                (UINT32)Apa3,
+                (UINT32)Gpa3,
+                (Apa3 != 0 && Gpa3 != 0) ? "SUPPORTED" : "NO");
+  SfbAppendFmt (Sb, "SCTLR_EL1        : 0x%016Lx (EnIA=%u EnIB=%u EnDA=%u EnDB=%u)\n\n",
+                Sctlr,
+                (UINT32)((Sctlr >> 31) & 1U),
+                (UINT32)((Sctlr >> 30) & 1U),
+                (UINT32)((Sctlr >> 27) & 1U),
+                (UINT32)((Sctlr >> 13) & 1U));
 }
 
 STATIC

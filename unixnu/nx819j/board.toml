@@ -1,0 +1,70 @@
+schema_version = 2
+
+[board]
+name = "nx819j"
+soc = "SM8975"
+soc_source = "sm8550"
+os_profile = "ipados-27.0.1-24A446"
+description = "RedMagic 12 (NX819J), Qualcomm SM8975 (Hawi / Oryon PartNum 3, native 4K+16K+64K, GOP 0xF8C7A000)"
+kit = "nx819j"
+
+[components]
+include = [
+  "ArmDTPlatform",
+  "ArmCpu",
+  "SoftwareAES",
+  "XnuPrelink",
+  "DarwinBoot",
+  "GopFramebuffer",
+  "RamBlock",
+  "AppleKeyStoreState",
+]
+
+[kernel]
+defconfig = "nx819j_ipados27_defconfig"
+config_fragments = ["arch:configs/common.config", "os:configs/ipados.config"]
+patch_series = [
+  "arch:patches/xnu/series",
+  "os:patches/xnu/series",
+  "device:patches/xnu-12377/series",
+]
+
+[device_tree]
+source = "device:dts/nx819j.dts"
+include_dirs = ["device:dts", "soc:dts"]
+
+[payload]
+volume = "EFI_ESP"
+size_mib = 512
+loader = "firmware"
+title = "UniXNU SM8975 (NX819J)"
+dram_size = "0x80000000"
+panic_screen = true
+kernel_args = [
+  "-v",
+  "serial=3",
+  "debug=0x14e",
+  "-no_slto_panic",
+  "use_contiguous_hint=0",
+  "smp=1",
+]
+
+[package]
+unixnu = "../UniXNU"
+
+[package.defconfig]
+"ipados-27.0.1-24A446" = "nx819j_ipados27_defconfig"
+"ipados-17.7.11-21H461" = "nx819j_ipados17_defconfig"
+
+[os_overrides."ipados-17.7.11-21H461".kernel]
+defconfig = "nx819j_ipados17_defconfig"
+config_fragments = ["arch:configs/common.config", "os:configs/ipados.config"]
+patch_series = [
+  "arch:patches/xnu/series",
+  "os:patches/xnu/series",
+  "device:patches/xnu/series",
+]
+
+[payload.adt]
+chip_id = "8975"
+unique_chip_id = "required"
