@@ -12,7 +12,7 @@
 | SoC / 高通代号 | **SM8975** / **`Hawi`**（Android `art`） | Chip Ver `2.0`，`Platform: MTP`, `Subtype: 0` |
 | 原厂系统与内核 | Android 17 / `6.18.21-android17-5-...-4k` | **真机 `hwdiag` 实锤**：`ID_AA64MMFR0_EL1 = 0x2100122200101024`，**`TGran4=0 / TGran16=1 / TGran64=0` 三档页粒度全部硬件支持！**（44-bit PA） |
 | UEFI 固件版本 | `7.0.261023.BOOT.OSSUEFI.3.2-00003.1-HAWI-1` | **真机 `hwdiag` 实锤**：`ACPI=NO / SMBIOS=NO / FDT=NO`（12 项 ConfigTable 仅含 `MemoryAttributesTable` 及厂商表） |
-| 启动特权链 | `XBL` → `BL31` (`0xd8194000`) → `QSEE` (`0xd825d000`) → **`QHEE / Gunyah EL2`** (`0x80000000`, `Hyp v1`) → `UEFI` → `HLOS (EL1)` | **真机 `hwdiag` 实锤**：`CurrentEL = EL1 (0x4)`；`ID_AA64PFR0_EL1 = 0x1101210123111111` (`GIC=3, SVE=1`)，`ID_AA64PFR1_EL1 = 0x11010021` (`BTI=1, SME=1`) |
+| 启动特权链 | `XBL` → `BL31` (`0xd8194000`) → `QSEE` (`0xd825d000`) → **`QHEE / Gunyah EL2`** (`0x80000000`, `Hyp v1`) → `UEFI` → `HLOS (EL1)` | **真机 `hwdiag` 实锤**：`CurrentEL = EL1 (0x4)`；`ID_AA64PFR0_EL1 = 0x1101210123111111` (`GIC=3, SVE=1`)，`ID_AA64PFR1_EL1 = 0x11010021` (`BTI=1, SME=1`)，**`ID_AA64ISAR2_EL1 = 0x0010000011005110` (`APA3=5, GPA3=1` → 满血 QARMA3 PAC + FPAC 支持！满足 UniXNU `arm64e` 硬件门槛)** |
 | PSCI / SMC | `arm,sdei-1.0` + `qcom,scm-v1.1` + PSCI | 核间唤醒与电源域均走标准 PSCI / SCM |
 
 ---
