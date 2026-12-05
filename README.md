@@ -16,7 +16,8 @@
 | [docs/PERSISTENCE_PLAN.md](docs/PERSISTENCE_PLAN.md) | 标准 UEFI `BootOrder`/`BootNext` 维护、Authenticode 双签规范与红魔 SM8975 NVRAM 实测结论 |
 | [docs/SM8975_HARDWARE_BASELINE.md](docs/SM8975_HARDWARE_BASELINE.md) | SM8975 (`Hawi` / `NX819J`) 硬件与固件基线（CPU/GICv3.1 ESPI/内存图/GOP/UFS/USB/触控/Wi-Fi/Ramoops，供主线 Linux 7.4+ 与 UniXNU 共用） |
 | [docs/MULTIBOOT_STORAGE_PLAN.md](docs/MULTIBOOT_STORAGE_PLAN.md) | 零侵入 Android 分区的 LUN4 保留尾区无损多系统存储方案、安全操作警示与一键回滚流程 |
-| [linux/README.md](linux/README.md) | 主线 Linux 7.4+ (Arch Linux ARM) 4K ESP 刷写、内核/DTB (`hawi-redmagic-nx819j.dts`) 编译与 ramoops 排错指引 |
+| [docs/UNIXNU_PORTING_PREP.md](docs/UNIXNU_PORTING_PREP.md) | UniXNU Format-2 (`nx819j`) 静态预研、同代 SM8850/SM8750 硬件对照与组件复用蓝图 |
+| [linux/README.md](linux/README.md) | 主线 Linux 7.4+ (Arch Linux ARM) 4K ESP 刷写、内核/DTB (`hawi-redmagic-nx819j.dts`) 编译、固件提取与 ramoops 排错指引 |
 
 ---
 
@@ -44,6 +45,7 @@ efiloader/
 │   ├── sfb_fetch.py                   # Superfastboot 全能回读与诊断包抓取脚本（支持自动分片）
 │   ├── plan_multiboot_gpt.py          # LUN4 保留尾区无损多系统 GPT 生成与 CRC32 校验脚本
 │   ├── mk_efi_esp_4k.py               # 4K 扇区 512 MiB FAT32 Android Sparse ESP 镜像生成器
+│   ├── extract_qcom_fw.py             # 离线从 images/ 提取合并 Linux remoteproc (.mbn) 与 Wi-Fi Fig 固件
 │   ├── templates/qmcs_bpb_4k.bin      # 4 KiB 扇区 0 BPB 模板
 │   ├── build_basetools.bat            # Windows 原生编译 EDK2 BaseTools (VS nmake)
 │   ├── build_loader.bat               # Windows 原生编译统一 BootMenu.efi (NDK clang/lld)
