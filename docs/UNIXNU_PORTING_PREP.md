@@ -22,7 +22,7 @@
 | 硬件维度 | SM8750 (`dodge`, 一加 13) | SM8850 (`pudding`, 小米 17) | **SM8975 (`nx819j`, 红魔 12)** | 复用与差异结论 |
 | :--- | :--- | :--- | :--- | :--- |
 | CPU 核心 | 8x Oryon (2+6) | 8x Oryon | **8x Oryon PartNum 3 (3+3+2, 最高 5.01 GHz)** | 复用 `ArmCpu` + `ArmDTPlatform`；需待 `hwdiag.txt` 确认 `TGran16` |
-| 16KB 页 (`TGran16`) | 实测**不支持**（强制 4K Profile） | 使用 `ipados-17.7.11` 4K UEFI Profile | Android 17 声明 `16k_page.enabled=true`（**待 `hwdiag.txt` 实测 `ID_AA64MMFR0_EL1` 定锤**） | 若支持 16K 可挑战原生 16K XNU；否则直接沿用成熟的 **4K UEFI Profile (`XNU 10063`)** |
+| 16KB 页 (`TGran16`) | 实测**不支持**（强制 4K Profile） | 使用 `ipados-17.7.11` 4K UEFI Profile | **★ 真机实锤 `TGran16=0x1 (SUPPORTED)`**（`ID_AA64MMFR0_EL1=0x2100122200101024`） | **核弹级利好**：既可直接复用成熟的 4K Profile (`XNU 10063`)，也具备原生 **16KB 页 XNU** 的硬件条件！ |
 | GICv3 基址 | Dist `0x16000000` / Redist `0x16080000` | Redist `0x17080000` | **Dist `0x17000000` / Redist `0x17080000`** (`arm,gic-v3`, 含 **GICv3.1 ESPI**) | 与 SM8850 完全一致！ |
 | TLMM 基址 | `0x0f100000` | **`0x0f100000`**（下游 DT 写 `0x0f000000` 为坑） | **`0x0f100000`**（已核实上游 `hawi.dtsi`，共 227 GPIO，`ESPI 272`） | **直接避开 `0x0f000000` 偏移大坑！** |
 | Timer 频率 | `19.2 MHz` (vtimer PPI 11 = INTID 27) | `19.2 MHz` | **`19.2 MHz`**（mem timer `0x17810000`） | 完全一致 |
@@ -52,10 +52,10 @@
 
 ---
 
-## 4. 待实机 `hwdiag.txt` 回填的唯一 4 个动态参数
+## 4. 真机 `hwdiag.txt` 实测回填的 4 个动态参数（已全部锁定）
 
-拿到 `dumps/sm8975_diag/hwdiag.txt` 后，只需填入以下 4 项即可立即初始化 `UniXNU-nx819j` 工程：
-1. `ID_AA64MMFR0_EL1.TGran16` → 敲定 4K vs 16K XNU profile；
-2. `CurrentEL` → 确认 `NO_MONITOR` EL1 入口与 `SfbMemFixup` 交互；
-3. `GOP FrameBufferBase` / `PixelsPerScanLine` / `PixelFormat` → 填入 `GopFramebuffer` 与 `dts/nx819j.dts`；
-4. `TZ RAM Partitions` 连续大块高地址区间（如 `0x08c0000000` 或 `0x0980000000`）→ 确定 XNU 物理内存窗口与 `DarwinBoot` 加载址。
+来自 2026-12-05 真机实测 `dumps/sm8975_diag/hwdiag.txt`：
+1. **`ID_AA64MMFR0_EL1 = 0x2100122200101024`**：**`TGran4=0 / TGran16=1 / TGran64=0` 全支持**，44-bit PA — 原生 16K 与 4K XNU 均可选择！
+2. **`CurrentEL = EL1 (0x4)`**：确认 Gunyah EL2 托管下采用 `NO_MONITOR` EL1 入口，配合 `SfbMemFixupLib`。
+3. **GOP 精确参数**：`FrameBufferBase = 0xF8C7A000`、`FrameBufferSize = 0xC78000`、`1216 x 2688`、`PixelsPerScanLine = 1216` (`Stride = 4864`)、`BGRA8888 (PixelFormat=1)`。
+4. **连续大块物理 RAM 窗口**：`0x08C0000000 .. 0x0A9F000000`（单块连续 **7664 MiB** `EfiConventionalMemory`，外加 `0x0880000000` 761 MiB 等），XNU 与 `DarwinBoot` 加载空间极其充裕。

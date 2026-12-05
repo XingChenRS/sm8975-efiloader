@@ -33,8 +33,9 @@
  * `hawi.dtsi` is already correct; Android downstream DT lists 0x0f000000 with
  * an internal +0x100000 driver offset).
  *
- * TODO(hwdiag): After capturing `dumps/sm8975_diag/hwdiag.txt`, confirm and
- * adjust `framebuffer@f8c60000` base address, stride, and pixel format.
+ * Verified against live `dumps/sm8975_diag/hwdiag.txt` (Dec 5, 2026):
+ *   - FrameBufferBase=0xF8C7A000, Size=0xC78000, 1216x2688, Stride=4864, BGRA8888
+ *   - CurrentEL=EL1, TGran4/16/64 all SUPPORTED, Ramoops@0xD7D00000 MAPPED
  */
 
 /dts-v1/;
@@ -51,16 +52,16 @@
 		ranges;
 
 		/*
-		 * Stage-1 UEFI GOP Simple Framebuffer.
-		 * TODO(hwdiag): Verify `reg`, `stride`, and `format` against
-		 * `hwdiag.txt` -> [2] UEFI GOP FRAMEBUFFER.
+		 * Stage-1 UEFI GOP Simple Framebuffer (live-verified via hwdiag.txt):
+		 * Base = 0xF8C7A000 (splash_region + 0x1A000), Size = 0xC78000,
+		 * 1216 x 2688, PixelsPerScanLine = 1216 (stride 4864), BGRA8888.
 		 */
-		framebuffer0: framebuffer@f8c60000 {
+		framebuffer0: framebuffer@f8c7a000 {
 			compatible = "simple-framebuffer";
-			reg = <0x0 0xf8c60000 0x0 (1216 * 2688 * 4)>;
+			reg = <0x0 0xf8c7a000 0x0 0x00c78000>;
 			width = <1216>;
 			height = <2688>;
-			stride = <(1216 * 4)>;
+			stride = <4864>;
 			format = "a8r8g8b8";
 			memory-region = <&splash_region>;
 		};

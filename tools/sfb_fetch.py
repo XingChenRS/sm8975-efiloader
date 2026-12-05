@@ -70,25 +70,41 @@ def parse_int(val: str) -> int:
     return int(val.strip(), 0)
 
 
-def fetch_slice(
+def fetch_whole(
     fastboot_bin: str,
     serial: Optional[str],
     target: str,
-    offset: Optional[int],
-    size: Optional[int],
     out_path: Path,
-) -> None:
-    if offset is None and size is None:
-        spec = target
-    elif size is None:
-        spec = f"{target}:0x{offset:x}"
-    else:
-        spec = f"{target}:0x{offset:x}:0x{size:x}"
+) -> tuple[int, str]:
+    """Use standard AOSP `fastboot fetch <target> <out_path>`.
 
-    proc = run_fastboot(fastboot_bin, serial, ["fetch", spec, str(out_path)])
+    AOSP fastboot automatically queries `getvar:partition-size:<target>` and
+    `getvar:max-fetch-size` and handles multi-chunk `fetch:<target>:<off>:<sz>`
+    framing internally.
+    """
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    t0 = time.monotonic()
+    proc = run_fastboot(fastboot_bin, serial, ["fetch", target, str(out_path)])
     if proc.returncode != 0:
         msg = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
-        raise RuntimeError(f"fastboot fetch {spec} failed (rc={proc.returncode}):\n{msg}")
+        raise RuntimeError(f"fastboot fetch {target} failed (rc={proc.returncode}):\n{msg}")
+
+    dt = max(time.monotonic() - t0, 1e-6)
+    h = hashlib.sha256()
+    written = 0
+    with out_path.open("rb") as f:
+        while True:
+            blk = f.read(1024 * 1024)
+            if not blk:
+                break
+            h.update(blk)
+            written += len(blk)
+    sha = h.hexdigest()
+    print(
+        f"[OK] {target} -> {out_path} ({written} B, "
+        f"{written/(1024*1024)/dt:.2f} MiB/s) sha256={sha}"
+    )
+    return written, sha
 
 
 def fetch_target(
@@ -100,84 +116,92 @@ def fetch_target(
     size: Optional[int] = None,
     chunk_bytes: Optional[int] = None,
 ) -> tuple[int, str]:
+    # Standard full-target fetch delegates chunking directly to AOSP fastboot
+    if offset == 0 and size is None and chunk_bytes is None:
+        return fetch_whole(fastboot_bin, serial, target, out_path)
+
+    # Slice mode: fetch via `fastboot fetch <target>:0x<off>:0x<sz>` (requires
+    # device getvar:partition-size support for explicit slice spec) or slice locally.
     total_target_size_str = getvar(fastboot_bin, serial, f"partition-size:{target}")
     max_fetch_str = getvar(fastboot_bin, serial, "max-fetch-size")
-
     max_fetch = parse_int(max_fetch_str) if max_fetch_str else (64 * 1024 * 1024)
-    # Keep each USB chunk safely within fastboot limits (default <= 128 MiB)
-    effective_chunk = min(max_fetch, chunk_bytes or (128 * 1024 * 1024))
-    # Align chunk down to 4 KiB
-    effective_chunk = max(4096, effective_chunk & ~0xFFF)
+    effective_chunk = max(4096, min(max_fetch, chunk_bytes or (128 * 1024 * 1024)) & ~0xFFF)
 
+    if total_target_size_str is None:
+        raise RuntimeError(f"Device did not report partition-size:{target}")
+    total_avail = parse_int(total_target_size_str)
+    if offset > total_avail:
+        raise ValueError(f"Offset 0x{offset:x} exceeds {target} size 0x{total_avail:x}")
     if size is None:
-        if total_target_size_str is None:
-            # Let fastboot fetch the whole target in a single shot
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            t0 = time.monotonic()
-            fetch_slice(fastboot_bin, serial, target, None, None, out_path)
-            dt = max(time.monotonic() - t0, 1e-6)
-            data = out_path.read_bytes()
-            sha = hashlib.sha256(data).hexdigest()
-            print(
-                f"[OK] {target} -> {out_path} ({len(data)} B, "
-                f"{len(data)/(1024*1024)/dt:.2f} MiB/s) sha256={sha}"
-            )
-            return len(data), sha
-        total_avail = parse_int(total_target_size_str)
-        if offset > total_avail:
-            raise ValueError(
-                f"Offset 0x{offset:x} exceeds {target} size 0x{total_avail:x}"
-            )
         size = total_avail - offset
+    if offset + size > total_avail:
+        raise ValueError(
+            f"Range 0x{offset:x}+0x{size:x} exceeds {target} size 0x{total_avail:x}"
+        )
+
+    # Probe whether firmware supports explicit slice getvar; otherwise fall back
+    # to full fetch + local slice for small targets (<= 128 MiB).
+    test_spec = f"{target}:0x{offset:x}:0x{min(size, effective_chunk):x}"
+    if getvar(fastboot_bin, serial, f"partition-size:{test_spec}") is None:
+        if total_avail <= 128 * 1024 * 1024:
+            with tempfile.TemporaryDirectory(prefix="sfb_fetch_") as tmpdir:
+                full_tmp = Path(tmpdir) / "full.bin"
+                fetch_whole(fastboot_bin, serial, target, full_tmp)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                with full_tmp.open("rb") as fin, out_path.open("wb") as fout:
+                    fin.seek(offset)
+                    rem = size
+                    h = hashlib.sha256()
+                    while rem > 0:
+                        blk = fin.read(min(rem, 1024 * 1024))
+                        if not blk:
+                            break
+                        fout.write(blk)
+                        h.update(blk)
+                        rem -= len(blk)
+                sha = h.hexdigest()
+                print(f"[OK] sliced {target}[0x{offset:x}:+0x{size:x}] -> {out_path} sha256={sha}")
+                return size, sha
+        raise RuntimeError(
+            f"Slice fetch ({test_spec}) requires updated BootMenu.efi slice getvar support."
+        )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
     h = hashlib.sha256()
-
-    if offset == 0 and size <= effective_chunk and total_target_size_str is not None and size == parse_int(total_target_size_str):
-        fetch_slice(fastboot_bin, serial, target, 0, size, out_path)
-        with out_path.open("rb") as f:
-            while True:
-                blk = f.read(1024 * 1024)
-                if not blk:
-                    break
-                h.update(blk)
-        written = out_path.stat().st_size
-    else:
-        written = 0
-        with tempfile.TemporaryDirectory(prefix="sfb_fetch_") as tmpdir:
-            tmp_chunk = Path(tmpdir) / "chunk.bin"
-            with out_path.open("wb") as fout:
-                cur = offset
-                rem = size
-                part_idx = 0
-                while rem > 0:
-                    cur_sz = min(rem, effective_chunk)
-                    if tmp_chunk.exists():
-                        tmp_chunk.unlink()
-                    fetch_slice(fastboot_bin, serial, target, cur, cur_sz, tmp_chunk)
-                    got = tmp_chunk.stat().st_size
-                    if got != cur_sz:
-                        raise RuntimeError(
-                            f"Short read on {target}@0x{cur:x}: expected {cur_sz}, got {got}"
-                        )
-                    with tmp_chunk.open("rb") as fin:
-                        while True:
-                            blk = fin.read(1024 * 1024)
-                            if not blk:
-                                break
-                            fout.write(blk)
-                            h.update(blk)
-                    cur += cur_sz
-                    rem -= cur_sz
-                    written += cur_sz
-                    part_idx += 1
-                    pct = (written * 100.0) / max(size, 1)
-                    print(
-                        f"  [{part_idx}] {target}: {written / (1024*1024):.2f} / "
-                        f"{size / (1024*1024):.2f} MiB ({pct:.1f}%)",
-                        flush=True,
-                    )
+    written = 0
+    with tempfile.TemporaryDirectory(prefix="sfb_fetch_") as tmpdir:
+        tmp_chunk = Path(tmpdir) / "chunk.bin"
+        with out_path.open("wb") as fout:
+            cur = offset
+            rem = size
+            part_idx = 0
+            while rem > 0:
+                cur_sz = min(rem, effective_chunk)
+                if tmp_chunk.exists():
+                    tmp_chunk.unlink()
+                spec = f"{target}:0x{cur:x}:0x{cur_sz:x}"
+                proc = run_fastboot(fastboot_bin, serial, ["fetch", spec, str(tmp_chunk)])
+                if proc.returncode != 0:
+                    msg = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
+                    raise RuntimeError(f"fastboot fetch {spec} failed:\n{msg}")
+                with tmp_chunk.open("rb") as fin:
+                    while True:
+                        blk = fin.read(1024 * 1024)
+                        if not blk:
+                            break
+                        fout.write(blk)
+                        h.update(blk)
+                cur += cur_sz
+                rem -= cur_sz
+                written += cur_sz
+                part_idx += 1
+                pct = (written * 100.0) / max(size, 1)
+                print(
+                    f"  [{part_idx}] {target}: {written / (1024*1024):.2f} / "
+                    f"{size / (1024*1024):.2f} MiB ({pct:.1f}%)",
+                    flush=True,
+                )
 
     dt = max(time.monotonic() - t0, 1e-6)
     sha = h.hexdigest()
