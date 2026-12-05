@@ -45,11 +45,12 @@ include_dirs = ["device:dts", "soc:dts"]
 
 [payload]
 volume = "EFI_ESP"
-size_mib = 512
-loader = "firmware"
+size_mib = 192
+loader = "payload"
 title = "UniXNU iOS 27 (SM8975 NX819J)"
 dram_size = "0x80000000"
 panic_screen = true
+timeout = 5
 kernel_args = [
   "-v",
   "serial=3",

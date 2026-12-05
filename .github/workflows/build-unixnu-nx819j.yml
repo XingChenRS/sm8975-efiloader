@@ -185,13 +185,23 @@ jobs:
           echo "DEVELOPER_DIR=$XCODE_APP/Contents/Developer" >> "$GITHUB_ENV"
           "$XCODE_APP/Contents/Developer/usr/bin/xcodebuild" -version || true
 
-      - name: Build XNU kernel.macho
+      - name: Download UniXNU.efi & DarwinBoot.efi from Linux job
+        uses: actions/download-artifact@v4
+        with:
+          name: unixnu-nx819j-uefi-${{ inputs.os_profile }}
+          path: uefi-pkg
+
+      - name: Install mtools & dtc on macOS for payload/ADT generation
+        run: |
+          brew install mtools dtc
+
+      - name: Build XNU kernel.macho & complete EFI/UniXNU ESP payload
         working-directory: UniXNU
         env:
           UNIXNU_IPSW: ${{ inputs.ipsw_url }}
         run: |
           set -euo pipefail
-          mkdir -p ../kernel-out/logs
+          mkdir -p ../kernel-out/logs ../esp-ready/EFI/UniXNU/Payloads
           case "${{ inputs.os_profile }}" in
             ios-27.0.1-24A446)    DEFCONFIG="nx819j_ios27_defconfig" ;;
             ipados-27.0.1-24A446) DEFCONFIG="nx819j_ipados27_defconfig" ;;
@@ -218,6 +228,38 @@ jobs:
             cp -v "$OUT_ROOT/kernel/kernel.macho" ../kernel-out/
             ls -lh ../kernel-out/kernel.macho
           fi
+
+          # Generate ADT, patch GOP panic-screen, reseal CoreCrypto POST hash, and emit unixnu.toml
+          if ! ./unixnu build payload --os "${{ inputs.os_profile }}" --unique-chip-id "0000047E42E94BE6" 2>&1 | tee ../kernel-out/logs/build-payload.log; then
+            for lf in "$OUT_ROOT"/logs/payload*.log; do
+              if [ -f "$lf" ]; then
+                echo "----- $lf (last 60 lines) -----"
+                tail -n 60 "$lf" || true
+                cp -f "$lf" ../kernel-out/logs/ || true
+              fi
+            done
+            exit 1
+          fi
+
+          # Assemble drop-in EFI/UniXNU directory ready to copy straight onto efi_esp!
+          cp -rv "$OUT_ROOT/payload/stage/EFI/UniXNU/." ../esp-ready/EFI/UniXNU/
+          if [ -f ../uefi-pkg/EFI/UNIXNU/UniXNU.efi ]; then
+            cp -v ../uefi-pkg/EFI/UNIXNU/UniXNU.efi ../esp-ready/EFI/UniXNU/
+          fi
+          if [ -f ../uefi-pkg/EFI/UNIXNU/drivers/DarwinBoot.efi ]; then
+            cp -v ../uefi-pkg/EFI/UNIXNU/drivers/DarwinBoot.efi ../esp-ready/EFI/UniXNU/Payloads/
+          fi
+          ls -laR ../esp-ready/EFI/UniXNU/
+          echo "=== GENERATED unixnu.toml ==="
+          cat ../esp-ready/EFI/UniXNU/unixnu.toml || true
+
+      - name: Upload drop-in EFI/UniXNU ESP bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-nx819j-esp-ready-${{ inputs.os_profile }}
+          path: esp-ready/
+          retention-days: 14
 
       - name: Upload XNU kernel & build logs
         if: always()
