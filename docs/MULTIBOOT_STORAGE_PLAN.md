@@ -34,7 +34,7 @@
 | :---: | :--- | :--- | :---: | :---: | :---: | :--- |
 | 0..124 | 原厂 125 个分区 | **原样保留** | `7 .. 934296` | 3.56 GiB | 不动 | Android 固件/系统分区，**100% 字节级一致** |
 | *(隔离)* | *头部对齐缓冲* | — | `934297 .. 934399` | 412 KiB | 不动 | 1 MiB 对齐隔离带（实测全零） |
-| **125** | **`efi_esp`** | EFI System (`C12A7328-...`) | `934400 .. 1065471` | **512.00 MiB** | **FAT32 (4K)** | 统一多系统 ESP：`GRUB` / `systemd-boot` / Linux `Image`+`initramfs`+`dtb` / `UniXNU.efi`+`DarwinBoot`+`kernel.macho` / WoA ACPI DXE |
+| **125** | **`efi_esp`** | Basic Data (`EBD0A0A2-...`) | `934400 .. 1065471` | **512.00 MiB** | **FAT32 (4K)** | 统一多系统引导区（**严禁使用 `C12A7328-...` ESP GUID**，因原厂 `android_esp_a` 用该 GUID 作为 `OSLoaderApp -> ProcessPil(ABL_IMAGE)` 唯一索引；Basic Data GUID 下 UEFI `FatDxe` / Linux / UniXNU / Windows 均可无缝挂载） |
 | **126** | **`alt_os`** | Linux FS (`0FC63DAF-...`) | `1065472 .. 1572607` | **1981.00 MiB** | **EXT4**（或 APFS/HFSX） | 主线 Linux（Arch Linux ARM / postmarketOS）最小根文件系统，或 UniXNU 根镜像区 |
 | 127 | *(空闲预留)* | — | — | — | — | 保留 1 个 GPT 槽位备用 |
 | *(隔离)* | *尾部安全隔离带* | — | `1572608 .. 1572857` | ~1.0 MiB | **不动** | 完整避开 `LBA 1572855..1572857` 属性残余与 Backup GPT |
