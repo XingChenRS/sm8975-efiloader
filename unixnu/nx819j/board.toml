@@ -12,7 +12,6 @@ kit = "nx819j"
 include = [
   "ArmDTPlatform",
   "ArmCpu",
-  "SoftwareAES",
   "XnuPrelink",
   "DarwinBoot",
   "GopFramebuffer",
@@ -66,6 +65,18 @@ unixnu = "../UniXNU"
 [package.defconfig]
 "ipados-27.0.1-24A446" = "nx819j_ipados27_defconfig"
 "ipados-17.7.11-21H461" = "nx819j_ipados17_defconfig"
+
+[os_overrides."ipados-17.7.11-21H461".components]
+include = [
+  "ArmDTPlatform",
+  "ArmCpu",
+  "SoftwareAES",
+  "XnuPrelink",
+  "DarwinBoot",
+  "GopFramebuffer",
+  "RamBlock",
+  "AppleKeyStoreState",
+]
 
 [os_overrides."ipados-17.7.11-21H461".kernel]
 defconfig = "nx819j_ipados17_defconfig"
