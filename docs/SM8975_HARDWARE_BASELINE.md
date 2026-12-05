@@ -10,9 +10,9 @@
 | :--- | :--- | :--- |
 | 机型 / 代号 | RedMagic `NX819J`（红魔 12） | `ZteBoardIdDxe: board id=2, rf id=1` |
 | SoC / 高通代号 | **SM8975** / **`Hawi`**（Android `art`） | Chip Ver `2.0`，`Platform: MTP`, `Subtype: 0` |
-| 原厂系统与内核 | Android 17 / `6.18.21-android17-5-...-4k` | `ro.product.build.16k_page.enabled=true`（硬件 `TGran16` 需由 `hwdiag` 读 `ID_AA64MMFR0_EL1` 一锤定音） |
-| UEFI 固件版本 | `7.0.261023.BOOT.OSSUEFI.3.2-00003.1-HAWI-1` | 纯 DT 固件：**无 `AcpiTableDxe` / `SmbiosDxe` / `PcieDxe`** |
-| 启动特权链 | `XBL` → `BL31` (`0xd8194000`) → `QSEE` (`0xd825d000`) → **`QHEE / Gunyah EL2`** (`0x80000000`, `Hyp v1`) → `UEFI` → `HLOS (EL1)` | `/dev/gunyah` 存在、`/dev/kvm` 不存在；HLOS 处于 Gunyah 托管的 **EL1** |
+| 原厂系统与内核 | Android 17 / `6.18.21-android17-5-...-4k` | **真机 `hwdiag` 实锤**：`ID_AA64MMFR0_EL1 = 0x2100122200101024`，**`TGran4=0 / TGran16=1 / TGran64=0` 三档页粒度全部硬件支持！**（44-bit PA） |
+| UEFI 固件版本 | `7.0.261023.BOOT.OSSUEFI.3.2-00003.1-HAWI-1` | **真机 `hwdiag` 实锤**：`ACPI=NO / SMBIOS=NO / FDT=NO`（12 项 ConfigTable 仅含 `MemoryAttributesTable` 及厂商表） |
+| 启动特权链 | `XBL` → `BL31` (`0xd8194000`) → `QSEE` (`0xd825d000`) → **`QHEE / Gunyah EL2`** (`0x80000000`, `Hyp v1`) → `UEFI` → `HLOS (EL1)` | **真机 `hwdiag` 实锤**：`CurrentEL = EL1 (0x4)`；`ID_AA64PFR0_EL1 = 0x1101210123111111` (`GIC=3, SVE=1`)，`ID_AA64PFR1_EL1 = 0x11010021` (`BTI=1, SME=1`) |
 | PSCI / SMC | `arm,sdei-1.0` + `qcom,scm-v1.1` + PSCI | 核间唤醒与电源域均走标准 PSCI / SCM |
 
 ---
@@ -51,10 +51,11 @@
 | `smem_region` | `0x82700000` | — | Qualcomm SMEM 共享内存 |
 | `uefi_log_region` | `0x81ce4000` | — | UEFI 内存日志 |
 | `xbl_ramdump_region` | `0xd7800000` | — | XBL Ramdump |
-| **`ramoops@D7D00000`** | **`0xD7D00000`** | **`0x00200000` (2 MiB)** | **★ 免拆机内核/XNU 崩溃控制台日志**（`BootMenu.efi` 与 `fastboot fetch ramoops` 均可直接回读） |
+| **`ramoops@D7D00000`** | **`0xD7D00000`** | **`0x00200000` (2 MiB)** | **★ 真机实测 `MAPPED`**：已通过 `sfb_fetch.py` @ `25.64 MiB/s` 直接抓出 504 KB 上次内核控制台日志！ |
 | `tfa_region` | `0xd8194000` | — | ARM TF-A BL31 |
 | `qtee_region` | `0xd825d000` | — | QTEE / TrustZone |
-| **`splash_region`** | **`0xF8C60000`** | **`0x02B00000` (43 MiB)** | **★ UEFI GOP Framebuffer 显存区域**（精确基址与 stride 由 `fastboot fetch hwdiag` 实时核验） |
+| **`splash_region` / GOP FB** | **`0xF8C60000` / FB `0xF8C7A000`** | **`0x02B00000` / FB `0xC78000`** | **★ 真机实测精确 GOP 参数**：`FrameBufferBase=0xF8C7A000`（`+0x1A000` 偏移），`1216×2688`，`Stride=4864`，`PixelFormat=1 (BGRA8888)` |
+| 高地址大块连续 RAM | `0x08C0000000` | `0x01DF000000` (**7664 MiB**) | UEFI `EfiConventionalMemory` 单块连续 7.5 GiB（另有 `0x0880000000` 761 MiB 等） |
 
 ---
 

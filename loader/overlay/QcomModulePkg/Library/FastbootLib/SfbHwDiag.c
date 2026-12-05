@@ -6,6 +6,10 @@
 
 #include <Library/SfbHwDiag.h>
 
+CONST CHAR8 *gSfbHwDiagModuleTag = "SfbHwDiag";
+
+#if !defined(SFB_MINIMAL_BUILD) || (SFB_MINIMAL_BUILD == 0)
+
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
@@ -745,3 +749,5 @@ SfbDiagBuildReport (
   *OutSize  = Sb.Len;
   return EFI_SUCCESS;
 }
+
+#endif /* !SFB_MINIMAL_BUILD */

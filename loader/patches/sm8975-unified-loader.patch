@@ -4350,19 +4350,21 @@ index 4756027..d281c05 100644
 +
  #endif /* __SFB_MEM_FIXUP_H__ */
 diff --git a/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/FastbootCmds.c b/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/FastbootCmds.c
-index 88cafe3..8512935 100644
+index 88cafe3..6cf56aa 100644
 --- a/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/FastbootCmds.c
 +++ b/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/FastbootCmds.c
-@@ -78,7 +78,7 @@ found at
+@@ -78,7 +78,9 @@ found at
  #include <Library/PartitionTableUpdate.h>
  #include <Library/PcdLib.h>
  #include <Library/PrintLib.h>
 -#include <Library/SfbSecurity.h>
++#if !defined(SFB_MINIMAL_BUILD) || (SFB_MINIMAL_BUILD == 0)
 +#include <Library/SfbHwDiag.h>
++#endif
  #include <Library/ThreadStack.h>
  #include <Library/UefiApplicationEntryPoint.h>
  #include <Library/UefiBootServicesTableLib.h>
-@@ -353,8 +353,8 @@ VOID PartitionDump (VOID)
+@@ -353,8 +355,8 @@ VOID PartitionDump (VOID)
    for (i = LunStart; i < LunEnd; i++) {
      for (j = 0; j < Ptable[i].MaxHandles; j++) {
        Status =
@@ -4373,7 +4375,7 @@ index 88cafe3..8512935 100644
        if (EFI_ERROR (Status)) {
          DEBUG ((EFI_D_VERBOSE, "Error getting the partition record for Lun %d "
                                 "and Handle: %d : %r\n",
-@@ -390,8 +390,8 @@ PartitionGetInfo (IN CHAR16 *PartitionName,
+@@ -390,8 +392,8 @@ PartitionGetInfo (IN CHAR16 *PartitionName,
    for (i = LunStart; i < LunEnd; i++) {
      for (j = 0; j < Ptable[i].MaxHandles; j++) {
        Status =
@@ -4384,10 +4386,11 @@ index 88cafe3..8512935 100644
        if (EFI_ERROR (Status)) {
          continue;
        }
-@@ -1246,6 +1246,43 @@ STATIC VOID WaitForTransferComplete (VOID)
+@@ -1246,6 +1248,45 @@ STATIC VOID WaitForTransferComplete (VOID)
      }
    }
  }
++#if !defined(SFB_MINIMAL_BUILD) || (SFB_MINIMAL_BUILD == 0)
 +STATIC BOOLEAN
 +ParseSingleDigitSuffix (
 +  IN  CONST CHAR8  *Name,
@@ -4424,11 +4427,12 @@ index 88cafe3..8512935 100644
 +  }
 +  FastbootOkay ("");
 +}
++#endif
 +
  #ifdef ENABLE_UPDATE_PARTITIONS_CMDS
  STATIC EFI_STATUS
  FetchParseHex (IN CONST CHAR8 *Token, OUT UINT64 *Value)
-@@ -1268,16 +1305,73 @@ FetchParseHex (IN CONST CHAR8 *Token, OUT UINT64 *Value)
+@@ -1268,16 +1309,75 @@ FetchParseHex (IN CONST CHAR8 *Token, OUT UINT64 *Value)
    return EFI_SUCCESS;
  }
  
@@ -4439,6 +4443,7 @@ index 88cafe3..8512935 100644
 - * size to the rest of the partition. This is read-only - nothing on the device
 - * is modified. The host upload phase (DATA + payload + OKAY) mirrors the
 - * synchronous send used by CmdGetVarAll.
++#if !defined(SFB_MINIMAL_BUILD) || (SFB_MINIMAL_BUILD == 0)
 +STATIC VOID
 +FastbootSendMemorySlice (
 +  IN CONST UINT8  *Data,
@@ -4497,6 +4502,7 @@ index 88cafe3..8512935 100644
 +
 +  FastbootOkay ("");
 +}
++#endif
 +
 +/* fetch:<target>[:<offset>[:<size>]]
   *
@@ -4511,7 +4517,7 @@ index 88cafe3..8512935 100644
   */
  STATIC VOID
  CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
-@@ -1291,7 +1385,7 @@ CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+@@ -1291,7 +1391,7 @@ CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
    CHAR8 *SizeStr;
    UINT64 ByteOffset = 0;
    UINT64 RequestSize = 0;
@@ -4520,16 +4526,18 @@ index 88cafe3..8512935 100644
    UINT64 BlockSize;
    UINT64 MaxChunk;
    UINT64 CurrentOffset;
-@@ -1301,6 +1395,8 @@ CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+@@ -1301,6 +1401,10 @@ CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
    UINT64 ReadBytes;
    VOID *TxBuffer;
    BOOLEAN SizeGiven = FALSE;
++#if !defined(SFB_MINIMAL_BUILD) || (SFB_MINIMAL_BUILD == 0)
 +  UINT32 TargetLun = 0;
 +  BOOLEAN IsGptOnly = FALSE;
++#endif
  
    /* A flash queued by parallel download may still be running; finish it so the
     * data we read back is consistent, and clear any LUN filter left by flash. */
-@@ -1314,7 +1410,7 @@ CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+@@ -1314,7 +1418,7 @@ CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
    }
    AsciiStrnCpyS (FetchArg, sizeof (FetchArg), arg, AsciiStrLen (arg));
  
@@ -4538,7 +4546,7 @@ index 88cafe3..8512935 100644
     * appends ":0:<partition-size>" when it knows the size. Qualcomm partition
     * names never contain ':', so a left-to-right split is unambiguous. */
    OffsetStr = AsciiStrStr (FetchArg, ":");
-@@ -1343,58 +1439,108 @@ CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+@@ -1343,58 +1447,111 @@ CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
      return;
    }
  
@@ -4547,6 +4555,7 @@ index 88cafe3..8512935 100644
 -   * it and flashes the signature back as "flash sb_challenge.sig". */
 -  if (AsciiStrCmp (FetchArg, "sb_challenge") == 0) {
 -    CONST UINT8 *Nonce;
++#if !defined(SFB_MINIMAL_BUILD) || (SFB_MINIMAL_BUILD == 0)
 +  /* Virtual target 1: live UEFI hardware diagnostics report */
 +  if (AsciiStrCmp (FetchArg, "hwdiag") == 0) {
 +    CHAR8  *Report = NULL;
@@ -4662,7 +4671,9 @@ index 88cafe3..8512935 100644
 +    PartitionSize = IsGptOnly
 +                      ? (SFB_GPT_PRIMARY_SECTORS * BlockSize)
 +                      : GetPartitionSize (BlockIo);
-+  } else {
++  } else
++#endif
++  {
 +    AsciiStrToUnicodeStr (FetchArg, PartitionName);
 +    Status = PartitionGetInfo (PartitionName, &BlockIo, &Handle);
 +    if (Status != EFI_SUCCESS) {
@@ -4682,7 +4693,7 @@ index 88cafe3..8512935 100644
    if (PartitionSize == 0 || BlockSize == 0 || BlockSize > USB_BUFFER_SIZE) {
      FastbootFail ("Invalid partition geometry");
      return;
-@@ -1558,6 +1704,7 @@ ReenumeratePartTable (VOID)
+@@ -1558,6 +1715,7 @@ ReenumeratePartTable (VOID)
    }
  
    Status = gBS->SignalEvent (gBlockIoRefreshEvt);
@@ -4690,7 +4701,7 @@ index 88cafe3..8512935 100644
    if (Status != EFI_SUCCESS) {
      DEBUG ((EFI_D_ERROR, "Error Signalling event for Block Io refresh:%x\n",
              Status));
-@@ -1612,31 +1759,6 @@ CmdFlash (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+@@ -1612,31 +1770,6 @@ CmdFlash (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
    }
    AsciiStrToUnicodeStr (arg, PartitionName);
  
@@ -4722,7 +4733,7 @@ index 88cafe3..8512935 100644
    /* Handle virtual partition avb_custom_key */
  
    /* Find the lun number from input string */
-@@ -1826,11 +1948,6 @@ CmdErase (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+@@ -1826,11 +1959,6 @@ CmdErase (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
  
    WaitForFlashFinished ();
  
@@ -4734,7 +4745,7 @@ index 88cafe3..8512935 100644
    if (AsciiStrLen (arg) >= MAX_GPT_NAME_SIZE) {
      FastbootFail ("Invalid partition name");
      return;
-@@ -1842,7 +1959,9 @@ CmdErase (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+@@ -1842,7 +1970,9 @@ CmdErase (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
                   L"Erasing partition %s\r\n", PartitionName);
    Status = FastbootErasePartition (PartitionName);
    if (EFI_ERROR (Status)) {
@@ -4745,10 +4756,11 @@ index 88cafe3..8512935 100644
      DEBUG ((EFI_D_ERROR, "Couldn't erase image:  %r\n", Status));
    } else {
      FastbootOkay ("");
-@@ -2444,6 +2563,66 @@ CmdGetVar (CONST CHAR8 *Arg, VOID *Data, UINT32 Size)
+@@ -2444,6 +2574,68 @@ CmdGetVar (CONST CHAR8 *Arg, VOID *Data, UINT32 Size)
      }
    }
  
++#if !defined(SFB_MINIMAL_BUILD) || (SFB_MINIMAL_BUILD == 0)
 +  /* Dynamic virtual partition-size / partition-type queries for fetch targets
 +   * (lun0..lun7, gpt0..gpt7, ramoops, hwdiag) and newly added partitions. */
 +  if (AsciiStrnCmp (Arg, "partition-size:", 15) == 0) {
@@ -4808,11 +4820,12 @@ index 88cafe3..8512935 100644
 +      return;
 +    }
 +  }
++#endif
 +
    FastbootFail ("GetVar Variable Not found");
  }
  
-@@ -2521,13 +2700,9 @@ STATIC VOID
+@@ -2521,13 +2713,9 @@ STATIC VOID
  CmdBoot (CONST CHAR8 *Arg, VOID *Data, UINT32 Size)
  {
    boot_img_hdr *hdr = Data;
@@ -4827,15 +4840,17 @@ index 88cafe3..8512935 100644
    /* ============================================
     * 新增：检测并处理 EFI 可执行文件
     * ============================================ */
-@@ -2823,6 +2998,7 @@ FastbootCommandSetup (IN VOID *Base, IN UINT64 Size)
+@@ -2823,6 +3011,9 @@ FastbootCommandSetup (IN VOID *Base, IN UINT64 Size)
        {"reboot", CmdReboot},
        {"exit", CmdExitToMenu},
        {"oem exit", CmdExitToMenu},
++#if !defined(SFB_MINIMAL_BUILD) || (SFB_MINIMAL_BUILD == 0)
 +      {"oem refresh", CmdOemRefresh},
++#endif
        {"getvar:", CmdGetVar},
        {"download:", CmdDownload},
    };
-@@ -2834,19 +3010,6 @@ FastbootCommandSetup (IN VOID *Base, IN UINT64 Size)
+@@ -2834,19 +3025,6 @@ FastbootCommandSetup (IN VOID *Base, IN UINT64 Size)
    FastbootPublishVar ("max-download-size", MaxBufferSizeStr);
    FastbootPublishVar ("max-fetch-size", MaxBufferSizeStr);
  
