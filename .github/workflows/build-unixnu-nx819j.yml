@@ -191,10 +191,11 @@ jobs:
           name: unixnu-nx819j-uefi-${{ inputs.os_profile }}
           path: uefi-pkg
 
-      - name: Install mtools, dtc & llvm on macOS for payload/ADT generation
+      - name: Install mtools, dtc, llvm & lld on macOS for payload/ADT generation
         run: |
-          brew install mtools dtc llvm
+          brew install mtools dtc llvm lld
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
 
       - name: Build XNU kernel.macho & complete EFI/UniXNU ESP payload
         working-directory: UniXNU
