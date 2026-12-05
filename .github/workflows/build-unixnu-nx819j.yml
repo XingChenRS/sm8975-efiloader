@@ -110,7 +110,8 @@ jobs:
             TARGET=RELEASE \
             JOBS="$(nproc)" \
               bash "$OUT_ROOT/tree/scripts/build-darwinboot.sh" 2>&1 | tee ../out-artifacts/build-darwinboot.log
-            find "$OUT_ROOT/tree/Build" -name "DarwinBoot.efi" -exec cp -v {} ../out-artifacts/EFI/UNIXNU/drivers/ \;
+            cp -v "$OUT_ROOT/tree/build/DarwinBoot/RELEASE_CLANGPDB/AARCH64/DarwinBoot.efi" \
+              ../out-artifacts/EFI/UNIXNU/drivers/
           fi
           ls -laR ../out-artifacts/EFI/UNIXNU/
 
