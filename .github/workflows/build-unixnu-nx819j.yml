@@ -243,17 +243,34 @@ jobs:
             exit 1
           fi
 
-          # Assemble drop-in EFI/UniXNU directory ready to copy straight onto efi_esp!
-          cp -rv "$OUT_ROOT/payload/stage/EFI/UniXNU/." ../esp-ready/EFI/UniXNU/
-          if [ -f ../uefi-pkg/EFI/UNIXNU/UniXNU.efi ]; then
-            cp -v ../uefi-pkg/EFI/UNIXNU/UniXNU.efi ../esp-ready/EFI/UniXNU/
+          # Extract the generated FAT payload image so it can be copied straight onto efi_esp!
+          PAYLOAD_IMG="$OUT_ROOT/payload/payload.img"
+          echo "=== PAYLOAD IMAGE CONTENTS ($PAYLOAD_IMG) ==="
+          mdir -i "$PAYLOAD_IMG" -/ :: || true
+          rm -rf ../esp-ready
+          mkdir -p ../esp-ready
+          mcopy -i "$PAYLOAD_IMG" -s -o ::/* ../esp-ready/
+
+          # Ensure UniXNU.efi and UEFI drivers are present where unixnu.toml expects them
+          mkdir -p ../esp-ready/EFI/UniXNU/Payloads
+          if [ -f ../uefi-pkg/EFI/UNIXNU/UniXNU.efi ] && [ ! -f ../esp-ready/EFI/UniXNU/UniXNU.efi ]; then
+            cp -v ../uefi-pkg/EFI/UNIXNU/UniXNU.efi ../esp-ready/EFI/UniXNU/UniXNU.efi
           fi
-          if [ -f ../uefi-pkg/EFI/UNIXNU/drivers/DarwinBoot.efi ]; then
-            cp -v ../uefi-pkg/EFI/UNIXNU/drivers/DarwinBoot.efi ../esp-ready/EFI/UniXNU/Payloads/
-          fi
-          ls -laR ../esp-ready/EFI/UniXNU/
+          for drv in DarwinBoot.efi UniXNUDxe.efi UniXNURamDiskDxe.efi; do
+            if [ -f "../uefi-pkg/EFI/UNIXNU/drivers/$drv" ]; then
+              if [ ! -f "../esp-ready/Payloads/$drv" ] && [ -d ../esp-ready/Payloads ]; then
+                cp -v "../uefi-pkg/EFI/UNIXNU/drivers/$drv" "../esp-ready/Payloads/$drv"
+              fi
+              if [ ! -f "../esp-ready/EFI/UniXNU/Payloads/$drv" ]; then
+                cp -v "../uefi-pkg/EFI/UNIXNU/drivers/$drv" "../esp-ready/EFI/UniXNU/Payloads/$drv"
+              fi
+            fi
+          done
+          # Also copy device-tree hardware.dtb and generated ADT into kernel-out for inspection
+          cp -v "$OUT_ROOT/device-tree/hardware.dtb" ../kernel-out/ 2>/dev/null || true
+          find ../esp-ready -maxdepth 4 -ls
           echo "=== GENERATED unixnu.toml ==="
-          cat ../esp-ready/EFI/UniXNU/unixnu.toml || true
+          find ../esp-ready -iname 'unixnu.toml' -exec sh -c 'echo "--- $1 ---"; cat "$1"' _ {} \;
 
       - name: Upload drop-in EFI/UniXNU ESP bundle
         if: always()
