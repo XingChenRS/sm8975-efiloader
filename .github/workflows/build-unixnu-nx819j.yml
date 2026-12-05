@@ -22,7 +22,7 @@ on:
       build_kernel:
         description: "Build XNU kernel.macho on macOS-26 Xcode runner"
         type: boolean
-        default: false
+        default: true
       ipsw_url:
         description: "Optional Apple IPSW URL override (empty = profile default Apple CDN)"
         type: string
@@ -78,7 +78,7 @@ jobs:
             UniXNU/out/feeds
             UniXNU/out/nx819j
             UniXNU/package/Mu_Basecore/BaseTools/Source/C/bin
-          key: unixnu-linux-${{ inputs.os_profile }}-${{ hashFiles('device-repo/unixnu/nx819j/**') }}
+          key: unixnu-linux-${{ inputs.os_profile }}-${{ hashFiles('device-repo/unixnu/nx819j/board.toml', 'device-repo/unixnu/nx819j/dts/**') }}
           restore-keys: |
             unixnu-linux-${{ inputs.os_profile }}-
             unixnu-linux-
@@ -108,7 +108,6 @@ jobs:
           cp -v "$PKG_OUT/UniXNUDxe.efi" ../out-artifacts/EFI/UNIXNU/drivers/
           cp -v "$PKG_OUT/UniXNURamDiskDxe.efi" ../out-artifacts/EFI/UNIXNU/drivers/
 
-          # Build DarwinBoot.efi using upstream UniXNU scripts/build-darwinboot.sh
           EDK2=$(find "$PWD" "$OUT_ROOT" -maxdepth 8 -type f -name "MdePkg.dec" 2>/dev/null | head -n 1 | xargs -r dirname | xargs -r dirname || true)
           echo "Located EDK2=$EDK2"
           if [ -n "$EDK2" ] && [ -f "$OUT_ROOT/tree/scripts/build-darwinboot.sh" ]; then
@@ -132,9 +131,8 @@ jobs:
           retention-days: 14
 
   unixnu-xnu-kernel:
-    name: Build XNU Kernel (macOS-26 Xcode)
+    name: Build XNU Kernel (macOS-26 Xcode, Parallel)
     if: ${{ inputs.build_kernel }}
-    needs: unixnu-uefi-package
     runs-on: macos-26
     timeout-minutes: 300
     env:
@@ -173,7 +171,7 @@ jobs:
             unixnu-macos26-${{ inputs.os_profile }}-
             unixnu-macos26-
 
-      - name: Locate Xcode 26
+      - name: Locate Xcode 26 & expose Xcode Toolchain llvm-nm
         run: |
           XCODE_APP=""
           if [ -d "/Applications/Xcode_26.6.app" ]; then
@@ -183,27 +181,21 @@ jobs:
           fi
           echo "Selected Xcode: $XCODE_APP"
           echo "DEVELOPER_DIR=$XCODE_APP/Contents/Developer" >> "$GITHUB_ENV"
+          echo "$XCODE_APP/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin" >> "$GITHUB_PATH"
           "$XCODE_APP/Contents/Developer/usr/bin/xcodebuild" -version || true
 
-      - name: Download UniXNU.efi & DarwinBoot.efi from Linux job
-        uses: actions/download-artifact@v4
-        with:
-          name: unixnu-nx819j-uefi-${{ inputs.os_profile }}
-          path: uefi-pkg
-
-      - name: Install mtools, dtc, llvm & lld on macOS for payload/ADT generation
+      - name: Install mtools, dtc & lld on macOS for payload/ADT generation
         run: |
-          brew install mtools dtc llvm lld
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          brew install mtools dtc lld
           echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
 
-      - name: Build XNU kernel.macho & complete EFI/UniXNU ESP payload
+      - name: Build XNU kernel.macho & extract payload
         working-directory: UniXNU
         env:
           UNIXNU_IPSW: ${{ inputs.ipsw_url }}
         run: |
           set -euo pipefail
-          mkdir -p ../kernel-out/logs ../esp-ready/EFI/UniXNU/Payloads
+          mkdir -p ../kernel-out/logs ../payload-stage
           case "${{ inputs.os_profile }}" in
             ios-27.0.1-24A446)    DEFCONFIG="nx819j_ios27_defconfig" ;;
             ipados-27.0.1-24A446) DEFCONFIG="nx819j_ipados27_defconfig" ;;
@@ -231,7 +223,6 @@ jobs:
             ls -lh ../kernel-out/kernel.macho
           fi
 
-          # Generate ADT, patch GOP panic-screen, reseal CoreCrypto POST hash, and emit unixnu.toml
           if ! ./unixnu build payload --os "${{ inputs.os_profile }}" --unique-chip-id "0000047E42E94BE6" 2>&1 | tee ../kernel-out/logs/build-payload.log; then
             for lf in "$OUT_ROOT"/logs/payload*.log; do
               if [ -f "$lf" ]; then
@@ -243,42 +234,18 @@ jobs:
             exit 1
           fi
 
-          # Extract the generated FAT payload image so it can be copied straight onto efi_esp!
           PAYLOAD_IMG="$OUT_ROOT/payload/payload.img"
           echo "=== PAYLOAD IMAGE CONTENTS ($PAYLOAD_IMG) ==="
           mdir -i "$PAYLOAD_IMG" -/ :: || true
-          rm -rf ../esp-ready
-          mkdir -p ../esp-ready
-          mcopy -i "$PAYLOAD_IMG" -s -o ::/* ../esp-ready/
-
-          # Ensure UniXNU.efi and UEFI drivers are present where unixnu.toml expects them
-          mkdir -p ../esp-ready/EFI/UniXNU/Payloads
-          if [ -f ../uefi-pkg/EFI/UNIXNU/UniXNU.efi ] && [ ! -f ../esp-ready/EFI/UniXNU/UniXNU.efi ]; then
-            cp -v ../uefi-pkg/EFI/UNIXNU/UniXNU.efi ../esp-ready/EFI/UniXNU/UniXNU.efi
-          fi
-          for drv in DarwinBoot.efi UniXNUDxe.efi UniXNURamDiskDxe.efi; do
-            if [ -f "../uefi-pkg/EFI/UNIXNU/drivers/$drv" ]; then
-              if [ ! -f "../esp-ready/Payloads/$drv" ] && [ -d ../esp-ready/Payloads ]; then
-                cp -v "../uefi-pkg/EFI/UNIXNU/drivers/$drv" "../esp-ready/Payloads/$drv"
-              fi
-              if [ ! -f "../esp-ready/EFI/UniXNU/Payloads/$drv" ]; then
-                cp -v "../uefi-pkg/EFI/UNIXNU/drivers/$drv" "../esp-ready/EFI/UniXNU/Payloads/$drv"
-              fi
-            fi
-          done
-          # Also copy device-tree hardware.dtb and generated ADT into kernel-out for inspection
+          mcopy -i "$PAYLOAD_IMG" -s -o ::/* ../payload-stage/
           cp -v "$OUT_ROOT/device-tree/hardware.dtb" ../kernel-out/ 2>/dev/null || true
-          find ../esp-ready -maxdepth 4 -ls
-          echo "=== GENERATED unixnu.toml ==="
-          find ../esp-ready -iname 'unixnu.toml' -exec sh -c 'echo "--- $1 ---"; cat "$1"' _ {} \;
 
-      - name: Upload drop-in EFI/UniXNU ESP bundle
-        if: always()
+      - name: Upload extracted XNU payload stage
         uses: actions/upload-artifact@v4
         with:
-          name: unixnu-nx819j-esp-ready-${{ inputs.os_profile }}
-          path: esp-ready/
-          retention-days: 14
+          name: unixnu-nx819j-payload-${{ inputs.os_profile }}
+          path: payload-stage/
+          retention-days: 7
 
       - name: Upload XNU kernel & build logs
         if: always()
@@ -286,4 +253,49 @@ jobs:
         with:
           name: unixnu-nx819j-kernel-${{ inputs.os_profile }}
           path: kernel-out/
+          retention-days: 14
+
+  unixnu-esp-bundle:
+    name: Assemble Drop-in EFI/UniXNU ESP Bundle
+    if: ${{ inputs.build_kernel }}
+    needs: [unixnu-uefi-package, unixnu-xnu-kernel]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download UniXNU UEFI binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: unixnu-nx819j-uefi-${{ inputs.os_profile }}
+          path: uefi-pkg
+
+      - name: Download extracted XNU payload stage
+        uses: actions/download-artifact@v4
+        with:
+          name: unixnu-nx819j-payload-${{ inputs.os_profile }}
+          path: esp-ready
+
+      - name: Merge UEFI loader & drivers into ESP bundle
+        run: |
+          set -euo pipefail
+          mkdir -p esp-ready/EFI/UniXNU/Payloads
+          if [ -f uefi-pkg/EFI/UNIXNU/UniXNU.efi ] && [ ! -f esp-ready/EFI/UniXNU/UniXNU.efi ]; then
+            cp -v uefi-pkg/EFI/UNIXNU/UniXNU.efi esp-ready/EFI/UniXNU/UniXNU.efi
+          fi
+          for drv in DarwinBoot.efi UniXNUDxe.efi UniXNURamDiskDxe.efi; do
+            if [ -f "uefi-pkg/EFI/UNIXNU/drivers/$drv" ]; then
+              if [ ! -f "esp-ready/Payloads/$drv" ] && [ -d esp-ready/Payloads ]; then
+                cp -v "uefi-pkg/EFI/UNIXNU/drivers/$drv" "esp-ready/Payloads/$drv"
+              fi
+              if [ ! -f "esp-ready/EFI/UniXNU/Payloads/$drv" ]; then
+                cp -v "uefi-pkg/EFI/UNIXNU/drivers/$drv" "esp-ready/EFI/UniXNU/Payloads/$drv"
+              fi
+            fi
+          done
+          find esp-ready -maxdepth 4 -ls
+          find esp-ready -iname 'unixnu.toml' -exec sh -c 'echo "--- $1 ---"; cat "$1"' _ {} \;
+
+      - name: Upload drop-in EFI/UniXNU ESP bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-nx819j-esp-ready-${{ inputs.os_profile }}
+          path: esp-ready/
           retention-days: 14

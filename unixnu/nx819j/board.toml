@@ -53,6 +53,8 @@ panic_screen = false
 timeout = 5
 kernel_args = [
   "-v",
+  "-enable_kprintf_spam",
+  "enable_sme=0",
   "debug=0x14e",
   "-no_slto_panic",
   "use_contiguous_hint=0",
