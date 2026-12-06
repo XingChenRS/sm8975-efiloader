@@ -81,6 +81,63 @@ def patch_sheng_ufs_dir(ufs_dir: Path) -> None:
     print(f"[stage2] Patched ShengUfs for SM8975 -> {ufs_dir}")
 
 
+def patch_fileset_layout(layout_py: Path) -> None:
+    """Allow __DATA_CONST to borrow free 16K pages from the tail of __PRELINK_TEXT
+    and map 8-byte __LASTDATA_CONST to exact 4K pages so Stage-2 iPhone17,2 fits cleanly."""
+    if not layout_py.is_file():
+        return
+    txt = layout_py.read_text()
+    marker = "# [nx819j-data-const-headroom]"
+    if marker in txt:
+        return
+    old = """        const = self.roots['__DATA_CONST']
+        self.reserve('__DATA_CONST', const['va'])
+        self.reserve('__LASTDATA_CONST', align(self.end('__DATA_CONST')))"""
+    new = """        const = self.roots['__DATA_CONST']
+        # [nx819j-data-const-headroom]
+        first_kext_const = min(
+            (b for b, e in self.occupied if const['va'] <= b < const['va'] + const['size']),
+            default=const['va'] + const['size'],
+        )
+        dc_used = self.used('__DATA_CONST')
+        ldc_used = self.used('__LASTDATA_CONST')
+        dc_span = align(dc_used, PAGE)
+        ldc_span = max(0x1000, align(ldc_used, 0x1000))
+        if const['va'] + dc_span + ldc_span > first_kext_const:
+            pt = self.roots.get('__PRELINK_TEXT')
+            if pt and pt['va'] + pt['size'] == const['va']:
+                pt_used_end = max(
+                    [pt['va']]
+                    + [e for b, e in self.occupied if pt['va'] <= b < const['va']]
+                    + ([self.end('__TEXT')] if '__TEXT' in self.placements else [])
+                )
+                pt_tail_free = (const['va'] - align(pt_used_end, PAGE))
+                need_shift = align((const['va'] + dc_span + ldc_span) - first_kext_const, PAGE)
+                shift = min(max(0, pt_tail_free), max(0, need_shift))
+                if shift:
+                    pt['size'] -= shift
+                    pt['filesize'] -= shift
+                    const['va'] -= shift
+                    const['fileoff'] -= shift
+                    const['size'] += shift
+                    const['filesize'] += shift
+                    print(f"[fileset_layout] Borrowed {shift:#x} B from __PRELINK_TEXT tail -> __DATA_CONST@{const['va']:#x}", flush=True)
+        self.mapped['__DATA_CONST'] = min(self.segment('__DATA_CONST')['size'], dc_span)
+        self.mapped['__LASTDATA_CONST'] = min(self.segment('__LASTDATA_CONST')['size'], ldc_span)
+        self.reserve('__DATA_CONST', const['va'])
+        self.reserve('__LASTDATA_CONST', align(self.end('__DATA_CONST')))
+        print(
+            f"[fileset_layout] __DATA_CONST={self.placements['__DATA_CONST']:#x}..{self.end('__DATA_CONST'):#x} "
+            f"(used={dc_used:#x}), __LASTDATA_CONST={self.placements['__LASTDATA_CONST']:#x}..{self.end('__LASTDATA_CONST'):#x} "
+            f"(used={ldc_used:#x}), first_kext_const={first_kext_const:#x}",
+            flush=True,
+        )"""
+    if old not in txt:
+        raise RuntimeError(f"Could not locate __DATA_CONST placement block in {layout_py}")
+    layout_py.write_text(txt.replace(old, new, 1))
+    print(f"[stage2] Patched fileset_layout.py headroom -> {layout_py}")
+
+
 class ChunkStream(io.RawIOBase):
     """Stream adapter over userdata.disk_blocks(dmg, size) for VerifiedRoot manifest.make()."""
 
@@ -192,6 +249,13 @@ def main() -> int:
     patch_sheng_ufs_dir(unixnu_root / "drivers/ShengUfs")
     for feed_ufs in (unixnu_root / "out/feeds").glob("ShengUfs-*"):
         patch_sheng_ufs_dir(feed_ufs)
+
+    for flp in (
+        unixnu_root / "kits/XnuPrelink/fileset_layout.py",
+        out_root / "tree/kits/XnuPrelink/fileset_layout.py",
+        *sorted((unixnu_root / "out/feeds").glob("XnuPrelink-*/fileset_layout.py")),
+    ):
+        patch_fileset_layout(flp)
 
     # Keep out_root/tree/kits/* and out_root/tree/scripts/* as symlinks so tree.assemble() can unlink & refresh them!
     for kit_name in ("nx819j", "sheng"):
