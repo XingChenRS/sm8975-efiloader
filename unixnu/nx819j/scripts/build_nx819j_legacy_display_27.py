@@ -522,6 +522,7 @@ extern "C" IOReturn native_legacy_surface_allocate(OSObject *);
 extern "C" uint64_t native_legacy_surface_width(OSObject *),native_legacy_surface_height(OSObject *);
 extern "C" uint64_t native_legacy_surface_stride(OSObject *);
 extern "C" uint32_t native_legacy_surface_format(OSObject *),native_legacy_surface_planes(OSObject *);
+extern "C" void nx819j_stage3_peripherals_start(void);
 extern "C" OSObject *native_legacy_default_surface_create(OSObject *root,uint32_t width,uint32_t height) {
     if(!root || !width || !height || width>16384 || height>16384)return nullptr;
     const uint64_t stride=(uint64_t(width)*4+127)&~uint64_t(127);
@@ -548,7 +549,6 @@ extern "C" OSObject *native_legacy_default_surface_create(OSObject *root,uint32_
           native_legacy_surface_planes(surface)==0;
     printf("nx819j-fb: default surface %p status 0x%x valid %u %ux%u stride %llu bytes %llu\n",
            surface,status,valid,width,height,(unsigned long long)stride,(unsigned long long)bytes);
-    extern "C" void nx819j_stage3_peripherals_start(void);
     nx819j_stage3_peripherals_start();
     if(!valid){surface->release();return nullptr;}
     return surface;
