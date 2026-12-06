@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "board": "nx819j",
+  "soc": "SM8975",
+  "gpu": "Adreno 850v2 (qcom,adreno-gpu-gen8-11-1, chipid=0x44051401)",
+  "notes": "Verified SHA-256 pins extracted bit-for-bit from RedMagic 12 (NX819J) images/super.img:/vendor_a/firmware/. Vendor binaries stay untracked under release/nx819j-gpu-fw/ and are never committed to git.",
+  "firmware": {
+    "files": {
+      "gen81100_gmu.bin": {
+        "source": "vendor_a/firmware/gen81100_gmu.bin",
+        "bytes": 149379,
+        "sha256": "5d4d38a1176dba36ac5d4d2361eee97fd9cbf221ed719660f9cb9e511b31b038",
+        "gmu_core_version": "0x50060020",
+        "gmu_pwr_version": "0x50000039",
+        "gmu_hfi_version": "0x20070001",
+        "blocks": 23
+      },
+      "gen81100_sqe.fw": {
+        "source": "vendor_a/firmware/gen81100_sqe.fw",
+        "bytes": 136468,
+        "sha256": "23da770a16036dee79e6c9aa02fa3f38d0bd8f160541f9daf514f5a7a41f2612"
+      },
+      "gen81100_aqe.fw": {
+        "source": "vendor_a/firmware/gen81100_aqe.fw",
+        "bytes": 54144,
+        "sha256": "68a90f9499b48a92cd4e17844151fb7f997a7936c7d6b44080df2df878118367"
+      },
+      "gen81100_zap.mbn": {
+        "source": "vendor_a/firmware/gen81100_zap.mbn",
+        "bytes": 12104,
+        "sha256": "4ab053a6d988325b0a06efcdcc909bc3259d07d8bc761bf56059404a7cd7b4ba",
+        "reserved_region": "0x9959c000",
+        "reserved_size": "0x4000"
+      }
+    }
+  }
+}
