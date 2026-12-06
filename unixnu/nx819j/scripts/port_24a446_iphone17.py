@@ -360,7 +360,8 @@ def main() -> int:
 
     unixnu_root = args.unixnu_root.resolve()
     out_root = args.out_root.resolve()
-    cached_json = unixnu_root / "out/ipsw/24A446/fileset-24A446-iphone17-symbols.json"
+    bundled_json = Path(__file__).resolve().parents[1] / "fixtures/fileset-24A446-iphone17-symbols.json"
+    cached_json = bundled_json if bundled_json.is_file() else (unixnu_root / "out/ipsw/24A446/fileset-24A446-iphone17-symbols.json")
 
     tree_fix_dir = out_root / "tree/kits/XnuPrelink/fixtures"
     ipad_fix_path = tree_fix_dir / "fileset-24A446-symbols.json"
