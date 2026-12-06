@@ -87,6 +87,9 @@ jobs:
         working-directory: UniXNU
         run: |
           set -euo pipefail
+          if [ ! -d ../device-repo/unixnu/nx819j/drivers/ShengUfs ]; then
+            git clone --depth 1 https://github.com/UniXNU/ShengUfs.git ../device-repo/unixnu/nx819j/drivers/ShengUfs
+          fi
           case "${{ inputs.os_profile }}" in
             ios-27.0.1-24A446)    DEFCONFIG="nx819j_ios27_defconfig" ;;
             ipados-27.0.1-24A446) DEFCONFIG="nx819j_ipados27_defconfig" ;;
@@ -166,6 +169,7 @@ jobs:
             UniXNU/out/feeds
             UniXNU/out/ipsw
             UniXNU/out/nx819j
+            UniXNU/out/nx819j-stage2
           key: unixnu-macos26-${{ inputs.os_profile }}-${{ hashFiles('device-repo/unixnu/nx819j/**') }}
           restore-keys: |
             unixnu-macos26-${{ inputs.os_profile }}-
@@ -184,9 +188,10 @@ jobs:
           echo "$XCODE_APP/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin" >> "$GITHUB_PATH"
           "$XCODE_APP/Contents/Developer/usr/bin/xcodebuild" -version || true
 
-      - name: Install mtools, dtc & lld on macOS for payload/ADT generation
+      - name: Install mtools, dtc, llvm, lld & ipsw on macOS for Stage-2 root/display build
         run: |
-          brew install mtools dtc lld
+          brew install mtools dtc llvm lld blacktop/tap/ipsw
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
 
       - name: Build XNU kernel.macho & extract payload
@@ -195,7 +200,10 @@ jobs:
           UNIXNU_IPSW: ${{ inputs.ipsw_url }}
         run: |
           set -euo pipefail
-          mkdir -p ../kernel-out/logs ../payload-stage
+          mkdir -p ../kernel-out/logs ../payload-stage ../vroot-out
+          if [ ! -d ../device-repo/unixnu/nx819j/drivers/ShengUfs ]; then
+            git clone --depth 1 https://github.com/UniXNU/ShengUfs.git ../device-repo/unixnu/nx819j/drivers/ShengUfs
+          fi
           case "${{ inputs.os_profile }}" in
             ios-27.0.1-24A446)    DEFCONFIG="nx819j_ios27_defconfig" ;;
             ipados-27.0.1-24A446) DEFCONFIG="nx819j_ipados27_defconfig" ;;
@@ -213,6 +221,13 @@ jobs:
               --out-root "$OUT_ROOT" \
               --artifact-copy ../kernel-out/logs/fileset-24A446-iphone17-symbols.json \
               2>&1 | tee ../kernel-out/logs/port-24a446-symbols.log
+            python3 ../device-repo/unixnu/nx819j/scripts/prepare_stage2_macos.py \
+              --unixnu-root "$PWD" \
+              --device-dir ../device-repo/unixnu/nx819j \
+              --out-root "$OUT_ROOT" \
+              --vroot-export ../vroot-out \
+              --os-profile "${{ inputs.os_profile }}" \
+              2>&1 | tee ../kernel-out/logs/prepare-stage2.log
           fi
           if ! ./unixnu build kernel --os "${{ inputs.os_profile }}" 2>&1 | tee ../kernel-out/logs/build-kernel.log; then
             echo "=== TAIL OF INTERNAL BUILD LOGS ==="
@@ -245,7 +260,14 @@ jobs:
             ls -lh ../kernel-out/kernel.macho
           fi
 
-          if ! ./unixnu build payload --os "${{ inputs.os_profile }}" --unique-chip-id "0000047E42E94BE6" 2>&1 | tee ../kernel-out/logs/build-payload.log; then
+          PAYLOAD_EXTRA_ARGS=()
+          if [ -f "$OUT_ROOT/data-skip-setup.dbr" ]; then
+            PAYLOAD_EXTRA_ARGS+=(--data-ramdisk "$OUT_ROOT/data-skip-setup.dbr")
+          fi
+          if [ -f "$OUT_ROOT/owner-trust.bundle" ]; then
+            PAYLOAD_EXTRA_ARGS+=(--owner-trust-cache "$OUT_ROOT/owner-trust.bundle")
+          fi
+          if ! ./unixnu build payload --os "${{ inputs.os_profile }}" --unique-chip-id "0000047E42E94BE6" "${PAYLOAD_EXTRA_ARGS[@]}" 2>&1 | tee ../kernel-out/logs/build-payload.log; then
             for lf in "$OUT_ROOT"/logs/payload*.log; do
               if [ -f "$lf" ]; then
                 echo "----- $lf (last 60 lines) -----"
@@ -268,6 +290,14 @@ jobs:
           name: unixnu-nx819j-payload-${{ inputs.os_profile }}
           path: payload-stage/
           retention-days: 7
+
+      - name: Upload Stage-2 VerifiedRoot hashes & policy headers
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-nx819j-vroot-${{ inputs.os_profile }}
+          path: vroot-out/
+          retention-days: 14
 
       - name: Upload XNU kernel & build logs
         if: always()

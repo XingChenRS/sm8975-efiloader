@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+"""Build NX819J (SM8975) NativeLegacyDisplay + NativeGOPPresenter + AppleKeyStoreState
+against the iPhone17,2 (24A446, fa07057b...) IOMobileFramebufferLegacy & IOSurface ABI.
+
+Reads the verified class metadata from ios-27.0.1-24A446/abi/original-classes.json,
+extracts all 379 authenticated vtable slots & PAC diversities directly from the
+decompressed iPhone17,2 kernelcache, pairs the two remaining IOSurface factory/alloc
+helpers from iPad17,3 24A446 by instruction shape, and emits:
+  build/native-legacy-display/libNativeLegacyDisplay.late.a
+without pulling in unrelated Xiaomi Pad keyboard/Wi-Fi/Iris board objects.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+import hashlib
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "kits/XnuPrelink"))
+
+from kernel_target import TRIPLE
+from kc_image import Image
+from fileset_match import Side
+
+
+def run(cmd: list, **kw):
+    return subprocess.check_output([str(x) for x in cmd], timeout=300, **kw)
+
+
+def require(cond, msg: str) -> None:
+    if not cond:
+        raise SystemExit(f"[nx819j-legacy-display] ERROR: {msg}")
+
+
+def discriminator(name: str) -> int:
+    mask = (1 << 64) - 1
+    rotl = lambda x, b: ((x << b) | (x >> (64 - b))) & mask
+    key = bytes([0xB5, 0xD4, 0xC9, 0xEB, 0x79, 0x10, 0x4A, 0x79, 0x6F, 0xEC, 0x8B, 0x1B, 0x42, 0x87, 0x81, 0xD4])
+    k0, k1 = struct.unpack("<2Q", key)
+    v = [0x736F6D6570736575 ^ k0, 0x646F72616E646F6D ^ k1, 0x6C7967656E657261 ^ k0, 0x7465646279746573 ^ k1]
+
+    def rounds(n):
+        for _ in range(n):
+            v[0] = (v[0] + v[1]) & mask; v[1] = rotl(v[1], 13) ^ v[0]; v[0] = rotl(v[0], 32)
+            v[2] = (v[2] + v[3]) & mask; v[3] = rotl(v[3], 16) ^ v[2]
+            v[0] = (v[0] + v[3]) & mask; v[3] = rotl(v[3], 21) ^ v[0]
+            v[2] = (v[2] + v[1]) & mask; v[1] = rotl(v[1], 17) ^ v[2]; v[2] = rotl(v[2], 32)
+
+    data = name.encode()
+    full = len(data) & ~7
+    for i in range(0, full, 8):
+        m = struct.unpack_from("<Q", data, i)[0]
+        v[3] ^= m; rounds(2); v[0] ^= m
+    b = (len(data) << 56) & mask
+    for i, c in enumerate(data[full:]):
+        b |= c << (8 * i)
+    v[3] ^= b; rounds(2); v[0] ^= b; v[2] ^= 0xFF; rounds(4)
+    return (v[0] ^ v[1] ^ v[2] ^ v[3]) % 0xFFFF + 1
+
+
+def macho_sections(raw: bytes) -> dict:
+    magic, cpu, _, _, count = struct.unpack_from("<5I", raw)
+    require(magic == 0xFEEDFACF and cpu == 0x100000C, "Expected arm64e Mach-O object")
+    commands, segments, offset = [], [], 32
+    for _ in range(count):
+        command, size = struct.unpack_from("<2I", raw, offset)
+        commands.append((command, offset, size))
+        if command == 0x19:
+            nsects = struct.unpack_from("<I", raw, offset + 64)[0]
+            sections = []
+            for i in range(nsects):
+                at = offset + 72 + 80 * i
+                va, length, fileoff = struct.unpack_from("<QQI", raw, at + 32)
+                sections.append({
+                    "name": raw[at : at + 16].rstrip(b"\0").decode(),
+                    "va": va,
+                    "size": length,
+                    "fileoff": fileoff,
+                    "command_offset": at,
+                })
+            segments.append({"sections": sections})
+        offset += size
+    return {"commands": commands, "segments": segments}
+
+
+def main() -> int:
+    out_dir = ROOT / "build/native-legacy-display"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    device_dir = Path(os.environ.get("UNIXNU_DEVICE") or (ROOT / "kits/nx819j").resolve().parent)
+    unixnu_checkout = ROOT.parents[3]  # UniXNU/out/nx819j/<os>/<cfg>/tree -> UniXNU
+
+    orig_cls_path = device_dir / "profiles/os/ios-27.0.1-24A446/abi/original-classes.json"
+    ipad_tmpl_path = Path(__file__).resolve().with_name("legacy-display-24A446-ipad.json")
+    require(orig_cls_path.is_file(), f"Missing {orig_cls_path}")
+    require(ipad_tmpl_path.is_file(), f"Missing {ipad_tmpl_path}")
+
+    orig_cls = json.loads(orig_cls_path.read_text())
+    ipad_abi = json.loads(ipad_tmpl_path.read_text())
+
+    iphone_kc_path = unixnu_checkout / "out/ipsw/24A446/kernelcache.decompressed"
+    ipad_kc_path = unixnu_checkout / "out/ipsw/24A446-ipad17/kernelcache.decompressed"
+    require(iphone_kc_path.is_file(), f"Missing {iphone_kc_path}")
+    require(ipad_kc_path.is_file(), f"Missing {ipad_kc_path}")
+
+    phn_raw = iphone_kc_path.read_bytes()
+    pad_raw = ipad_kc_path.read_bytes()
+    require(hashlib.sha256(phn_raw).hexdigest() == orig_cls["kernelcache_sha256"], "iPhone17,2 kernelcache sha256 mismatch")
+
+    phn_cache = Image(phn_raw)
+    pad_cache = Image(pad_raw)
+    phn_fix = phn_cache.fixups()
+
+    fb_cls = orig_cls["classes"]["IOMobileFramebufferLegacy"]
+    swap_cls = orig_cls["classes"]["IOMFBSwapIORequest"]["field"]
+    surf_cls = orig_cls["classes"]["IOSurface"]["function"]
+
+    vt_sym_va = int(fb_cls["vtable"], 16)
+    slot_count = int(fb_cls["slots"])
+    base_slots = int(fb_cls["base_slots"])
+    require(slot_count == len(ipad_abi["slots"]), "IOMobileFramebufferLegacy slot count mismatch")
+
+    # Extract all 379 (target_va, diversity) entries from iPhone17,2 vtable (+16 past offset/typeinfo)
+    slots: list[tuple[int, int]] = []
+    for i in range(slot_count):
+        site = vt_sym_va + 16 + 8 * i
+        fix = phn_fix.get(site)
+        require(fix is not None, f"Missing chained fixup at IOMobileFramebufferLegacy vtable slot {i} ({site:#x})")
+        target_va, auth, _key, div, _addr_div = fix
+        require(auth and div == int(ipad_abi["slots"][i][1], 16),
+                f"Slot {i} diversity mismatch: iPhone={div:#x} vs iPad={ipad_abi['slots'][i][1]}")
+        slots.append((target_va, div))
+
+    # Pair _native_legacy_surface_create and _native_legacy_surface_allocate inside com.apple.iokit.IOSurface!
+    iosurf_pad = Image(pad_raw, pad_cache.entries["com.apple.iokit.IOSurface"][1])
+    iosurf_phn = Image(phn_raw, phn_cache.entries["com.apple.iokit.IOSurface"][1])
+    side_sp = Side(iosurf_pad, {}, iosurf_pad.mapped())
+    side_sh = Side(iosurf_phn, {}, iosurf_phn.mapped())
+    sh_by_sig = defaultdict(list)
+    for st in side_sh.starts:
+        if st in side_sh.functions:
+            sh_by_sig[(side_sh.checked_functions[st]["digest"], side_sh.functions[st]["length"])].append(st)
+
+    def map_iosurf_fn(ipad_va_hex: str) -> int:
+        pva = int(ipad_va_hex, 16)
+        require(pva in side_sp.functions, f"iPad IOSurface fn {ipad_va_hex} not in starts")
+        sig = (side_sp.checked_functions[pva]["digest"], side_sp.functions[pva]["length"])
+        cands = sh_by_sig.get(sig, [])
+        require(len(cands) == 1, f"Expected unique IOSurface match for {ipad_va_hex}, got {len(cands)}")
+        return cands[0]
+
+    surf_create_va = map_iosurf_fn(ipad_abi["bindings"]["_native_legacy_surface_create"])
+    surf_alloc_va = map_iosurf_fn(ipad_abi["bindings"]["_native_legacy_surface_allocate"])
+
+    # Verify IOMobileGraphicsFamily __TEXT_EXEC range in iPhone17,2
+    iomgf_phn = Image(phn_raw, phn_cache.entries["com.apple.iokit.IOMobileGraphicsFamily"][1])
+    fam_seg = next(s for s in iomgf_phn.segments if s["name"] == "__TEXT_EXEC")
+    family_range = range(fam_seg["va"], fam_seg["va"] + fam_seg["size"])
+
+    # Collection slide from ios-27.0.1-24A446/profile.toml (-0x1000000)
+    slide = -0x1000000
+    mask64 = (1 << 64) - 1
+    slid = lambda va: (va + slide) & mask64
+
+    D = {
+        "current": int(fb_cls["field"]["current_swap"], 16),
+        "head": int(fb_cls["field"]["pending_head"], 16),
+        "tail": int(fb_cls["field"]["pending_tail"], 16),
+        "vsync_clients": int(fb_cls["field"]["vsync_clients"], 16),
+        "width": int(fb_cls["field"]["display_width"], 16),
+        "height": int(fb_cls["field"]["display_height"], 16),
+        "default_surface": ipad_abi["display"]["default_surface"],
+        "surface_root": ipad_abi["display"]["surface_root"],
+    }
+    R = {
+        "rect0": int(swap_cls["source_rects"], 16),
+        "rect1": int(swap_cls["destination_rects"], 16),
+        "masks": int(swap_cls["layers_updated"], 16),
+        "options": int(swap_cls["options"], 16),
+        "dims": int(swap_cls["destination_width"], 16),
+        "surfaces": int(swap_cls["surfaces"], 16),
+        "next": int(swap_cls["queue_next"], 16),
+        "prev": int(swap_cls["queue_previous"], 16),
+    }
+
+    prototypes = {
+        "isMainDisplay": "bool isMainDisplay()",
+        "getDotPitch": "IOReturn getDotPitch(uint32_t *)",
+        "supportedFrameInfo": "IOReturn supportedFrameInfo(uint32_t,uint32_t *,char *,uint32_t *)=0",
+        "getDisplayDimensions": "void getDisplayDimensions(uint32_t *,uint32_t *)",
+        "startHardware": "bool startHardware()",
+        "kickSwapQueue": "void kickSwapQueue()",
+        "completeCurrentSwap": "void completeCurrentSwap()",
+        "validateSwap": "bool validateSwap(const OriginalLegacySwapRequest *)",
+        "getRefreshAttributes": "bool getRefreshAttributes(uint64_t *,bool)",
+        "collectCompletionReports": "IOReturn collectCompletionReports(uint32_t,void *,uint32_t *,uint32_t)=0",
+        "applyStateRequest": "int applyStateRequest(OriginalLegacyStateRequest *,bool)",
+        "cancelSwapsAfterTimeout": "bool cancelSwapsAfterTimeout()",
+        "create_default_fb_surface": "void create_default_fb_surface()",
+    }
+    by_slot = {slot: name for name, slot in ipad_abi["methods"].items()}
+    pure_target = int(fb_cls["pure_virtual"], 16)
+    pure = {i for i, (t, _) in enumerate(slots) if t == pure_target}
+
+    renames = []
+    for base_name, (m_name, suffix) in ipad_abi["names"].items():
+        mangled = f"_ZN25IOMobileFramebufferLegacy{len(m_name)}{m_name}{suffix}"
+        slot = ipad_abi["methods"].get(base_name) or int(base_name[len("opaque") :])
+        require(discriminator(mangled) == slots[slot][1], f"Discriminator mismatch at slot {slot}")
+        renames.append(f"#define {base_name} {m_name}\n")
+
+    leaves = " ".join(f"LEAF({i})" for i in ipad_abi["leaves"])
+    inst_size = fb_cls["size"]
+    header = f"""// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Generated for iPhone17,2 (24A446) IOMobileFramebufferLegacy
+#pragma once
+#include <IOKit/IOService.h>
+#include <libkern/libkern.h>
+extern "C" OSObject *native_legacy_default_surface_create(OSObject *,uint32_t,uint32_t);
+struct OriginalLegacySwapRequest;
+struct OriginalLegacyStateRequest {{uint32_t skipRequested,requested,skipPowered,powered;uint8_t changed;uint8_t pad[11];}};
+static constexpr unsigned kLegacyVsyncClients={D['vsync_clients']};
+static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},kRequestMasks={R['masks']},kRequestOptions={R['options']},kRequestDims={R['dims']},kRequestSurfaces={R['surfaces']},kRequestNext={R['next']};
+#define NATIVE_LEGACY_LEAVES(LEAF) {leaves}
+#define NATIVE_LEGACY_DEFAULT_SURFACE 1
+#define NATIVE_LEGACY_CANCEL_SWAPS 1
+static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
+{''.join(renames)}class IOMobileFramebufferLegacy : public IOService {{
+ OSDeclareAbstractStructors(IOMobileFramebufferLegacy)
+ unsigned char originalPrivate[{inst_size}-sizeof(IOService)];
+public:
+ bool installDefaultSurface(uint32_t width,uint32_t height) {{
+  auto self=reinterpret_cast<unsigned char *>(this);
+  OSObject *root=nullptr,*surface=nullptr;
+  memcpy(&surface,self+kLegacyDefaultSurface,sizeof(surface));
+  if(surface)return true;
+  memcpy(&root,self+{D['surface_root']},sizeof(root));
+  if(!root)return false;
+  surface=native_legacy_default_surface_create(root,width,height);
+  if(!surface)return false;
+  memcpy(self+kLegacyDefaultSurface,&surface,sizeof(surface));
+  return true;
+ }}
+ void installBootDimensions(uint32_t width,uint32_t height) {{
+  memcpy(reinterpret_cast<unsigned char *>(this)+{D['width']},&width,4);
+  memcpy(reinterpret_cast<unsigned char *>(this)+{D['height']},&height,4);
+ }}
+ const OriginalLegacySwapRequest *pendingSwapRequest() const {{
+  const OriginalLegacySwapRequest *request=nullptr;
+  memcpy(&request,reinterpret_cast<const unsigned char *>(this)+{D['head']},sizeof(request));return request;
+ }}
+ const OriginalLegacySwapRequest *queuedAfter(const OriginalLegacySwapRequest *request) const {{
+  if(!request)return nullptr;
+  const OriginalLegacySwapRequest *next=nullptr;
+  memcpy(&next,reinterpret_cast<const unsigned char *>(request)+kRequestNext,sizeof(next));return next;
+ }}
+ bool activateOnlyPendingSwap(const OriginalLegacySwapRequest *request) {{
+  auto self=reinterpret_cast<unsigned char *>(this);
+  auto bytes=reinterpret_cast<const unsigned char *>(request);
+  const void *current=nullptr,*head=nullptr,*tail=nullptr,*next=nullptr,*previous=nullptr;
+  memcpy(&current,self+{D['current']},8);memcpy(&head,self+{D['head']},8);memcpy(&tail,self+{D['tail']},8);
+  if(!request || current || head!=request)return false;
+  memcpy(&next,bytes+{R['next']},8);memcpy(&previous,bytes+{R['prev']},8);
+  if(previous!=self+{D['head']})return false;
+  if(next) {{
+   const void *link=self+{D['head']};
+   memcpy(const_cast<unsigned char *>(reinterpret_cast<const unsigned char *>(next))+{R['prev']},&link,8);
+  }} else if(tail!=bytes+{R['next']})return false;
+  memcpy(self+{D['current']},&request,8);
+  if(next) {{memcpy(self+{D['head']},&next,8);}}
+  else {{const void *empty=nullptr,*emptyTail=self+{D['head']};memcpy(self+{D['head']},&empty,8);memcpy(self+{D['tail']},&emptyTail,8);}}
+  return true;
+ }}
+ void free() override;
+ bool init(OSDictionary *properties=nullptr) override;
+ IOReturn setProperties(OSObject *) override;
+ void systemWillShutdown(IOOptionBits) override;
+ IOService *probe(IOService *,SInt32 *) override;
+ bool start(IOService *) override;
+ void stop(IOService *) override;
+ IOWorkLoop *getWorkLoop() const override;
+ IOReturn newUserClient(task_t,void *,UInt32,IOUserClient **) override;
+ IOReturn setPowerState(unsigned long,IOService *) override;
+"""
+    for i in range(base_slots, len(slots)):
+        if i in by_slot:
+            header += f" virtual {prototypes[by_slot[i]]};\n"
+        elif i in pure:
+            header += f" virtual __attribute__((noreturn)) void opaque{i}()=0;\n"
+        else:
+            header += f' virtual __attribute__((deprecated("Unclassified ABI"))) void opaque{i}();\n'
+    header += f"}};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)=={inst_size},\"Actual original instance extent\");\n"
+    (out_dir / "OriginalLegacyFramebufferABI.h").write_text(header)
+
+    print(run(["python3", ROOT / "scripts/build-arm-driver.py", "NativeLegacyDisplay"], text=True), end="")
+
+    obj = out_dir / "NativeLegacyDisplay.o"
+    raw = obj.read_bytes()
+    img = macho_sections(raw)
+    st = next(p for c, p, _ in img["commands"] if c == 2)
+    sy, count, strings, _ = struct.unpack_from("<4I", raw, st + 8)
+    symbols = []
+    for i in range(count):
+        ix, kind, _sect, _, va = struct.unpack_from("<IBBHQ", raw, sy + i * 16)
+        symbols.append((raw[strings + ix : raw.index(b"\0", strings + ix)].decode(), va, kind))
+    vt_off = next(va for name, va, _ in symbols if name == "__ZTV19NativeLegacyDisplay")
+    entries = {}
+    for seg in img["segments"]:
+        for sec in seg["sections"]:
+            if sec["va"] <= vt_off < sec["va"] + sec["size"]:
+                ro, rc = struct.unpack_from("<2I", raw, sec["command_offset"] + 56)
+                for i in range(rc):
+                    offset, bits = struct.unpack_from("<2I", raw, ro + i * 8)
+                    if (bits >> 27) & 1 and ((bits >> 25) & 3) == 3 and (bits >> 28) == 11:
+                        word = struct.unpack_from("<Q", raw, sec["fileoff"] + offset)[0]
+                        entries[sec["va"] + offset] = (symbols[bits & 0xFFFFFF][0], word)
+
+    compiled = [entries.get(vt_off + 16 + i * 8) for i in range(len(slots))]
+    require(all(compiled), f"Expected all {len(slots)} vtable entries")
+
+    bindings = {
+        "__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass": slid(int(fb_cls["constructor"], 16)),
+        "__ZN25IOMobileFramebufferLegacyD2Ev": slid(int(fb_cls["destructor"], 16)),
+        "__ZN25IOMobileFramebufferLegacy10gMetaClassE": slid(int(fb_cls["meta_class"], 16)),
+        "__ZTV25IOMobileFramebufferLegacy": slid(vt_sym_va),
+        "_native_legacy_surface_descriptor": slid(int(surf_cls["descriptor"], 16)),
+        "_native_legacy_surface_width": slid(int(surf_cls["width"], 16)),
+        "_native_legacy_surface_height": slid(int(surf_cls["height"], 16)),
+        "_native_legacy_surface_stride": slid(int(surf_cls["stride"], 16)),
+        "_native_legacy_surface_format": slid(int(surf_cls["format"], 16)),
+        "_native_legacy_surface_planes": slid(int(surf_cls["planes"], 16)),
+        "_native_legacy_vsync_notify": slid(int(fb_cls["function"]["vsync_notify"], 16)),
+        "_native_legacy_set_refresh_properties": slid(int(fb_cls["function"]["set_refresh_properties"], 16)),
+        "_native_legacy_surface_create": slid(surf_create_va),
+        "_native_legacy_surface_allocate": slid(surf_alloc_va),
+    }
+
+    for i, (name, word) in enumerate(compiled):
+        require((word >> 63) and ((word >> 48) & 1) and ((word >> 32) & 0xFFFF) == slots[i][1],
+                f"Slot {i} ({name}) diversity mismatch")
+        if name.startswith(("__ZN19NativeLegacyDisplay", "__ZNK19NativeLegacyDisplay")):
+            continue
+        elif "25IOMobileFramebufferLegacy" in name:
+            require(i not in pure, f"Unresolved pure slot {i}")
+            bindings[name] = slid(slots[i][0])
+        else:
+            require(i < base_slots and slots[i][0] not in family_range, f"Unexpected inherited slot {i} ({name})")
+
+    data_syms = {"__ZN25IOMobileFramebufferLegacy10gMetaClassE", "__ZTV25IOMobileFramebufferLegacy"}
+    text_s, addr_s = ".text\n.p2align 2\n", ""
+    for name, va in sorted(bindings.items()):
+        if name in data_syms:
+            addr_s += f".globl {name}\n.set {name}, {va:#x}\n"
+        else:
+            addr_s += f".globl {name}.original\n.set {name}.original, {va:#x}\n"
+            text_s += f".globl {name}\n{name}:\n bti c\n b {name}.original\n"
+    (out_dir / "original-bindings.S").write_text(text_s)
+    (out_dir / "original-addresses.S").write_text(addr_s)
+
+    sdk = run(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
+    run(["xcrun", "clang", "-target", TRIPLE, "-isysroot", sdk, "-c", out_dir / "original-bindings.S", "-o", out_dir / "original-bindings.o"])
+    run(["xcrun", "clang", "-target", TRIPLE, "-isysroot", sdk, "-c", out_dir / "original-addresses.S", "-o", out_dir / "original-addresses.o"])
+
+    objcopy = shutil.which("llvm-objcopy") or str(Path(run(["brew", "--prefix", "llvm"], text=True).strip()) / "bin/llvm-objcopy")
+    late = out_dir / "NativeLegacyDisplay.late.o"
+    run([objcopy, "--remove-section=__DATA,__mod_init_func", "--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp", obj, late])
+
+    r = json.loads((ROOT / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json").read_text().strip().rstrip(","))
+
+    def compile_cpp(src: Path, dst: Path, extra=()):
+        cmd, args, idx = [], r["arguments"], 0
+        while idx < len(args):
+            val = args[idx]
+            if val == r["file"]:
+                cmd.append(str(src))
+            elif val == "-o":
+                cmd += ["-o", str(dst)]
+                idx += 1
+            elif val in ("-MF", "-MT", "-MJ"):
+                idx += 1
+            elif val == "-Xclang" and args[idx + 1].startswith("-W"):
+                idx += 1
+            elif not val.startswith("-W"):
+                cmd.append(val)
+            idx += 1
+        cmd += [
+            "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-unnecessary-virtual-specifier",
+            "-Wno-c99-designator", "-Wno-reorder-init-list", "-Wno-deprecated-enum-enum-conversion",
+            "-I", str(ROOT / ".cache/xnu-work/osfmk"), *extra,
+        ]
+        run(cmd, cwd=r["directory"])
+
+    probe_src = ROOT / "kits/nx819j/LegacyDisplayProbe.cpp"
+    compile_cpp(probe_src, out_dir / "LegacyDisplayProbe.o")
+
+    # Support + clean no-op stubs for board peripherals not yet linked in Stage 2 (Adreno/Touch/Audio/WiFi/BT)
+    support = out_dir / "LegacyDisplaySupport27.cpp"
+    support.write_text("""// SPDX-License-Identifier: BSD-2-Clause-Patent
+#include <IOKit/IOMemoryDescriptor.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
+extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
+extern "C" OSObject *native_legacy_surface_create(OSObject *,void *,OSDictionary *);
+extern "C" IOReturn native_legacy_surface_allocate(OSObject *);
+extern "C" uint64_t native_legacy_surface_width(OSObject *),native_legacy_surface_height(OSObject *);
+extern "C" uint64_t native_legacy_surface_stride(OSObject *);
+extern "C" uint32_t native_legacy_surface_format(OSObject *),native_legacy_surface_planes(OSObject *);
+extern "C" OSObject *native_legacy_default_surface_create(OSObject *root,uint32_t width,uint32_t height) {
+    if(!root || !width || !height || width>16384 || height>16384)return nullptr;
+    const uint64_t stride=(uint64_t(width)*4+127)&~uint64_t(127);
+    const uint64_t bytes=(stride*height+4095)&~uint64_t(4095);
+    OSDictionary *properties=OSDictionary::withCapacity(6);
+    if(!properties)return nullptr;
+    const char *keys[]={"IOSurfaceWidth","IOSurfaceHeight","IOSurfaceBytesPerRow",
+                        "IOSurfaceBytesPerElement","IOSurfacePixelFormat","IOSurfaceAllocSize"};
+    const uint64_t values[]={width,height,stride,4,0x42475241,bytes};
+    bool valid=true;
+    for(unsigned i=0;i<6 && valid;++i) {
+        OSNumber *number=OSNumber::withNumber(values[i],64);
+        valid=number && properties->setObject(keys[i],number);
+        if(number)number->release();
+    }
+    OSObject *surface=valid?native_legacy_surface_create(root,nullptr,properties):nullptr;
+    properties->release();
+    if(!surface){printf("nx819j-fb: default surface factory failed\n");return nullptr;}
+    IOReturn status=native_legacy_surface_allocate(surface);
+    IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
+    valid=status==kIOReturnSuccess && memory && memory->getLength()>=bytes &&
+          native_legacy_surface_width(surface)==width && native_legacy_surface_height(surface)==height &&
+          native_legacy_surface_stride(surface)==stride && native_legacy_surface_format(surface)==0x42475241 &&
+          native_legacy_surface_planes(surface)==0;
+    printf("nx819j-fb: default surface %p status 0x%x valid %u %ux%u stride %llu bytes %llu\n",
+           surface,status,valid,width,height,stride,bytes);
+    if(!valid){surface->release();return nullptr;}
+    return surface;
+}
+extern "C" uint64_t native_legacy_surface_allocation(OSObject *surface) {
+    IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);return memory?memory->getLength():0;
+}
+extern "C" {
+char boot_progress_ext[8][48];
+int boot_progress_prepare_scanout(void) { return 1; }
+void boot_progress_cancel_scanout(void) {}
+void boot_progress_stage(const char *) {}
+int boot_progress_pulse_anchor(uintptr_t, uint64_t, unsigned, unsigned, unsigned) { return 0; }
+// Weak Stage-3 peripheral probe stubs so LegacyDisplayProbe links cleanly in Stage 2!
+__attribute__((weak)) void sheng_cpufreq_probe(void) {}
+__attribute__((weak)) void sheng_thermal_probe(void) {}
+__attribute__((weak)) void sheng_board_clock_probe(void) {}
+__attribute__((weak)) void sheng_gpu_power_probe(void) {}
+__attribute__((weak)) void sheng_wifi_probe(void) {}
+__attribute__((weak)) void sheng_bluetooth_probe(void) {}
+__attribute__((weak)) void sheng_usb_probe(void) {}
+__attribute__((weak)) void sheng_ethernet_probe(void) {}
+__attribute__((weak)) void sheng_adsp_probe(void) {}
+__attribute__((weak)) void sheng_battery_probe(void) {}
+__attribute__((weak)) void sheng_audio_probe(void) {}
+__attribute__((weak)) void sheng_buttons_probe(void) {}
+__attribute__((weak)) void sheng_backlight_probe(void) {}
+__attribute__((weak)) void sheng_keyboard_probe(void) {}
+__attribute__((weak)) void sheng_sleep_probe(void) {}
+__attribute__((weak)) void sheng_dpu_probe(void) {}
+__attribute__((weak)) void native_hid_input_probe(void) {}
+__attribute__((weak)) void native_iogpu_load_probe(void) {}
+}
+""")
+    compile_cpp(support, out_dir / "LegacyDisplaySupport27.o")
+
+    ks_src = ROOT / "kits/nx819j/KeyStoreProbe.cpp"
+    compile_cpp(ks_src, out_dir / "KeyStoreProbe.o")
+
+    print(run(["python3", ROOT / "scripts/build-arm-driver.py", "NativeKeyStoreEvents"], text=True), end="")
+    keyevents = ROOT / "build/apple-key-store-state"
+    keyevents_late = keyevents / "NativeKeyStoreEvents.late.o"
+    run([objcopy, "--remove-section=__DATA,__mod_init_func", "--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp",
+         keyevents / "NativeKeyStoreEvents.o", keyevents_late])
+
+    print(run(["python3", ROOT / "scripts/build-arm-driver.py", "NativeGOPPresenter"], text=True), end="")
+    gop = ROOT / "build/native-gop-presenter"
+    gop_late = gop / "NativeGOPPresenter.late.o"
+    run([objcopy, "--remove-section=__DATA,__mod_init_func", "--globalize-symbol=__GLOBAL__sub_I_NativeGOPPresenter.cpp",
+         gop / "NativeGOPPresenter.o", gop_late])
+
+    archive = out_dir / "libNativeLegacyDisplay.late.a"
+    archive.unlink(missing_ok=True)
+    run([
+        "xcrun", "ar", "rcs", archive,
+        late,
+        out_dir / "original-bindings.o",
+        out_dir / "original-addresses.o",
+        out_dir / "LegacyDisplayProbe.o",
+        out_dir / "LegacyDisplaySupport27.o",
+        gop_late,
+        out_dir / "KeyStoreProbe.o",
+        keyevents_late,
+    ])
+    print(f"[nx819j-legacy-display] Built {archive} ({archive.stat().st_size} B, {len(bindings)} original bindings)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,5 +1,5 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index f345e5f..c31eead 100644
+index f345e5f..f631cc0 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -4332,6 +4332,42 @@ spawn_posix_cred_adopt(proc_t p,
@@ -59,6 +59,20 @@ index f345e5f..c31eead 100644
  				goto bad;
  			}
  
+@@ -9136,6 +9177,13 @@ load_init_program(proc_t p)
+ 	if (policy_error) panic("sheng watchdog launch policy failed: %d", policy_error);
+ 	boot_progress_stage("temporary watchdog launch policy ready");
+ #endif
++#if (!defined(XNU_BOOT_PROGRESS) || !XNU_BOOT_PROGRESS) && defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
++	extern int sheng_boot_watchdog_policy(void *, uint64_t) __attribute__((weak_import));
++	if (&sheng_boot_watchdog_policy != NULL) {
++		int policy_error = sheng_boot_watchdog_policy(p, (uint64_t)scratch_addr);
++		if (policy_error) panic("nx819j watchdog launch policy failed: %d", policy_error);
++	}
++#endif
+ #endif
+ #if CONFIG_MEMORYSTATUS
+ 	(void) memorystatus_init_at_boot_snapshot();
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 index b1ac3ad..3035579 100644
 --- a/bsd/kern/kern_exit.c

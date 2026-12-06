@@ -1,33 +1,28 @@
-// SPDX-License-Identifier: BSD-3-Clause
-/*
- * UniXNU Format-2 Device Tree for RedMagic 12 (NX819J, Qualcomm SM8975 / Hawi)
- *
- * Every hardware address and parameter below is live-verified on NX819J via
- * BootMenu.efi `hwdiag.txt` and live Linux 7.4 boot log (`linux_ramoops.bin`):
- *   - CurrentEL        : EL1 (Gunyah EL2 hypervisor @ 0x80000000)
- *   - Page Granules    : ID_AA64MMFR0_EL1 = 0x2100122200101024 (4K + 16K + 64K)
- *   - QARMA3 PAC       : ID_AA64ISAR2_EL1 = 0x0010000011005110 (APA3=5, GPA3=1)
- *   - GICv3.1          : Dist 0x17000000 (0x10000), Redist 0x17080000 (0x200000),
- *                        live-verified redistributor stride = 0x20000 (8 CPUs)
- *   - Arch Timer       : 19.2 MHz (CNTFRQ_EL0 = 19200000), mem 0x17810000
- *   - TLMM (real base) : 0x0f100000 (size 0x102000, 227 GPIOs, ESPI 272)
- *   - UEFI GOP FB      : 0xF8C7A000 (size 0xC78000, 1216x2688, Stride 4864, BGRA8888)
- *   - Panic/Ramoops    : 0xD7D00000 (size 0x200000, readable in BootMenu.efi)
- *   - High Contig RAM  : 0x08C0000000 .. 0x0A9F000000 (7664 MiB EfiConventionalMemory)
- *   - UFS 4.10         : 0x01d84000 (apps_smmu SID 0x60, ESPI 329)
- */
-
 /dts-v1/;
 
+/*
+ * UniXNU Format-2 Hardware Device Tree for RedMagic 12 (NX819J, SM8975 / Hawi)
+ *
+ * Verified live on hardware via BootMenu.efi / sfb_fetch.py:
+ *   - EL1 under Gunyah EL2, 8x Oryon cores (PartNum 0x003), 19.2 MHz arch timer
+ *   - GICv3.1 @ 0x17000000 (988 SPIs + 1024 ESPIs), redist @ 0x17080000 (stride 0x20000)
+ *   - UFSHCI 4.10 @ 0x01d84000 (apps_smmu @ 0x02e00000, SID 0x60, arm,mmu-500)
+ *   - GCC @ 0x00100000 (qcom,hawi-gcc)
+ *   - UEFI GOP @ 0xF8C7A000 (1216x2688 BGRA8888, stride 4864)
+ *   - Ramoops @ 0xD7D00000 (2 MiB)
+ */
+
 / {
+	model = "Nubia RedMagic 12 (NX819J)";
 	compatible = "nubia,nx819j", "qcom,sm8975", "qcom,hawi";
-	model = "RedMagic NX819J (SM8975 Hawi)";
 	#address-cells = <2>;
 	#size-cells = <2>;
-	interrupt-parent = <&gic>;
 
-	/* 4 GiB inside the 7664 MiB CONV bank. owned_memory_size is 2 GiB so
-	   DarwinBoot cannot pick the separate 761 MiB bank at 0x880000000. */
+	chosen {
+		bootargs = "-v debug=0x14e";
+		stdout-path = "ramoops";
+	};
+
 	memory@8c0000000 {
 		device_type = "memory";
 		reg = <0x08 0xc0000000 0x01 0x00000000>;
@@ -38,22 +33,117 @@
 		#size-cells = <2>;
 		ranges;
 
-		gunyah_hyp: gunyah-hyp@80000000 {
-			reg = <0x0 0x80000000 0x0 0x00e00000>;
+		hyp_mem: memory@80000000 {
+			reg = <0x00 0x80000000 0x00 0x01900000>;
 			no-map;
 		};
 
-		/* 2 MiB ramoops / XNU DT panic region readable in BootMenu.efi */
-		panic_region: panic-region@d7d00000 {
-			compatible = "unixnu,panic-region", "ramoops";
-			unixnu,adt-name = "panic-region";
-			reg = <0x0 0xd7d00000 0x0 0x00200000>;
+		xbl_dtlog_mem: memory@82300000 {
+			reg = <0x00 0x82300000 0x00 0x00800000>;
 			no-map;
 		};
 
-		splash_region: splash-region@f8c60000 {
-			reg = <0x0 0xf8c60000 0x0 0x02b00000>;
+		aop_mem: memory@82b00000 {
+			reg = <0x00 0x82b00000 0x00 0x00760000>;
 			no-map;
+		};
+
+		smem_mem: memory@83300000 {
+			reg = <0x00 0x83300000 0x00 0x00200000>;
+			no-map;
+		};
+
+		tz_pil_mem: memory@8ac00000 {
+			reg = <0x00 0x8ac00000 0x00 0x39c00000>;
+			no-map;
+		};
+
+		ramoops: ramoops@d7d00000 {
+			compatible = "ramoops";
+			reg = <0x00 0xd7d00000 0x00 0x00200000>;
+			record-size = <0x00040000>;
+			console-size = <0x00080000>;
+			pmsg-size = <0x00040000>;
+		};
+
+		tz_high_mem: memory@d802c000 {
+			reg = <0x00 0xd802c000 0x00 0x20bd4000>;
+			no-map;
+		};
+
+		cont_splash_mem: framebuffer@f8c7a000 {
+			reg = <0x00 0xf8c7a000 0x00 0x00c78000>;
+			no-map;
+		};
+	};
+
+	cpus {
+		#address-cells = <2>;
+		#size-cells = <0>;
+		timebase-frequency = <19200000>;
+
+		cpu0: cpu@300 {
+			device_type = "cpu";
+			compatible = "qcom,oryon-3-2", "arm,armv8";
+			reg = <0x0 0x300>;
+			enable-method = "psci";
+			cluster-type = "E";
+		};
+
+		cpu1: cpu@500 {
+			device_type = "cpu";
+			compatible = "qcom,oryon-3-2", "arm,armv8";
+			reg = <0x0 0x500>;
+			enable-method = "psci";
+			cluster-type = "E";
+		};
+
+		cpu2: cpu@700 {
+			device_type = "cpu";
+			compatible = "qcom,oryon-3-2", "arm,armv8";
+			reg = <0x0 0x700>;
+			enable-method = "psci";
+			cluster-type = "E";
+		};
+
+		cpu3: cpu@200 {
+			device_type = "cpu";
+			compatible = "qcom,oryon-3-1", "arm,armv8";
+			reg = <0x0 0x200>;
+			enable-method = "psci";
+			cluster-type = "P";
+		};
+
+		cpu4: cpu@400 {
+			device_type = "cpu";
+			compatible = "qcom,oryon-3-1", "arm,armv8";
+			reg = <0x0 0x400>;
+			enable-method = "psci";
+			cluster-type = "P";
+		};
+
+		cpu5: cpu@600 {
+			device_type = "cpu";
+			compatible = "qcom,oryon-3-1", "arm,armv8";
+			reg = <0x0 0x600>;
+			enable-method = "psci";
+			cluster-type = "P";
+		};
+
+		cpu6: cpu@0 {
+			device_type = "cpu";
+			compatible = "qcom,oryon-3-0", "arm,armv8";
+			reg = <0x0 0x0>;
+			enable-method = "psci";
+			cluster-type = "P";
+		};
+
+		cpu7: cpu@100 {
+			device_type = "cpu";
+			compatible = "qcom,oryon-3-0", "arm,armv8";
+			reg = <0x0 0x100>;
+			enable-method = "psci";
+			cluster-type = "P";
 		};
 	};
 
@@ -62,104 +152,56 @@
 		method = "smc";
 	};
 
-	cpus {
-		#address-cells = <2>;
-		#size-cells = <0>;
-		timebase-frequency = <19200000>;
-
-		/* Boot CPU observed in live MPIDR_EL1 = 0x80000300 */
-		cpu0: cpu@300 {
-			device_type = "cpu";
-			compatible = "qcom,oryon-3-2", "arm,armv8";
-			unixnu,cluster-type = "E";
-			reg = <0x0 0x300>;
-		};
-
-		cpu1: cpu@500 {
-			device_type = "cpu";
-			compatible = "qcom,oryon-3-2", "arm,armv8";
-			unixnu,cluster-type = "E";
-			reg = <0x0 0x500>;
-		};
-
-		cpu2: cpu@700 {
-			device_type = "cpu";
-			compatible = "qcom,oryon-3-2", "arm,armv8";
-			unixnu,cluster-type = "E";
-			reg = <0x0 0x700>;
-		};
-
-		cpu3: cpu@200 {
-			device_type = "cpu";
-			compatible = "qcom,oryon-3-1", "arm,armv8";
-			unixnu,cluster-type = "P";
-			reg = <0x0 0x200>;
-		};
-
-		cpu4: cpu@400 {
-			device_type = "cpu";
-			compatible = "qcom,oryon-3-1", "arm,armv8";
-			unixnu,cluster-type = "P";
-			reg = <0x0 0x400>;
-		};
-
-		cpu5: cpu@600 {
-			device_type = "cpu";
-			compatible = "qcom,oryon-3-1", "arm,armv8";
-			unixnu,cluster-type = "P";
-			reg = <0x0 0x600>;
-		};
-
-		cpu6: cpu@0 {
-			device_type = "cpu";
-			compatible = "qcom,oryon-3-0", "arm,armv8";
-			unixnu,cluster-type = "P";
-			reg = <0x0 0x0>;
-		};
-
-		cpu7: cpu@100 {
-			device_type = "cpu";
-			compatible = "qcom,oryon-3-0", "arm,armv8";
-			unixnu,cluster-type = "P";
-			reg = <0x0 0x100>;
-		};
+	timer {
+		compatible = "arm,armv8-timer";
+		interrupt-parent = <&gic>;
+		interrupts = <1 13 0x04>,
+		             <1 14 0x04>,
+		             <1 11 0x04>,
+		             <1 10 0x04>;
+		clock-frequency = <19200000>;
 	};
 
-	soc {
+	/* Contiguous I/O window 0x00100000..0xD7F00000 covering GCC, UFSHCI, apps_smmu, GICv3, and ramoops */
+	soc: arm-io {
 		compatible = "simple-bus";
+		device_type = "arm-io";
 		#address-cells = <2>;
 		#size-cells = <2>;
-		ranges;
+		ranges = <0x00 0x00000000 0x00 0x00100000 0x00 0xd7e00000>;
 
-		gic: interrupt-controller@17000000 {
+		gcc: clock-controller@0 {
+			compatible = "qcom,hawi-gcc";
+			reg = <0x00 0x00000000 0x00 0x001f4200>;
+			adt-name = "gcc";
+		};
+
+		ufshc: ufshc@1c84000 {
+			compatible = "qcom,hawi-ufshc", "qcom,sm8550-ufshc", "qcom,ufshc", "jedec,ufs-2.0";
+			reg = <0x00 0x01c84000 0x00 0x00003000>;
+			adt-name = "ufshc";
+		};
+
+		apps_smmu: iommu@2d00000 {
+			compatible = "qcom,hawi-smmu-500", "qcom,smmu-500", "arm,mmu-500";
+			reg = <0x00 0x02d00000 0x00 0x00100000>;
+			adt-name = "apps-smmu";
+		};
+
+		gic: interrupt-controller@16f00000 {
 			compatible = "arm,gic-v3";
-			unixnu,adt-name = "intc";
-			reg = <0x0 0x17000000 0x0 0x00010000>,
-			      <0x0 0x17080000 0x0 0x00200000>;
 			#interrupt-cells = <3>;
-			#address-cells = <0>;
 			interrupt-controller;
 			redistributor-stride = <0x0 0x20000>;
+			reg = <0x00 0x16f00000 0x00 0x00010000>,
+			      <0x00 0x16f80000 0x00 0x00200000>;
+			adt-name = "intc";
 		};
 
-		tlmm: pinctrl@f100000 {
-			compatible = "qcom,hawi-tlmm";
-			reg = <0x0 0x0f100000 0x0 0x00102000>;
-			status = "disabled";
-		};
-
-		ufshc@1d84000 {
-			compatible = "qcom,hawi-ufshc";
-			unixnu,adt-name = "ufshc";
-			reg = <0x0 0x01d84000 0x0 0x00003000>;
-			status = "disabled";
-		};
-
-		ufsphy@1d80000 {
-			compatible = "qcom,hawi-qmp-ufs-phy";
-			unixnu,adt-name = "ufsphy";
-			reg = <0x0 0x01d80000 0x0 0x00004000>;
-			status = "disabled";
+		panic_region: panic-region@d7c00000 {
+			compatible = "unixnu,panic-region", "ramoops";
+			reg = <0x00 0xd7c00000 0x00 0x00200000>;
+			adt-name = "panic-region";
 		};
 	};
 };
