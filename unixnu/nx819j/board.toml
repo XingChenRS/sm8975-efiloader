@@ -87,6 +87,7 @@ kernel_args = [
   "offline-legacy-transfer=1",
   "offline-legacy-cpu-present=1",
   "offline-legacy-phase=4",
+  "ca-fb-8bit=1",
   "vsync=120",
   "vsync-fixed=1",
   "offline-key-events=1",

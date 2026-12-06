@@ -411,6 +411,41 @@ def port_fixture(
     }
 
 
+def augment_iphone_got_anchors(result: dict, iphone_kc_path: Path, xnuprelink_dir: Path) -> None:
+    """Resolve verified iPhone17,2 GOT slots directly from kernelcache.decompressed (e.g. _thread_tid)."""
+    if not iphone_kc_path.is_file():
+        return
+    if str(xnuprelink_dir) not in sys.path:
+        sys.path.insert(0, str(xnuprelink_dir))
+    import kc_image
+
+    kc = kc_image.Image(iphone_kc_path.read_bytes())
+    fixups = kc_image.fixups(kc)
+    existing_fns = {e["native_symbol"] for e in result.get("functions", [])}
+    sb_va = fixups.get(0xFFFFFFF0083C23C0, (0, 0))[0]
+    apfs_va = fixups.get(0xFFFFFFF0083D63F8, (0, 0))[0]
+    print(
+        f"[port-24A446] GOT check: Sandbox(0x83c23c0)={sb_va:#x} APFS(0x83d63f8)={apfs_va:#x} "
+        f"IOSurface(0x83216d0)={fixups.get(0xFFFFFFF0083216D0, (0, 0))[0]:#x}",
+        flush=True,
+    )
+    if "_thread_tid" not in existing_fns and sb_va:
+        if apfs_va and apfs_va != sb_va:
+            raise RuntimeError(f"Sandbox/APFS _thread_tid GOT mismatch: {sb_va:#x} vs {apfs_va:#x}")
+        result["functions"].append(
+            {
+                "original": hex(sb_va),
+                "native_symbol": "_thread_tid",
+                "evidence": (
+                    "Verified identical target across Sandbox GOT 0xfffffff0083c23c0 "
+                    "(between _task_is_privileged & _ubc_is_mapped_writable, formatted as %0llx) "
+                    "and APFS GOT 0xfffffff0083d63f8 (between _thread_terminate & _throttle_info_reset_window)."
+                ),
+            }
+        )
+        print(f"[port-24A446] Augmented _thread_tid -> {sb_va:#x}", flush=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--unixnu-root", type=Path, required=True)
@@ -434,12 +469,12 @@ def main() -> int:
 
     xnuprelink_dir = ipad_fix_path.parent.parent
     ipad_fixture = json.loads(ipad_fix_path.read_text())
+    iphone_kc_path = unixnu_root / "out/ipsw/24A446/kernelcache.decompressed"
 
     if args.native_dev is None and bundled_json.is_file():
         print(f"[port-24A446] Pre-installing bundled seed fixture {bundled_json}")
         result = json.loads(bundled_json.read_text())
     else:
-        iphone_kc_path = unixnu_root / "out/ipsw/24A446/kernelcache.decompressed"
         iphone_raw = iphone_kc_path.read_bytes()
         ipad_raw = ensure_ipad_kc(
             unixnu_root, unixnu_root / "out/ipsw/24A446-ipad17/kernelcache.decompressed"
@@ -447,6 +482,8 @@ def main() -> int:
         nat_dev = args.native_dev.read_bytes() if (args.native_dev and args.native_dev.is_file()) else None
         nat_ref = args.native_ref.read_bytes() if (args.native_ref and args.native_ref.is_file()) else None
         result = port_fixture(ipad_raw, iphone_raw, ipad_fixture, xnuprelink_dir, nat_dev, nat_ref)
+
+    augment_iphone_got_anchors(result, iphone_kc_path, xnuprelink_dir)
 
     targets = []
     if tree_fix_dir.is_dir():
