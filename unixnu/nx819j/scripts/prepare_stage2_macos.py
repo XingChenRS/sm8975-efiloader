@@ -118,6 +118,8 @@ def read_dbr_apfs_uuid(unixnu_root: Path, dbr_path: Path) -> str:
     logical, extents = packed_ramdisk.regions(blob)
     with tempfile.TemporaryDirectory(prefix="dbr-uuid-") as td:
         raw_img = Path(td) / "seed.raw"
+        mnt = Path(td) / "mnt"
+        mnt.mkdir()
         with raw_img.open("wb") as f:
             f.truncate(logical)
             for off, data in extents:
@@ -125,22 +127,18 @@ def read_dbr_apfs_uuid(unixnu_root: Path, dbr_path: Path) -> str:
                 f.write(data)
         att = plistlib.loads(
             subprocess.check_output(
-                ["hdiutil", "attach", "-imagekey", "diskimage-class=CRawDiskImage", "-nomount", "-readonly", "-plist", str(raw_img)]
+                ["hdiutil", "attach", "-imagekey", "diskimage-class=CRawDiskImage", "-readonly", "-nobrowse", "-mountpoint", str(mnt), "-plist", str(raw_img)]
             )
         )
         dev = att["system-entities"][0]["dev-entry"]
-        disk_root = re.match(r"(/dev/disk[0-9]+)", dev).group(1)
         try:
-            apfs_info = plistlib.loads(
-                subprocess.check_output(["diskutil", "apfs", "list", "-plist", disk_root])
-            )
-            for cont in apfs_info.get("Containers", []):
-                for vol in cont.get("Volumes", []):
-                    if vol.get("Name") == "Data" or vol.get("APFSVolumeUUID"):
-                        return str(vol["APFSVolumeUUID"]).upper()
-            raise RuntimeError(f"Could not find APFSVolumeUUID in {apfs_info}")
+            info = plistlib.loads(subprocess.check_output(["diskutil", "info", "-plist", str(mnt)]))
+            vol_uuid = info.get("VolumeUUID") or info.get("APFSVolumeUUID")
+            if not vol_uuid:
+                raise RuntimeError(f"Missing VolumeUUID in diskutil info: {info}")
+            return str(vol_uuid).upper()
         finally:
-            subprocess.run(["hdiutil", "detach", disk_root], capture_output=True)
+            subprocess.run(["hdiutil", "detach", dev], capture_output=True)
 
 
 def main() -> int:
