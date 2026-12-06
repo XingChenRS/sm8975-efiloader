@@ -77,19 +77,26 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 index b1ac3ad..3035579 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -2051,6 +2051,17 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+@@ -2051,6 +2051,24 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
  		proc_handle_critical_exit(p, rv);
  	}
  
-+	/* NX819J iOS 27 bring-up: log exit status & os_reason of launchd/SpringBoard/backboardd to console+ramoops */
++	/* NX819J iOS 27 bring-up: log exit status & os_reason of critical daemons and feed post-SB exception budget */
++#if defined(__arm64__)
++	extern void nx819j_record_critical_exit(const char *name, int pid, int rv, uint32_t ns, uint64_t code, const char *desc);
++#endif
 +	if (proc_getpid(p) == 1 || !strcmp(p->p_name, "launchd") || !strcmp(p->p_name, "backboardd") ||
-+	    !strcmp(p->p_name, "SpringBoard") || !strcmp(p->p_name, "chronod") || !strcmp(p->p_name, "amfid")) {
++	    !strcmp(p->p_name, "SpringBoard") || !strcmp(p->p_name, "WindowServer") || !strcmp(p->p_name, "chronod") ||
++	    !strcmp(p->p_name, "amfid") || !strcmp(p->p_name, "mediaserverd") || !strcmp(p->p_name, "securityd") ||
++	    !strcmp(p->p_name, "MTLCompilerService") || !strcmp(p->p_name, "ReportCrash")) {
 +		char *desc = p->p_exit_reason ? exit_reason_get_string_desc(p->p_exit_reason) : NULL;
++		uint32_t ns = p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0U;
++		uint64_t code = p->p_exit_reason ? p->p_exit_reason->osr_code : 0ULL;
 +		printf("nx819j-exit: %s[%d] status=0x%x ns=%u code=0x%llx desc=%s\n",
-+		    p->p_name, proc_getpid(p), rv,
-+		    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
-+		    p->p_exit_reason ? (unsigned long long)p->p_exit_reason->osr_code : 0ULL,
-+		    desc ? desc : "(none)");
++		    p->p_name, proc_getpid(p), rv, ns, (unsigned long long)code, desc ? desc : "(none)");
++#if defined(__arm64__)
++		nx819j_record_critical_exit(p->p_name, proc_getpid(p), rv, ns, code, desc);
++#endif
 +	}
 +
  	if (task) {

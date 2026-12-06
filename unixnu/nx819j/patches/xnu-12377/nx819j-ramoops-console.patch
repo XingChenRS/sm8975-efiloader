@@ -2,7 +2,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
 index ec136cc..9dac57b 100644
 --- a/osfmk/arm/arm_init.c
 +++ b/osfmk/arm/arm_init.c
-@@ -340,6 +340,93 @@ arm_auxkc_init(void *mh, void *base)
+@@ -340,6 +340,95 @@ arm_auxkc_init(void *mh, void *base)
  #endif /* defined(HAS_APPLE_PAC) */
  }
  
@@ -76,9 +76,11 @@ index ec136cc..9dac57b 100644
 +		g_nx819j_ramoops_ready = 1;
 +	}
 +	uint32_t idx = __atomic_fetch_add(&g_nx819j_ramoops_pos, 1U, __ATOMIC_RELAXED);
-+	if (idx < 0x000ef000U) {
-+		base[idx] = c;
-+		__asm__ volatile("dsb sy" ::: "memory");
++	if (idx < 0x001be000U) {
++		if (g_nx819j_perm_ramoops_va != 0 || idx < 0x000ef000U) {
++			base[idx] = c;
++			__asm__ volatile("dsb sy" ::: "memory");
++		}
 +	}
 +}
 +
@@ -148,7 +150,7 @@ index ec136cc..9dac57b 100644
 +	nx819j_ramoops_puts("[S7.6] DT dram OK -> arm_vm_init enter\n");
  	boot_progress_stage("arm_vm_init enter");
  	arm_vm_init(xmaxmem, args);
-+	g_nx819j_perm_ramoops_va = (uintptr_t)ml_io_map_wcomb(0x00000000d7d00000ULL, 0x00100000ULL);
++	g_nx819j_perm_ramoops_va = (uintptr_t)ml_io_map_wcomb(0x00000000d7d00000ULL, 0x00200000ULL);
 +	nx819j_ramoops_puts("[S8.0] arm_vm_init OK & permanent ramoops mapped!\n");
  	boot_progress_stage("arm_vm_init returned");
  

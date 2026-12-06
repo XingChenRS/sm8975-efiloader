@@ -169,6 +169,9 @@ def main() -> int:
                 div = ipad_div
             else:
                 div_diffs.append((i, div, ipad_div))
+        elif i == 258 and div == 0xCD03 and target_va not in family_range:
+            pure_virt_kept.append((i, div, 0xE1AF))
+            div = 0xE1AF
         slots.append((target_va, div))
     if pure_virt_kept:
         print("[nx819j-legacy-display] Preserved IOMobileFramebuffer base PAC diversities for pure-virtual slots: "
@@ -506,6 +509,88 @@ public:
         ]
         run(cmd, cwd=r["directory"])
 
+    def compile_c(src: Path, dst: Path, extra=()):
+        cmd, args, idx = [], r["arguments"], 0
+        skip_exact = {
+            "-fno-rtti", "-fno-exceptions", "-fapple-kext", "-fno-use-cxa-atexit",
+            "-fvisibility-inlines-hidden", "-nostdinc++", "-fcxx-exceptions", "-fno-cxx-exceptions",
+        }
+        while idx < len(args):
+            val = args[idx]
+            if val == r["file"]:
+                cmd.append(str(src))
+            elif val == "-o":
+                cmd += ["-o", str(dst)]
+                idx += 1
+            elif val in ("-MF", "-MT", "-MJ"):
+                idx += 1
+            elif val == "-x" and idx + 1 < len(args) and args[idx + 1] == "c++":
+                cmd += ["-x", "c"]
+                idx += 1
+            elif val == "-Xclang" and idx + 1 < len(args) and (args[idx + 1].startswith("-W") or "cxx" in args[idx + 1]):
+                idx += 1
+            elif val.startswith("-std="):
+                cmd.append("-std=gnu11")
+            elif val in skip_exact or val.startswith(("-W", "-stdlib=", "-fstrict-vtable", "-fobjc")):
+                pass
+            else:
+                cmd.append(val)
+            idx += 1
+        if "-x" not in cmd:
+            cmd.insert(1, "-x")
+            cmd.insert(2, "c")
+        cmd += ["-Wall", "-Wextra", "-Wno-unused-parameter", "-I", str(ROOT / ".cache/xnu-work/osfmk"), *extra]
+        run(cmd, cwd=r["directory"])
+
+    # Auto-generate Nx819jHidSlots.h directly from verified iPhone17,2 (24A446) IOHIDDevice vtable!
+    hid_vt_va = 0xFFFFFFF0082B26B0
+    hid_mc_va = 0xFFFFFFF00B954580
+    hid_c2_va = 0xFFFFFFF00A0B61F4
+    hid_slot_count = 207
+    hid_divs = []
+    for s in range(hid_slot_count):
+        fix = phn_fix.get(hid_vt_va + 8 * s)
+        require(fix is not None and fix[1], f"Missing authenticated fixup at IOHIDDevice slot {s}")
+        hid_divs.append(fix[3])
+    require(hid_divs[7] == 0xFFFC and hid_divs[180] == 0x3F76 and hid_divs[181] == 0xD548,
+            "IOHIDDevice slot diversity sanity check failed")
+    hid_slots_lines = [
+        "// Auto-generated from verified iPhone17,2 (24A446) IOHIDDevice vtable",
+        "#pragma once",
+        "#include <stdint.h>",
+        f"#define NX819J_HID_METACLASS_VA {hid_mc_va:#x}ULL",
+        f"#define NX819J_HID_VTABLE_VA {hid_vt_va:#x}ULL",
+        f"#define NX819J_HID_C2_VA {hid_c2_va:#x}ULL",
+        "#define NX819J_HID_INSTANCE_SIZE 0xd0U",
+        f"#define NX819J_HID_SLOT_COUNT {hid_slot_count}U",
+        "#define NX819J_HID_SLOT_GET_METACLASS 7U",
+        "#define NX819J_HID_SLOT_NEW_TRANSPORT 171U",
+        "#define NX819J_HID_SLOT_NEW_MANUF 172U",
+        "#define NX819J_HID_SLOT_NEW_PRODUCT 173U",
+        "#define NX819J_HID_SLOT_NEW_VID 174U",
+        "#define NX819J_HID_SLOT_NEW_PID 175U",
+        "#define NX819J_HID_SLOT_NEW_USAGE 178U",
+        "#define NX819J_HID_SLOT_NEW_USAGE_PAGE 179U",
+        "#define NX819J_HID_SLOT_NEW_DESC 180U",
+        "#define NX819J_HID_SLOT_HANDLE_REPORT 181U",
+        "#define NX819J_HID_SLOT_NEW_LOCATION 192U",
+        f"static const uint16_t nx819j_hid_slot_diversity[{hid_slot_count}] = {{",
+    ]
+    for i in range(0, len(hid_divs), 12):
+        hid_slots_lines.append("    " + ", ".join(f"0x{d:04x}u" for d in hid_divs[i:i + 12]) + ",")
+    hid_slots_lines.append("};")
+    (out_dir / "Nx819jHidSlots.h").write_text("\n".join(hid_slots_lines) + "\n")
+    print(f"[nx819j-legacy-display] Generated Nx819jHidSlots.h ({hid_slot_count} verified 24A446 slots)", flush=True)
+
+    drv_dir = device_dir / "drivers"
+    for req_name in ("GeniSpi.c", "Nx819jS3910.c", "Nx819jHidDevice.cpp", "Nx819jInput.cpp"):
+        require((drv_dir / req_name).is_file(), f"Missing driver source {drv_dir / req_name}")
+    inc_flags = ("-I", str(drv_dir), "-I", str(out_dir))
+    compile_c(drv_dir / "GeniSpi.c", out_dir / "GeniSpi.o", inc_flags)
+    compile_c(drv_dir / "Nx819jS3910.c", out_dir / "Nx819jS3910.o", inc_flags)
+    compile_cpp(drv_dir / "Nx819jHidDevice.cpp", out_dir / "Nx819jHidDevice.o", inc_flags)
+    compile_cpp(drv_dir / "Nx819jInput.cpp", out_dir / "Nx819jInput.o", inc_flags)
+
     probe_src = ROOT / "kits/sheng/LegacyDisplayProbe.cpp"
     compile_cpp(probe_src, out_dir / "LegacyDisplayProbe.o")
 
@@ -756,64 +841,6 @@ OSDefineMetaClassAndStructors(AppleSmartBattery, IOPMPowerSource)
 
 namespace {
 
-struct PhysMap {
-    IODeviceMemory *mem = nullptr;
-    IOMemoryMap *map = nullptr;
-    volatile uint8_t *base = nullptr;
-
-    bool open(uint64_t pa, uint64_t len) {
-        mem = IODeviceMemory::withRange(pa, len);
-        if (!mem) return false;
-        map = mem->map();
-        if (!map) {
-            mem->release();
-            mem = nullptr;
-            return false;
-        }
-        base = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
-        return base != nullptr;
-    }
-    uint32_t r32(uint64_t off) const {
-        return *reinterpret_cast<const volatile uint32_t *>(base + off);
-    }
-    void w32(uint64_t off, uint32_t val) const {
-        *reinterpret_cast<volatile uint32_t *>(base + off) = val;
-        __asm__ volatile("dsb sy" ::: "memory");
-    }
-    ~PhysMap() {
-        if (map) map->release();
-        if (mem) mem->release();
-    }
-};
-
-uint32_t lookupCmdDb(const PhysMap &cmddb, size_t len, const char *name) {
-    if (len < 0x100 || cmddb.r32(4) != 0x0c0330dbu) return 0;
-    uint32_t want0 = 0, want1 = 0;
-    char padded[8] = {};
-    for (unsigned k = 0; k < 8 && name[k]; ++k) padded[k] = name[k];
-    memcpy(&want0, padded, 4);
-    memcpy(&want1, padded + 4, 4);
-    for (unsigned s = 0; s < 8; ++s) {
-        size_t hdrOff = 24 + s * 16;
-        uint32_t w0 = cmddb.r32(hdrOff + 0);
-        uint32_t w1 = cmddb.r32(hdrOff + 4);
-        uint32_t w2 = cmddb.r32(hdrOff + 8);
-        uint16_t rscType = (uint16_t)(w0 & 0xffffu);
-        uint16_t cnt = (uint16_t)(w1 & 0xffffu);
-        uint16_t entOff = (uint16_t)(w2 & 0xffffu);
-        if (!rscType || !cnt) continue;
-        size_t base = 24 + 8 * 16 + entOff;
-        for (unsigned i = 0; i < cnt; ++i) {
-            size_t e = base + i * 24;
-            if (e + 24 > len) break;
-            if (cmddb.r32(e) == want0 && cmddb.r32(e + 4) == want1) {
-                return cmddb.r32(e + 12);
-            }
-        }
-    }
-    return 0;
-}
-
 void startBatteryService() {
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) {
@@ -839,80 +866,18 @@ void startBatteryService() {
     printf("[nx-bat] AppleSmartBattery published (100%% 4200mV ext=1 chg=1 6500mAh)\n");
 }
 
-void probeStage3Hardware() {
-    /* 1. GCC wrap4 / spi19 clock state */
-    PhysMap gcc;
-    bool spiClockOn = false;
-    if (gcc.open(0x00100000ULL, 0x000b0000ULL)) {
-        uint32_t vote0 = gcc.r32(0x52018);
-        uint32_t mahb0 = gcc.r32(0x23548), sahb0 = gcc.r32(0x2354c);
-        uint32_t core0 = gcc.r32(0x23550), c2x0 = gcc.r32(0x23564);
-        uint32_t s0cb0 = gcc.r32(0xa9004), s0cmd0 = gcc.r32(0xa9014), s0cfg0 = gcc.r32(0xa9018);
-        printf("[nx-hw] gcc-pre: vote=%08x mahb=%08x sahb=%08x core=%08x c2x=%08x s0cb=%08x cmd=%08x cfg=%08x\n",
-               vote0, mahb0, sahb0, core0, c2x0, s0cb0, s0cmd0, s0cfg0);
-        if ((vote0 & (0x1fu << 22)) != (0x1fu << 22)) {
-            gcc.w32(0x52018, vote0 | (0x1fu << 22));
-            for (int i = 0; i < 50; ++i) {
-                if (((gcc.r32(0x23548) | gcc.r32(0x2354c) | gcc.r32(0x23550) | gcc.r32(0x23564) | gcc.r32(0xa9004)) & 0x80000000u) == 0)
-                    break;
-                IODelay(100);
-            }
-        }
-        uint32_t mahb1 = gcc.r32(0x23548), sahb1 = gcc.r32(0x2354c), core1 = gcc.r32(0x23550), s0cb1 = gcc.r32(0xa9004);
-        spiClockOn = ((mahb1 | sahb1 | core1 | s0cb1) & 0x80000000u) == 0;
-        printf("[nx-hw] gcc-post: vote=%08x mahb=%08x sahb=%08x core=%08x s0cb=%08x on=%d\n",
-               gcc.r32(0x52018), mahb1, sahb1, core1, s0cb1, spiClockOn ? 1 : 0);
-    }
-
-    /* 2. spi19@0x01a80000 GENI SE identity & FIFO/DMA capability */
-    if (spiClockOn) {
-        PhysMap se;
-        if (se.open(0x01a80000ULL, 0x4000ULL)) {
-            printf("[nx-hw] spi19: fw=%08x sts=%08x hw0=%08x dma=%08x clk=%08x\n",
-                   se.r32(0x68), se.r32(0x40), se.r32(0xe24), se.r32(0x258), se.r32(0x48));
-        }
-    }
-
-    /* 3. TLMM@0x0f100000 SPI19 + Touch RST/IRQ + Side Buttons */
-    PhysMap tlmm;
-    if (tlmm.open(0x0f100000ULL, 0x00100000ULL)) {
-        auto pin = [&](unsigned g) {
-            return tlmm.r32((uint64_t)g * 0x1000ULL);
-        };
-        auto val = [&](unsigned g) {
-            return tlmm.r32((uint64_t)g * 0x1000ULL + 4ULL);
-        };
-        printf("[nx-hw] tlmm: p48=%03x/%x p49=%03x/%x p50=%03x/%x p51=%03x/%x rst66=%03x/%x irq158=%03x/%x vol101=%03x/%x key188=%03x/%x\n",
-               pin(48) & 0x3ff, val(48) & 3, pin(49) & 0x3ff, val(49) & 3,
-               pin(50) & 0x3ff, val(50) & 3, pin(51) & 0x3ff, val(51) & 3,
-               pin(66) & 0x3ff, val(66) & 3, pin(158) & 0x3ff, val(158) & 3,
-               pin(101) & 0x3ff, val(101) & 3, pin(188) & 0x3ff, val(188) & 3);
-    }
-
-    /* 4. cmd-db@0x81c60000 (L4B / L14B RPMh addresses) + RSC + SPMI */
-    PhysMap cmddb;
-    if (cmddb.open(0x81c60000ULL, 0x20000ULL)) {
-        uint32_t magic = cmddb.r32(4);
-        uint32_t l4b = lookupCmdDb(cmddb, 0x20000ULL, "ldob4");
-        uint32_t l14b = lookupCmdDb(cmddb, 0x20000ULL, "ldob14");
-        printf("[nx-hw] cmddb: magic=%08x ldob4=%08x ldob14=%08x\n", magic, l4b, l14b);
-    }
-    PhysMap rsc, spmi;
-    uint32_t rscVer = rsc.open(0x18920000ULL, 0x1000ULL) ? rsc.r32(0) : 0;
-    uint32_t spmiVer = spmi.open(0x0c426000ULL, 0x1000ULL) ? spmi.r32(0) : 0;
-    printf("[nx-hw] rsc_drv2_id=%08x spmi_cnfg0=%08x\n", rscVer, spmiVer);
-}
-
 volatile uint32_t gStage3Started = 0;
 
 } // namespace
+
+extern "C" void nx819j_input_start(void);
 
 extern "C" void nx819j_stage3_peripherals_start(void) {
     if (__atomic_exchange_n(&gStage3Started, 1u, __ATOMIC_ACQ_REL) != 0) {
         return;
     }
     startBatteryService();
-    probeStage3Hardware();
+    nx819j_input_start();
 }
 """)
     compile_cpp(stage3, out_dir / "Nx819jStage3Peripherals.o")
@@ -945,6 +910,10 @@ extern "C" void nx819j_stage3_peripherals_start(void) {
         out_dir / "LegacyDisplayProbe.o",
         out_dir / "LegacyDisplaySupport27.o",
         stage3_late,
+        out_dir / "GeniSpi.o",
+        out_dir / "Nx819jS3910.o",
+        out_dir / "Nx819jHidDevice.o",
+        out_dir / "Nx819jInput.o",
         gop_late,
         out_dir / "KeyStoreProbe.o",
         keyevents_late,

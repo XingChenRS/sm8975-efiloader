@@ -103,6 +103,8 @@ kernel_args = [
   "nx-wdog=45",
   "nx-wdog-max=180",
   "nx-wdog-goal=2",
+  "nx-exc-reboot=6",
+  "nx-exc-window=90",
 ]
 
 [payload.adt]
