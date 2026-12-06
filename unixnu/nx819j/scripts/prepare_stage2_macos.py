@@ -129,7 +129,7 @@ def read_dbr_apfs_uuid(unixnu_root: Path, dbr_path: Path) -> str:
             )
         )
         dev = att["system-entities"][0]["dev-entry"]
-        disk_root = re.match(r"(/dev/diskd+)", dev).group(1)
+        disk_root = re.match(r"(/dev/disk[0-9]+)", dev).group(1)
         try:
             apfs_info = plistlib.loads(
                 subprocess.check_output(["diskutil", "apfs", "list", "-plist", disk_root])
