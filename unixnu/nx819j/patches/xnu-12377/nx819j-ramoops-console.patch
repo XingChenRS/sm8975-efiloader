@@ -207,8 +207,37 @@ index 48f9405..d56e99d 100644
  
  #if defined(__x86_64__) && (DEVELOPMENT || DEBUG)
  	read_lbr();
+diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
+index 70c5956..b386c6a 100644
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -560,6 +560,24 @@ PE_create_console(void)
+ 	 * Do this before the VRAM is trashed.
+ 	 */
+ 	check_for_panic_log();
++	if (!gPanicBase) {
++		/* NX819J: use upper half 0xD7E00000 (512 KiB) for EmbeddedPanicHeader,
++		 * keeping 0xD7D00000..0xD7DFFFFF pure ASCII for BootMenu.efi ramoops! */
++		gPanicBase = ml_io_map_wcomb(0x00000000d7e00000ULL, 0x00080000ULL);
++		if (gPanicBase) {
++			panic_text_len = 0x00080000U - sizeof(struct embedded_panic_header);
++			gPanicSize = 0x00080000U;
++		}
++	}
++
++	/* NX819J: enable live 2x-scaled verbose XNU text console on 1216x2688 UEFI GOP! */
++	if (PE_state.video.v_baseAddr != 0) {
++		if (PE_state.video.v_depth == 0) {
++			PE_state.video.v_depth = 32;
++		}
++		PE_state.video.v_scale = kPEScaleFactor2x;
++		PE_state.video.v_display = 0;
++	}
+ 
+ 	if (PE_state.video.v_display) {
+ 		PE_initialize_console(&PE_state.video, kPEGraphicsMode);
 diff --git a/pexpert/arm/pe_kprintf.c b/pexpert/arm/pe_kprintf.c
-index fea9411..6d82194 100644
+index fea9411..b2dcbc5 100644
 --- a/pexpert/arm/pe_kprintf.c
 +++ b/pexpert/arm/pe_kprintf.c
 @@ -32,6 +32,7 @@ SECURITY_READ_ONLY_LATE(bool) enable_dklog_serial_output = false;
@@ -235,7 +264,7 @@ index fea9411..6d82194 100644
  			cpu_last_locked = cpu_number();
  		}
  
-+		{
++		if (PE_kputc != console_write_unbuffered) {
 +			va_list listp_nx;
 +			va_copy(listp_nx, listp);
 +			_doprnt_log(fmt, &listp_nx, nx819j_ramoops_putc, 16);

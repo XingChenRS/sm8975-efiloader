@@ -207,6 +207,13 @@ jobs:
           ./unixnu ipsw info --os "${{ inputs.os_profile }}" 2>&1 | tee ../kernel-out/logs/ipsw-info.log
           ./unixnu ipsw fetch --os "${{ inputs.os_profile }}" 2>&1 | tee ../kernel-out/logs/ipsw-fetch.log
           OUT_ROOT=$(python3 -c 'import json; print(json.load(open("../kernel-out/logs/status.json"))["output"])')
+          if [ "${{ inputs.os_profile }}" = "ios-27.0.1-24A446" ]; then
+            python3 ../device-repo/unixnu/nx819j/scripts/port_24a446_iphone17.py \
+              --unixnu-root "$PWD" \
+              --out-root "$OUT_ROOT" \
+              --artifact-copy ../kernel-out/logs/fileset-24A446-iphone17-symbols.json \
+              2>&1 | tee ../kernel-out/logs/port-24a446-symbols.log
+          fi
           if ! ./unixnu build kernel --os "${{ inputs.os_profile }}" 2>&1 | tee ../kernel-out/logs/build-kernel.log; then
             echo "=== TAIL OF INTERNAL BUILD LOGS ==="
             for lf in "$OUT_ROOT"/logs/*.log "$OUT_ROOT"/tree/build/xnu/fileset-reference/*/lto-build.log; do
@@ -220,6 +227,8 @@ jobs:
           fi
           if [ -f "$OUT_ROOT/kernel/kernel.macho" ]; then
             cp -v "$OUT_ROOT/kernel/kernel.macho" ../kernel-out/
+            cp -f "$OUT_ROOT/kernel/kernel.macho.json" ../kernel-out/logs/ 2>/dev/null || true
+            cp -f "$OUT_ROOT/logs/prelink.log" ../kernel-out/logs/ 2>/dev/null || true
             ls -lh ../kernel-out/kernel.macho
           fi
 
