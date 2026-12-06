@@ -540,11 +540,15 @@ int boot_progress_prepare_scanout(void) { return 1; }
 void boot_progress_cancel_scanout(void) {}
 void boot_progress_stage(const char *) {}
 int boot_progress_pulse_anchor(uintptr_t, uint64_t, unsigned, unsigned, unsigned) { return 0; }
-// Weak Stage-3 peripheral probe stubs so LegacyDisplayProbe links cleanly in Stage 2!
+// Weak Stage-3/4 peripheral probe & telemetry stubs so static arm64e.kernel links cleanly in Stage 2!
 __attribute__((weak)) void sheng_cpufreq_probe(void) {}
 __attribute__((weak)) void sheng_thermal_probe(void) {}
+__attribute__((weak)) void sheng_thermal_level_probe(void) {}
 __attribute__((weak)) void sheng_board_clock_probe(void) {}
+__attribute__((weak)) void sheng_gpu_pool_probe(void) {}
 __attribute__((weak)) void sheng_gpu_power_probe(void) {}
+__attribute__((weak)) void sheng_software_aes_probe(void) {}
+__attribute__((weak)) void sheng_video_probe(void) {}
 __attribute__((weak)) void sheng_wifi_probe(void) {}
 __attribute__((weak)) void sheng_bluetooth_probe(void) {}
 __attribute__((weak)) void sheng_usb_probe(void) {}
@@ -560,8 +564,78 @@ __attribute__((weak)) void sheng_dpu_probe(void) {}
 __attribute__((weak)) void native_touch_probe(void) {}
 __attribute__((weak)) void native_hid_input_probe(void) {}
 __attribute__((weak)) void native_iogpu_load_probe(void) {}
+
+// RamBlock & NativeLegacyDisplay weak_import hooks:
+// Return true with zero submitted/retired fences so CPU GOP scanout never stalls waiting on an unlinked GPU!
+__attribute__((weak)) bool ml_static_mfree_prepare(uintptr_t, size_t) { return false; }
+__attribute__((weak)) bool native_adreno_fences(uint32_t *submitted, uint32_t *retired) {
+    if (submitted) *submitted = 0;
+    if (retired) *retired = 0;
+    return true;
 }
-""")
+__attribute__((weak)) bool native_adreno_fences_detail(uint32_t *a, uint32_t *b, uint32_t *c) {
+    if (a) *a = 0;
+    if (b) *b = 0;
+    if (c) *c = 0;
+    return true;
+}
+__attribute__((weak)) bool native_adreno_surface_fence(uint64_t, uint64_t, uint64_t, void *info) {
+    if (info) memset(info, 0, 36);
+    return true;
+}
+__attribute__((weak)) void native_adreno_register_display_wake(void (*)(void *), void *) {}
+__attribute__((weak)) void native_adreno_arm_display_watch(uint32_t, uint32_t, uint32_t, bool) {}
+__attribute__((weak)) void native_adreno_disarm_display_watch(void) {}
+__attribute__((weak)) bool native_gpu_trace_enabled(void) { return false; }
+__attribute__((weak)) void native_gpu_trace_record(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
+__attribute__((weak)) uint32_t native_gpu_trace_snapshot(void *, uint32_t) { return 0; }
+__attribute__((weak)) uint64_t native_gpu_role_thread(uint32_t, uint32_t) { return 0; }
+__attribute__((weak)) size_t sheng_cpufreq_snapshot_text(char *, size_t) { return 0; }
+__attribute__((weak)) size_t sheng_cpufreq_lut_snapshot_copy(void *, size_t) { return 0; }
+__attribute__((weak)) const void *sheng_touch_trace_freeze(uint32_t *count) { if (count) *count = 0; return nullptr; }
+__attribute__((weak)) extern const unsigned native_legacy_request_layout[6] = { __REQ_LAYOUT__ };
+
+// BootLog / BootDiagExport / BootLatencyTrace / BootUiTraceProbe weak_import telemetry & hook variables:
+__attribute__((weak)) volatile uint64_t cs_native4k_chunk_ticks = 0;
+__attribute__((weak)) volatile uint64_t cs_native4k_digest_bytes = 0;
+__attribute__((weak)) volatile uint64_t cs_native4k_digest_cpu = 0;
+__attribute__((weak)) volatile uint64_t cs_native4k_digest_wall = 0;
+__attribute__((weak)) volatile uint64_t cs_native4k_record_ticks = 0;
+__attribute__((weak)) void (*native_adreno_bo_hook)(const void *) = nullptr;
+__attribute__((weak)) volatile uint64_t (*native_adreno_tl)[8] = nullptr;
+__attribute__((weak)) volatile uint32_t native_adreno_tl_cap = 0;
+__attribute__((weak)) volatile uint32_t native_aes_fairplay_key_uses = 0;
+__attribute__((weak)) volatile uint32_t native_aes_last_unsupported_selector = 0;
+__attribute__((weak)) volatile uint32_t native_aes_nonce_key_uses = 0;
+__attribute__((weak)) volatile uint32_t native_aes_registered = 0;
+__attribute__((weak)) volatile uint32_t native_aes_unsupported_key = 0;
+__attribute__((weak)) volatile uint32_t native_cpufreq_count = 0;
+__attribute__((weak)) void *native_cpufreq_ring = nullptr;
+__attribute__((weak)) volatile uint32_t native_touch_report_count = 0;
+__attribute__((weak)) volatile uint64_t *native_touch_report_ring = nullptr;
+__attribute__((weak)) volatile uint32_t native_vmm_hide_hits = 0;
+__attribute__((weak)) volatile uint32_t sheng_idle_disallowed = 0;
+__attribute__((weak)) volatile uint32_t sheng_idle_enter = 0;
+__attribute__((weak)) volatile uint32_t sheng_idle_sigp_cleared = 0;
+__attribute__((weak)) volatile uint32_t sheng_idle_sigp_refused = 0;
+__attribute__((weak)) void (*sheng_pmu_fixup)(void) = nullptr;
+__attribute__((weak)) void (*sheng_sb_wait_hook)(unsigned, uint64_t, unsigned, int, uint32_t) = nullptr;
+__attribute__((weak)) uint64_t sheng_sb_wait_tid = 0;
+__attribute__((weak)) void (*sheng_unnest_hook)(uint64_t, uint64_t) = nullptr;
+__attribute__((weak)) void (*sheng_user_exit_hook)(int, int, uint32_t, uint64_t, const char *, const char *) = nullptr;
+__attribute__((weak)) void (*sheng_user_fault_hook)(int, const int64_t *, unsigned) = nullptr;
+__attribute__((weak)) volatile uint32_t vt_host_error_stage = 0;
+__attribute__((weak)) volatile uint32_t vt_host_errors = 0;
+__attribute__((weak)) volatile uint32_t vt_host_frames_dropped = 0;
+__attribute__((weak)) volatile uint32_t vt_host_frames_in = 0;
+__attribute__((weak)) volatile uint32_t vt_host_frames_out = 0;
+__attribute__((weak)) volatile uint32_t vt_host_sessions = 0;
+__attribute__((weak)) volatile uint32_t vt_paravirt_messages = 0;
+__attribute__((weak)) volatile uint32_t vt_paravirt_opens = 0;
+__attribute__((weak)) volatile uint32_t vt_paravirt_refused = 0;
+__attribute__((weak)) volatile uint32_t vt_paravirt_stage = 0;
+}
+""".replace("__REQ_LAYOUT__", f"{R['rect0']},{R['rect1']},{R['masks']},{R['options']},{R['dims']},{R['surfaces']}"))
     compile_cpp(support, out_dir / "LegacyDisplaySupport27.o")
 
     ks_src = ROOT / "kits/sheng/KeyStoreProbe.cpp"
