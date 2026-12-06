@@ -95,3 +95,20 @@
      - 实证理由：SM8750 (`piano`) 和 SM8850 (`data-a-live`) 已在同代 Gen8 (`0x4405xxxx`) 上跑穿全部路径，且可在 **Linux 宿主上先用 Mesa `drm-shim`（冒充 `0x44051401`）+ `spirv-val` 离线跑通全部 iOS 27 `QuartzCore` 着色器编译验证**，零风险验证编译器与 IR3 编码，无需盲测真机。
      - 硬件验证按 `data-a-live` 实证分级：先在 `images/super.img` 提取 `gen81100` GMU/ZAP 签名固件，按 S1–S15（上电 → GMU HFI → ZAP → SMMU → CP Ring → 简单 Clear/Triangle）逐级打通。
    - **Stage-4B（极致性能与 120 Hz 低内存）**：待 Stage-4A 跑稳且内核 `NativeAdrenoABI v2` 成熟后，再将 `UniXNU/NativeMetal` 的 `pm4-a740` 后端扩展为 `pm4-a850`，切换至零 Vulkan/Turnip 的纯原生 `NativeAdrenoMetalV2.bundle`。
+
+---
+
+## 三、同家族平台（SM8750 / SM8850 / SM8975）Stage-3/4 高频故障与实证修法速查表
+
+汇总自 `lenzhang/UniXNU-xiaomipad8pro`（SM8750 Gunyah EL1）、`5aaee9/tb322fc-unixnu-macos`（SM8750P Oryon）、`yzddmr6/onepluspad-2pro-macos`（SM8750 完整日常版）、`IssacL04/UniXNU-Pagani-Drivers`（Synaptics S3910 TCM SPI）与 `ShueiTsuki/data-a-live`（SM8850），用于本机 Stage-3/4 复现异常时**直接对号入座**：
+
+| 故障域 | 典型症状 / 报错 | 社区实证根因 | 标准修法（本机直接复用） |
+| :--- | :--- | :--- | :--- |
+| **SPMI PMIC 并发竞态** | 按键/ADC/充电/Wi-Fi 偶尔读出 `status 0x9 (done+dropped)` 或**返回 OK 但寄存器值错乱** (`TYPE=0x00/0x04`) | 多个 kext 各自直接敲 `spmi@c400000` (EE 0) 无串行锁 (`xiaomipad8pro/docs/spmi-lock.md`) | 所有 PMIC 访问必须经由**唯一共享串行锁 (`SpmiArbiter`)**，严禁多驱动并发读写 SPMI |
+| **RPMh DRV2 TCS 踩槽** | 触控上电 (`L4B`/`L14B`) 或外设供电偶尔超时/无响应 | `apps_rsc@0x18920000` DRV2 TCS 槽被触控/显示/Wi-Fi/GPU 共用 (`PaganiInput/Drv2Lock.h`) | 全局自旋/互斥锁保护 DRV2 TCS 写入与完成等待；查 `cmd-db@0x81c60000` 获取准确地址 |
+| **Synaptics TCM 触控无响应或手势失效** | SPI 读回全 `0x00`/`0xFF`、有坐标但划不开锁屏/多指手势失效 | 1. 未关 HBP raw 模式改选控制器端 LBP 模式，或读取时 TX 未发 `0xFF`；<br>2. TouchComm v2 重试丢了 sequence bit 或未验 CRC6/CRC16；<br>3. HID 报告漏设 **`Touch Valid (0x47) = 1`** 导致 `IOHIDEventDriver` 判为手掌误触！ | 1. 直接复用 `PaganiInput/S3910.c` + `QcomGeniSpi`；<br>2. HID 描述符每个触点强制带 `Touch Valid (0x47)=1`，坐标归一化 `0..32767`；<br>3. 运行时接管 `com.apple.iokit.IOHIDFamily` `IOHIDDevice`（`gMetaClass=0xfffffff00b954580`, 207 槽, 实例 `0xd0`）实现零链接符号接入 |
+| **电池与 Type-C 共用 GLINK 通道** | 开真实电池后 USB-C 角色切换或充电状态丢失 | `PMIC_RTR_ADSP_APPS` 通道同时承载 `owner=0x800a` (`qcom_battmgr`)、`0x800b` (UCSI)、`0x800c` (PAN 通知) (`tb322fc/Tb322fcBattery.cpp`) | 在同一驱动内持有通道并按 `owner` 字段解复用；Stage-3A 先发 `AppleSmartBattery (IOPMPowerSource)` 稳定状态栏，Stage-3B 接入 ADSP PAS + GLINK |
+| **GOP 软合成极慢 (~3 fps)** | `sheng-fb: copy 13 MB in 356 ms` | `splash_region` (`0xF8C60000..0xFB760000`) 在 `gDramBase` 之外，`wimg_to_pte` 把 `VM_WIMG_WCOMB` 降级为 `Device-nGnRE` | 在 `pmap.c` 强制 `splash_region` 走 `CACHE_ATTRINDX_WRITECOMB \| SH_OUTER_MEMORY`（已合入 `nx819j-scanout-writecombine.patch`） |
+| **4K 内核大内存扩容崩 KVA / `__DATA_CONST`** | 扩容至 6–12 GiB 后 `kmem_range_init` 下溢，或 `BOOTSTRAP_TABLE_SIZE=48` 撑爆 `__DATA_CONST` | 1. 4K 内核总 KVA 仅 48 GiB，默认 `ZONE_MAP_VA_SIZE=24G`；<br>2. `bootstrap_pagetables` 在 `__DATA_CONST` 内，48 页增重 128 KiB 撞 `first_kext_const`；<br>3. arm64 XNU `pa_valid` 仅支持单段连续窗 (`docs/extra-ram.md`) | 1. `ZONE_MAP_VA_SIZE` 降至 `16G`（释放 +8 GiB KVA）；<br>2. `BOOTSTRAP_TABLE_SIZE` 精确取 `18` 页（覆盖 6–10 GiB 且留 22 KiB 裕量）；<br>3. 早期调试 KVA 迁至 `L1[56/57]`；未来 >7.5 GiB 可把低地址 `0x80000000` 碎片用作驱动私有 DMA/视频池 |
+| **轮询驱动导致高热与待机耗电** | 8 核永远无法进 WFI，机身发烫掉电 | 固定 1ms/10ms 轮询阻塞空闲路径 (`docs/power-irq.md`) + BCM2837 WFI set/way L1D 刷缓存风暴 (`tb322fc/0003`) | 1. 未切 ESPI 前统一采用**自适应轮询**（活动 8–10ms，静默 1s 后降为 40–50ms）；<br>2. 后续补齐 `ArmCpu` GICv3.1 ESPI + Oryon WFI 跳过 set/way 刷缓存 |
+| **高通受保护内存误触即硬重启** | 访问某段物理地址瞬间黑屏硬复位 | Gunyah / TZ carve-out (`gunyah_hyp`/`smem`/`tfa`/`qtee`/`splash`) 不可被 XNU 映射为 Normal Cacheable (`SWEET_LESSONS.md`) | 严格把 XNU 窗口限定在 `0x8C0000000` 干净高地址常规内存内，`reserved-memory` 全标 `no-map` |

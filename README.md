@@ -53,7 +53,6 @@ efiloader/
 │   ├── plan_multiboot_gpt.py          # LUN4 保留尾区无损多系统 GPT 生成与 CRC32 校验脚本
 │   ├── plan_lun0_ios_gpt.py           # LUN0 缩容 userdata 切分 64 GiB ios_userdata GPT 与 rawprogram 生成器
 │   ├── build_local_ios_userdata.py    # 本地解包 IPSW (.dmg.aea) 并构建 ios_userdata SHNGROOT v2 刷机镜像
-│   ├── flash_sparse_stream.py         # 实验性分片 Sparse 刷写脚本（注：>4 GiB 镜像推荐直接走 EDL rawprogram0）
 │   ├── mk_efi_esp_4k.py               # 4K 扇区 512 MiB FAT32 Android Sparse ESP 镜像生成器
 │   ├── extract_qcom_fw.py             # 离线从 images/ 提取合并 Linux remoteproc (.mbn) 与 Wi-Fi Fig 固件
 │   ├── templates/qmcs_bpb_4k.bin      # 4 KiB 扇区 0 BPB 模板
