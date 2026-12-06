@@ -32,7 +32,7 @@ index ec136cc..9dac57b 100644
 +	if (boot_ttbr1 != 0) {
 +		uint64_t cur_ttbr1 = ({ uint64_t _tt; __asm__ volatile("mrs %0, TTBR1_EL1" : "=r"(_tt)); _tt; }) & 0x0000fffffffffffeULL;
 +		if (cur_ttbr1 == boot_ttbr1) {
-+			return (volatile char *)((((uintptr_t)0xfffffff0ULL) << 32) | 0xc0100000ULL);
++			return (volatile char *)((((uintptr_t)0xfffffffeULL) << 32) | 0x00100000ULL);
 +		}
 +	}
 +	return NULL;
@@ -46,7 +46,7 @@ index ec136cc..9dac57b 100644
 +	if (boot_ttbr1 == 0 || cur_ttbr1 != boot_ttbr1) {
 +		return;
 +	}
-+	volatile uint32_t *fb = (volatile uint32_t *)((((uintptr_t)0xfffffff1ULL) << 32) | 0x0007a000ULL);
++	volatile uint32_t *fb = (volatile uint32_t *)((((uintptr_t)0xfffffffeULL) << 32) | 0x4007a000ULL);
 +	uint32_t y0 = band_idx * 24U;
 +	for (uint32_t y = y0; y < y0 + 24U; y++) {
 +		volatile uint32_t *row = fb + (size_t)y * 1216U;

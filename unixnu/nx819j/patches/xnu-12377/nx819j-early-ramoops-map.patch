@@ -18,11 +18,11 @@ index 3f42af8..c407e13 100644
 +Lnx819j_early_el1_sync_exc:
 +	/* NX819J: caught fatal synchronous exception / SError while TPIDR_EL1 == 0!
 +	 * Dump ESR_EL1, ELR_EL1, FAR_EL1, LR, SCTLR_EL1 to Non-Cacheable ramoops
-+	 * KVA 0xfffffff0c0100000 and paint a Magenta band on GOP KVA. */
++	 * KVA 0xfffffffe00100000 and paint a Magenta band on GOP KVA. */
 +	mov		x19, lr
 +	movz	x2, #0xFFFF, lsl #48
-+	movk	x2, #0xFFF0, lsl #32
-+	movk	x2, #0xC010, lsl #16
++	movk	x2, #0xFFFE, lsl #32
++	movk	x2, #0x0010, lsl #16
 +	movz	x3, #0x000E, lsl #16
 +	add		x3, x2, x3
 +1:
@@ -54,8 +54,8 @@ index 3f42af8..c407e13 100644
 +	dsb		sy
 +	/* Paint Magenta band (rows 96..119, 0x00FF00FF) on GOP KVA */
 +	movz	x1, #0xFFFF, lsl #48
-+	movk	x1, #0xFFF1, lsl #32
-+	movk	x1, #0x0007, lsl #16
++	movk	x1, #0xFFFE, lsl #32
++	movk	x1, #0x4007, lsl #16
 +	movk	x1, #0xA000
 +	movz	x2, #0x2000
 +	movk	x2, #0x0007, lsl #16
@@ -247,8 +247,8 @@ index b1396a5..36a3692 100644
 +
 +Lnx819j_puts_kva:
 +	movz	x2, #0xFFFF, lsl #48
-+	movk	x2, #0xFFF0, lsl #32
-+	movk	x2, #0xC010, lsl #16
++	movk	x2, #0xFFFE, lsl #32
++	movk	x2, #0x0010, lsl #16
 +
 +Lnx819j_puts_common:
 +	movz	x3, #0x000E, lsl #16
@@ -353,34 +353,35 @@ index b1396a5..36a3692 100644
  	adrp	x25, EXT(bootstrap_pagetables)@page	// Get the start of the page tables
  	ldr		x26, [x20, BA_BOOT_FLAGS]			// Get the kernel boot flags
  
-@@ -624,14 +779,61 @@ Lkernelcache_base_found:
+@@ -624,14 +779,62 @@ Lkernelcache_base_found:
  	lsr		x5,  x24, #(ARM_TT_L2_SHIFT)
  	create_bootstrap_mapping x14, x15, x5, x3, x2, x9, x10, x11, x12, x13
  
-+	/* NX819J: map ramoops (PA 0xD7C00000 -> KVA 0xfffffff0c0000000, so
-+	 * 0xD7D00000 = 0xfffffff0c0100000) as Normal Non-Cacheable (AttrIdx=1, 0x605)
-+	 * so post-MMU writes bypass D-cache and survive forced power resets! */
++	/* NX819J: map ramoops (PA 0xD7C00000 -> KVA 0xfffffffe00000000, so
++	 * 0xD7D00000 = 0xfffffffe00100000, L1[56]) as Normal Non-Cacheable (AttrIdx=1, 0x605)
++	 * so post-MMU writes bypass D-cache and stay clear of up to 56 GiB physmap! */
 +	add		x2, x2, PGBYTES
 +	add		x10, x25, #(BOOTSTRAP_TABLE_BYTES >> 12), lsl #12
 +	cmp		x2, x10
 +	b.hs	Lbootstrap_tables_exhausted
 +	movz	x14, #0xFFFF, lsl #48
-+	movk	x14, #0xFFF0, lsl #32
-+	movk	x14, #0xC000, lsl #16
++	movk	x14, #0xFFFE, lsl #32
++	movk	x14, #0x0000, lsl #16
 +	create_l1_table_entry x14, x3, x2, x9, x10, x11
 +	movz	x12, #0x0605
 +	movk	x12, #0xD7C0, lsl #16
 +	movk	x12, #0x0060, lsl #48
 +	str		x12, [x2, #0]
 +
-+	/* NX819J: map GOP FB (PA 0xF8C00000..0xF9A00000 -> KVA 0xfffffff100000000,
-+	 * so 0xF8C7A000 = 0xfffffff10007a000) as Normal Non-Cacheable (7 x 2 MiB) */
++	/* NX819J: map GOP FB (PA 0xF8C00000..0xF9A00000 -> KVA 0xfffffffe40000000,
++	 * so 0xF8C7A000 = 0xfffffffe4007a000, L1[57]) as Normal Non-Cacheable (7 x 2 MiB) */
 +	add		x2, x2, PGBYTES
 +	add		x10, x25, #(BOOTSTRAP_TABLE_BYTES >> 12), lsl #12
 +	cmp		x2, x10
 +	b.hs	Lbootstrap_tables_exhausted
 +	movz	x14, #0xFFFF, lsl #48
-+	movk	x14, #0xFFF1, lsl #32
++	movk	x14, #0xFFFE, lsl #32
++	movk	x14, #0x4000, lsl #16
 +	create_l1_table_entry x14, x3, x2, x9, x10, x11
 +	movz	x12, #0x0605
 +	movk	x12, #0xF8C0, lsl #16
@@ -467,8 +468,8 @@ index b1396a5..36a3692 100644
 +	bl		Lnx819j_puts_kva
 +	mov		lr, x17
 +	movz	x1, #0xFFFF, lsl #48
-+	movk	x1, #0xFFF1, lsl #32
-+	movk	x1, #0x0007, lsl #16
++	movk	x1, #0xFFFE, lsl #32
++	movk	x1, #0x4007, lsl #16
 +	movk	x1, #0xA000
 +	movz	x2, #0x9000
 +	movk	x2, #0x0003, lsl #16

@@ -38,3 +38,9 @@ nx819j-kernel-stack-alignment.patch
 
 # 10. Avoid 19.2 MHz arch timer truncation in absolutetime_to_microtime (prevents microtime drift / APFS negative tx_flush).
 nx819j-oryon-19m2-rtclock.patch
+
+# 11. Force SM8975 splash/GOP framebuffer (0xf8c60000..0xfb760000) to Normal Write-Combine (~70-100x faster frame copies).
+nx819j-scanout-writecombine.patch
+
+# 12. Raise 4K bootstrap table pool to 48 pages and lower ZONE_MAP_VA_SIZE to 16 GiB for 6-12 GiB RAM.
+nx819j-bootstrap-tables-16g.patch
