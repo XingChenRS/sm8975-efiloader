@@ -491,8 +491,9 @@ public:
 
     # Support + clean no-op stubs for board peripherals not yet linked in Stage 2 (Adreno/Touch/Audio/WiFi/BT)
     support = out_dir / "LegacyDisplaySupport27.cpp"
-    support.write_text("""// SPDX-License-Identifier: BSD-2-Clause-Patent
+    support.write_text(r"""// SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <IOKit/IOMemoryDescriptor.h>
+#include <libkern/libkern.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
@@ -526,7 +527,7 @@ extern "C" OSObject *native_legacy_default_surface_create(OSObject *root,uint32_
           native_legacy_surface_stride(surface)==stride && native_legacy_surface_format(surface)==0x42475241 &&
           native_legacy_surface_planes(surface)==0;
     printf("nx819j-fb: default surface %p status 0x%x valid %u %ux%u stride %llu bytes %llu\n",
-           surface,status,valid,width,height,stride,bytes);
+           surface,status,valid,width,height,(unsigned long long)stride,(unsigned long long)bytes);
     if(!valid){surface->release();return nullptr;}
     return surface;
 }
