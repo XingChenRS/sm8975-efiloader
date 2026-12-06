@@ -82,18 +82,20 @@ def patch_sheng_ufs_dir(ufs_dir: Path) -> None:
 
 
 def patch_fileset_layout(layout_py: Path) -> None:
-    """Allow __DATA_CONST to borrow free 16K pages from the tail of __PRELINK_TEXT
-    and map 8-byte __LASTDATA_CONST to exact 4K pages so Stage-2 iPhone17,2 fits cleanly."""
+    """Allow __DATA_CONST to borrow free 16K pages from __PRELINK_TEXT tail,
+    map 8-byte __LASTDATA_CONST to exact 4K pages, and allow __DATA to borrow
+    free 16K pages from the empty __TEXT_EXEC..__DATA gap so Stage-2 iPhone17,2 fits cleanly."""
     if not layout_py.is_file():
         return
     txt = layout_py.read_text()
-    marker = "# [nx819j-data-const-headroom]"
-    if marker in txt:
-        return
-    old = """        const = self.roots['__DATA_CONST']
+    changed = False
+
+    marker_dc = "# [nx819j-data-const-headroom]"
+    if marker_dc not in txt:
+        old_dc = """        const = self.roots['__DATA_CONST']
         self.reserve('__DATA_CONST', const['va'])
         self.reserve('__LASTDATA_CONST', align(self.end('__DATA_CONST')))"""
-    new = """        const = self.roots['__DATA_CONST']
+        new_dc = """        const = self.roots['__DATA_CONST']
         # [nx819j-data-const-headroom]
         first_kext_const = min(
             (b for b, e in self.occupied if const['va'] <= b < const['va'] + const['size']),
@@ -132,10 +134,78 @@ def patch_fileset_layout(layout_py: Path) -> None:
             f"(used={ldc_used:#x}), first_kext_const={first_kext_const:#x}",
             flush=True,
         )"""
+        if old_dc not in txt:
+            raise RuntimeError(f"Could not locate __DATA_CONST placement block in {layout_py}")
+        txt = txt.replace(old_dc, new_dc, 1)
+        changed = True
+
+    marker_data = "# [nx819j-data-seg-headroom]"
+    if marker_data not in txt:
+        old_data = "        self.reserve('__DATA', self.roots['__DATA']['va'])"
+        new_data = """        # [nx819j-data-seg-headroom]
+        data = self.roots['__DATA']
+        first_kext_data = min(
+            (b for b, e in self.occupied if data['va'] <= b < data['va'] + data['size']),
+            default=data['va'] + data['size'],
+        )
+        data_span = self.segment('__DATA')['size']
+        if data['va'] + data_span > first_kext_data:
+            code_limit = align(max(code_end, self.end('__LAST')), PAGE)
+            occ_below = max(
+                [code_limit]
+                + [e for b, e in self.occupied if code_limit <= b < data['va']]
+                + [e for b, e in self.occupied if b < code_limit < e]
+            )
+            avail_gap = data['va'] - align(occ_below, PAGE)
+            need_shift = align((data['va'] + data_span) - first_kext_data, PAGE)
+            shift = min(max(0, avail_gap), max(0, need_shift))
+            if shift:
+                data['va'] -= shift
+                data['fileoff'] -= shift
+                data['size'] += shift
+                data['filesize'] += shift
+                print(
+                    f"[fileset_layout] Borrowed {shift:#x} B from __TEXT_EXEC..__DATA gap -> "
+                    f"__DATA@{data['va']:#x} (span={data_span:#x}, first_kext_data={first_kext_data:#x})",
+                    flush=True,
+                )
+        self.reserve('__DATA', data['va'])
+        print(
+            f"[fileset_layout] __DATA={self.placements['__DATA']:#x}..{self.end('__DATA'):#x} "
+            f"(span={data_span:#x}), first_kext_data={first_kext_data:#x}",
+            flush=True,
+        )"""
+        if old_data not in txt:
+            raise RuntimeError(f"Could not locate __DATA placement line in {layout_py}")
+        txt = txt.replace(old_data, new_data, 1)
+        changed = True
+
+    if changed:
+        layout_py.write_text(txt)
+        print(f"[stage2] Patched fileset_layout.py headroom -> {layout_py}")
+
+
+def patch_fileset_segmented(seg_py: Path) -> None:
+    """Keep root section sizes clamped within their parent segment when __PRELINK_TEXT shrinks."""
+    if not seg_py.is_file():
+        return
+    txt = seg_py.read_text()
+    marker = "# [nx819j-clamp-sect-size]"
+    if marker in txt:
+        return
+    old = """                    if fileoff:
+                        struct.pack_into('<I', blob, s+48, fileoff+delta)"""
+    new = """                    if fileoff:
+                        struct.pack_into('<I', blob, s+48, fileoff+delta)
+                    # [nx819j-clamp-sect-size]
+                    sect_size, = struct.unpack_from('<Q', blob, s+40)
+                    max_sect = (segment['va'] + segment['size']) - (address + delta)
+                    if sect_size > max_sect:
+                        struct.pack_into('<Q', blob, s+40, max_sect)"""
     if old not in txt:
-        raise RuntimeError(f"Could not locate __DATA_CONST placement block in {layout_py}")
-    layout_py.write_text(txt.replace(old, new, 1))
-    print(f"[stage2] Patched fileset_layout.py headroom -> {layout_py}")
+        raise RuntimeError(f"Could not locate patch_headers section loop in {seg_py}")
+    seg_py.write_text(txt.replace(old, new, 1))
+    print(f"[stage2] Patched fileset_segmented.py section clamp -> {seg_py}")
 
 
 class ChunkStream(io.RawIOBase):
@@ -256,6 +326,12 @@ def main() -> int:
         *sorted((unixnu_root / "out/feeds").glob("XnuPrelink-*/fileset_layout.py")),
     ):
         patch_fileset_layout(flp)
+    for fsp in (
+        unixnu_root / "kits/XnuPrelink/fileset_segmented.py",
+        out_root / "tree/kits/XnuPrelink/fileset_segmented.py",
+        *sorted((unixnu_root / "out/feeds").glob("XnuPrelink-*/fileset_segmented.py")),
+    ):
+        patch_fileset_segmented(fsp)
 
     # Keep out_root/tree/kits/* and out_root/tree/scripts/* as symlinks so tree.assemble() can unlink & refresh them!
     for kit_name in ("nx819j", "sheng"):
