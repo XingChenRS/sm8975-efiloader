@@ -1,6 +1,7 @@
 # UniXNU Format-2 Device Tree & Profile for RedMagic 12 (`NX819J`, SM8975)
 
-> **实时适配进度、故障复盘与接力路线图**：请优先阅读 [../../docs/BRINGUP_STATUS.md](../../docs/BRINGUP_STATUS.md)。
+> **实时适配进度、故障复盘与接力路线图**：请优先阅读 [../../docs/BRINGUP_STATUS.md](../../docs/BRINGUP_STATUS.md)。  
+> **Stage-2 (`launchd`/`SpringBoard`) 故障树与 SM8975 GPU 跨代实证知识库**：见 [../../docs/UNIXNU_STAGE2_TO_GPU_KB.md](../../docs/UNIXNU_STAGE2_TO_GPU_KB.md)。
 
 本目录为 RedMagic 12 (`NX819J`, Qualcomm SM8975 / Hawi) 的 **UniXNU Format-2** 设备配置，配合根仓库 `BootMenu.efi`（`SfbMemFixupLib` + `ramoops@0xD7D00000`）与 LUN4 `efi_esp` / LUN0 `ios_userdata` (64 GiB) 使用，**无需重写 Mu-Silicium UEFI 或修改 Android `boot.img`**。
 

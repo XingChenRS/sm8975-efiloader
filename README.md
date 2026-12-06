@@ -11,10 +11,12 @@
 | 文档 | 内容摘要 |
 | :--- | :--- |
 | **[docs/BRINGUP_STATUS.md](docs/BRINGUP_STATUS.md)** | **Linux 7.4+ 与 UniXNU (iOS 27 `arm64e`) 实时适配进度总账、已修复/未修复故障复盘、根因分析、避坑准则与接力手册** |
+| **[docs/UNIXNU_STAGE2_TO_GPU_KB.md](docs/UNIXNU_STAGE2_TO_GPU_KB.md)** | **UniXNU Stage-2 (`launchd`/`SpringBoard`) 故障树、跨代原生 Metal GPU (SM8550→SM8750→SM8850→SM8975 `Adreno 850v2`) 实证知识库** |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 总体架构树、运行时状态机、SM8975 (UEFI 7.0 / OSSUEFI 3.2) 兼容适配细节、GOP UI 与生命周期安全设计 |
 | [docs/BUILD_OPTIONS.md](docs/BUILD_OPTIONS.md) | `full` vs `minimal` 双配置差异、`ENABLE_PMIC_WDOG_DISABLE` 与 `ENABLE_NVRAM_PERSIST` 编译开关及构建命令 |
 | [docs/TARGETS.md](docs/TARGETS.md) | 按 Target 编译规范（`redmagic-sm8975` / `vivo-pd2606`）、`target.json` 协议、驱动子变体扩展规范 |
 | [docs/PERSISTENCE_PLAN.md](docs/PERSISTENCE_PLAN.md) | 标准 UEFI `BootOrder`/`BootNext` 维护、Authenticode 双签规范与红魔 SM8975 NVRAM 实测结论 |
+| [docs/LINUXLOADER_PATCH_NO_UNLOCK.md](docs/LINUXLOADER_PATCH_NO_UNLOCK.md) | `patch-no-unlock`（绕过解锁警告/状态检查）与 LinuxLoader 内存补丁技术笔记 |
 | [docs/SM8975_HARDWARE_BASELINE.md](docs/SM8975_HARDWARE_BASELINE.md) | SM8975 (`Hawi` / `NX819J`) 硬件与固件基线（CPU/GICv3.1 ESPI/内存图/GOP/UFS/USB/触控/Wi-Fi/Ramoops，供主线 Linux 7.4+ 与 UniXNU 共用） |
 | [docs/MULTIBOOT_STORAGE_PLAN.md](docs/MULTIBOOT_STORAGE_PLAN.md) | LUN4 保留尾区无损多系统分区方案 + LUN0 缩容 `userdata` 切分 64 GiB 给 iOS 27 (`ios_userdata`) 方案与一键回滚流程 |
 | [docs/UNIXNU_PORTING_PREP.md](docs/UNIXNU_PORTING_PREP.md) | UniXNU Format-2 (`nx819j`) 架构对照、同代 SM8850/SM8750 复用蓝图与分阶段演进设计 |
@@ -50,6 +52,7 @@ efiloader/
 │   ├── plan_multiboot_gpt.py          # LUN4 保留尾区无损多系统 GPT 生成与 CRC32 校验脚本
 │   ├── plan_lun0_ios_gpt.py           # LUN0 缩容 userdata 切分 64 GiB ios_userdata GPT 与 rawprogram 生成器
 │   ├── build_local_ios_userdata.py    # 本地解包 IPSW (.dmg.aea) 并构建 ios_userdata SHNGROOT v2 刷机镜像
+│   ├── flash_sparse_stream.py         # 实验性分片 Sparse 刷写脚本（注：>4 GiB 镜像推荐直接走 EDL rawprogram0）
 │   ├── mk_efi_esp_4k.py               # 4K 扇区 512 MiB FAT32 Android Sparse ESP 镜像生成器
 │   ├── extract_qcom_fw.py             # 离线从 images/ 提取合并 Linux remoteproc (.mbn) 与 Wi-Fi Fig 固件
 │   ├── templates/qmcs_bpb_4k.bin      # 4 KiB 扇区 0 BPB 模板

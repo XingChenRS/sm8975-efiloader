@@ -1,8 +1,11 @@
 # Build outputs, extracted partition dumps, and binaries
+/.cache_tools/
 /dist/
 /dumps/
 /images/
 /driver/target/
+/release/out/
+/release/driver/target/
 *.efi
 *.img
 
