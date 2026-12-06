@@ -55,23 +55,23 @@ def patch_sheng_ufs_dir(ufs_dir: Path) -> None:
 
     # 2. SmmuTakeover.h:
     #    (a) SM8975 apps_smmu has 128 global pages + 81 context banks (0xd1000 <= 0x100000)
-    #    (b) RedMagic 12 (NX819J) UEFI leaves an exact-match SMR for UFS SID 0x60 at SMR[2]=0x80000060,
-    #        S2CR[2]=0x00040002 (TYPE=TRANS, NSCFG=1, CBNDX=2). Allow retargeting an existing unique
-    #        mask==0 SMR slot to our clean unused top bypass bank (preserving upper S2CR attr bits),
-    #        with readback check on TYPE+CBNDX and safe fallback if Gunyah locks S2CR[slot] to an
-    #        already-exclusive SCTLR.M==0 bypass bank.
+    #    (b) RedMagic 12 (NX819J) UEFI ALREADY configures a Gunyah-authorized VA64 bypass bank for
+    #        UFS SID 0x60: SMR[2]=0x80000060, S2CR[2]=0x00000002 (Bank 2), CBAR[2]=0x0001f030
+    #        (S1_TRANS_S2_BYPASS, MEMATTR=0xF, VMID=0x30), CBA2R[2]=1 (VA64), SCTLR[2]=0x0a9f00e0
+    #        (M=0, Inner-Shareable). Moving SID 0x60 to Bank 80 (VMID=0x00, SCTLR=0) stalled DMA!
+    #        Preserve any existing exact-match VA64 bypass bank completely untouched.
     smmu_h = ufs_dir / "SmmuTakeover.h"
     if smmu_h.is_file():
         stxt = smmu_h.read_text().replace("0xd0000", "0x100000")
-        if "bool retarget = false;" not in stxt:
+        if "bool preserveExisting = false;" not in stxt:
             old_struct = "  bool reuse = false;\n  const char *error = nullptr;"
-            new_struct = "  bool reuse = false;\n  bool retarget = false;\n  const char *error = nullptr;"
+            new_struct = "  bool reuse = false;\n  bool preserveExisting = false;\n  const char *error = nullptr;"
             if old_struct not in stxt:
                 raise RuntimeError(f"Could not patch UfsSmmuPlan struct in {smmu_h}")
             stxt = stxt.replace(old_struct, new_struct, 1)
 
             old_free = "    if (!(smr & 0x80000000U)) {\n      if (!p.reuse) p.slot = i;\n      continue;\n    }"
-            new_free = "    if (!(smr & 0x80000000U)) {\n      if (!p.reuse && !p.retarget) p.slot = i;\n      continue;\n    }"
+            new_free = "    if (!(smr & 0x80000000U)) {\n      if (!p.reuse && !p.preserveExisting) p.slot = i;\n      continue;\n    }"
             if old_free not in stxt:
                 raise RuntimeError(f"Could not patch free-slot check in {smmu_h}")
             stxt = stxt.replace(old_free, new_free, 1)
@@ -83,7 +83,7 @@ def patch_sheng_ufs_dir(ufs_dir: Path) -> None:
         p.error = "conflicting UFS stream mapping"; return p;
       }
       p.reuse = true; p.slot = i;
-    }"""
+    } else if (ourBank) {"""
             new_match = """    if (match) {
       ++matches;
       if (matches > 1 || mask) {
@@ -91,74 +91,64 @@ def patch_sheng_ufs_dir(ufs_dir: Path) -> None:
         p.error = "conflicting UFS stream mapping"; return p;
       }
       if (ourBank) {
-        p.reuse = true; p.retarget = false; p.slot = i; p.smr = smr; p.s2cr = s2cr;
+        p.reuse = true; p.slot = i; p.smr = smr; p.s2cr = s2cr;
+      } else if (((s2cr >> 16) & 3U) == 0U) {
+        unsigned eb = s2cr & 255U;
+        if (eb < banks) {
+          uint32_t eCbar = read(0x1000 + 4 * eb);
+          uint32_t eCba2r = read(0x1800 + 4 * eb);
+          uint32_t eSctlr = read((p.pages + eb) * 4096U);
+          if ((((eCbar >> 16) & 3U) == 1U) && ((eCba2r & 1U) == 1U) && ((eSctlr & 1U) == 0U)) {
+            p.bank = eb; p.slot = i; p.smr = smr; p.s2cr = s2cr;
+            p.reuse = true; p.preserveExisting = true;
+            continue;
+          }
+        }
+        p.slot = i; p.smr = smr; p.s2cr = s2cr;
+        p.error = "conflicting UFS stream mapping"; return p;
       } else {
-        p.retarget = true; p.slot = i; p.smr = smr; p.s2cr = s2cr;
+        p.slot = i; p.smr = smr; p.s2cr = s2cr;
+        p.error = "conflicting UFS stream mapping"; return p;
       }
-    }"""
+    } else if (ourBank && !p.preserveExisting) {"""
             if old_match not in stxt:
                 raise RuntimeError(f"Could not patch match branch in {smmu_h}")
             stxt = stxt.replace(old_match, new_match, 1)
 
-            old_cfg = """  if (!p.reuse) {
-    write(0xc00 + 4 * p.slot, p.bank);
-    if (read(0xc00 + 4 * p.slot) != p.bank) return "SMMU stream context readback";
-    write(0x800 + 4 * p.slot, 0x80000000U | stream);
-  }
-  if (read(0x800 + 4 * p.slot) != (0x80000000U | stream) ||
-      read(0xc00 + 4 * p.slot) != p.bank)
-    return "SMMU stream mapping readback";"""
-            new_cfg = """  auto s2crMatchesBank = [](uint32_t v, unsigned bank) {
-    return (((v >> 16) & 3U) == 0U) && ((v & 255U) == bank);
-  };
-  unsigned activeBank = p.bank;
-  if (!p.reuse) {
-    uint32_t targetS2cr = p.retarget ? ((p.s2cr & 0xfffc0000U) | p.bank) : p.bank;
-    write(0xc00 + 4 * p.slot, targetS2cr);
-    uint32_t rbS2cr = read(0xc00 + 4 * p.slot);
-    if (!s2crMatchesBank(rbS2cr, p.bank)) {
-      if (p.retarget && (((rbS2cr >> 16) & 3U) == 0U)) {
-        unsigned origBank = rbS2cr & 255U;
-        unsigned origCb = (p.pages + origBank) * 4096U;
-        uint32_t idr0 = read(0x20);
-        unsigned cnt = idr0 & 255U;
-        if (cnt > 128U) cnt = 128U;
-        bool shared = false;
-        for (unsigned j = 0; j < cnt; ++j) {
-          if (j == p.slot) continue;
-          uint32_t jsmr = read(0x800 + 4 * j);
-          if (!(jsmr & 0x80000000U)) continue;
-          uint32_t js2cr = read(0xc00 + 4 * j);
-          if ((((js2cr >> 16) & 3U) == 0U) && ((js2cr & 255U) == origBank)) {
-            shared = true;
-            break;
-          }
-        }
-        if (!shared && (read(origCb) & 1U) == 0U) {
-          if (read(0x1800 + 4 * origBank) != 1U) write(0x1800 + 4 * origBank, 1U);
-          if (read(origCb) != 0U) write(origCb, 0U);
-          if ((read(origCb) & 1U) == 0U && (read(0x1800 + 4 * origBank) & 1U) == 1U) {
-            activeBank = origBank;
-          } else {
-            return "SMMU orig bypass bank readback";
-          }
-        } else {
-          return "SMMU stream context readback";
-        }
-      } else {
-        return "SMMU stream context readback";
-      }
+            old_sctlr = """  uint32_t sctlr = read((p.pages + p.bank) * 4096);
+  if ((sctlr & 1) || (p.reuse && (sctlr || read(0x1000 + 4 * p.bank) != 0x10000 ||
+                                (read(0x1800 + 4 * p.bank) & ~1U)))) {
+    p.error = "reserved context bank not bypass"; return p;
+  }"""
+            new_sctlr = """  uint32_t sctlr = read((p.pages + p.bank) * 4096);
+  if (p.preserveExisting) {
+    if (sctlr & 1U) {
+      p.error = "existing bypass bank enabled"; return p;
     }
-    if (!p.retarget) {
-      write(0x800 + 4 * p.slot, 0x80000000U | stream);
-    }
-  }
-  if (read(0x800 + 4 * p.slot) != (0x80000000U | stream) ||
-      !s2crMatchesBank(read(0xc00 + 4 * p.slot), activeBank))
-    return "SMMU stream mapping readback";"""
-            if old_cfg not in stxt:
-                raise RuntimeError(f"Could not patch configureUfsSmmu in {smmu_h}")
-            stxt = stxt.replace(old_cfg, new_cfg, 1)
+  } else if ((sctlr & 1) || (p.reuse && (sctlr || read(0x1000 + 4 * p.bank) != 0x10000 ||
+                                (read(0x1800 + 4 * p.bank) & ~1U)))) {
+    p.error = "reserved context bank not bypass"; return p;
+  }"""
+            if old_sctlr not in stxt:
+                raise RuntimeError(f"Could not patch sctlr check in {smmu_h}")
+            stxt = stxt.replace(old_sctlr, new_sctlr, 1)
+
+            old_cfg_top = """  if (p.error) return p.error;
+  unsigned cb = (p.pages + p.bank) * 4096;"""
+            new_cfg_top = """  if (p.error) return p.error;
+  unsigned cb = (p.pages + p.bank) * 4096;
+  if (p.preserveExisting) {
+    if ((read(cb) & 1U) != 0U || (read(0x1800 + 4 * p.bank) & 1U) != 1U)
+      return "SMMU preserved bank readback";
+    if (read(0x800 + 4 * p.slot) != (0x80000000U | stream) ||
+        (((read(0xc00 + 4 * p.slot) >> 16) & 3U) != 0U) ||
+        ((read(0xc00 + 4 * p.slot) & 255U) != p.bank))
+      return "SMMU preserved stream readback";
+    return nullptr;
+  }"""
+            if old_cfg_top not in stxt:
+                raise RuntimeError(f"Could not patch configureUfsSmmu top in {smmu_h}")
+            stxt = stxt.replace(old_cfg_top, new_cfg_top, 1)
         smmu_h.write_text(stxt)
 
     # 3. RootLayout.h: bind strictly to Slot 12 "ios_userdata" (never touch Android "userdata"!)
@@ -263,14 +253,12 @@ static void nx819jUfsPrepareLegacyAndWake (uintptr_t hc)
     snprintf (buf, sizeof (buf), "[nx-ufs] MCQE cleared: 0x300 %08x -> %08x\\n", cfg, read32 (hc, 0x300));
     nx819jUfsLog (buf);
   }
-  uint32_t a2 = 0, a3 = 0, isv = 0;
-  uint32_t hrc = nx819jUicCmd (hc, 0x17U, 0U, &a2, &a3, &isv); /* DME_HIBERNATE_EXIT */
   uint32_t pwr = 0, txl = 0, pa2 = 0, ta2 = 0;
   uint32_t prc = nx819jUicCmd (hc, 0x01U, 0x15710000U, &pa2, &pwr, nullptr); /* DME_GET PA_PWRMODE */
   uint32_t trc = nx819jUicCmd (hc, 0x01U, 0x15600000U, &ta2, &txl, nullptr); /* DME_GET PA_ACTIVETXDATALANES */
   snprintf (buf, sizeof (buf),
-    "[nx-ufs] wake: hib8_rc=%x is=%08x a2=%08x hcs=%08x pwr_rc=%x pwr=%08x txl_rc=%x txl=%08x\\n",
-    hrc, isv, a2, read32 (hc, 0x30), prc, pwr, trc, txl);
+    "[nx-ufs] link: hcs=%08x pwr_rc=%x pwr=%08x txl_rc=%x txl=%08x\\n",
+    read32 (hc, 0x30), prc, pwr, trc, txl);
   nx819jUfsLog (buf);
 }
 static bool hostBringUp (const char **why)
@@ -526,12 +514,26 @@ def main() -> int:
         ufs_dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.rmtree(ufs_dst, ignore_errors=True)
         run(["git", "clone", "--depth", "1", "https://github.com/UniXNU/ShengUfs.git", ufs_dst])
+    elif (ufs_dst / ".git").exists():
+        subprocess.run(["git", "-C", str(ufs_dst), "checkout", "--", "."], check=False)
+
+    ufs_targets = [
+        out_root / "tree/drivers/ShengUfs",
+        unixnu_root / "drivers/ShengUfs",
+        *sorted((unixnu_root / "out/feeds").glob("ShengUfs-*")),
+    ]
+    # Reset cached ShengUfs copies to pristine upstream before applying the latest SM8975 patches
+    for td in ufs_targets:
+        if td.is_dir() and td.resolve() != ufs_dst.resolve():
+            for fn in ("GccUfs.h", "SmmuTakeover.h", "RootLayout.h", "NativeUfs.cpp"):
+                src_f = ufs_dst / fn
+                dst_f = td / fn
+                if src_f.is_file() and dst_f.is_file():
+                    shutil.copyfile(src_f, dst_f)
 
     patch_sheng_ufs_dir(ufs_dst)
-    patch_sheng_ufs_dir(out_root / "tree/drivers/ShengUfs")
-    patch_sheng_ufs_dir(unixnu_root / "drivers/ShengUfs")
-    for feed_ufs in (unixnu_root / "out/feeds").glob("ShengUfs-*"):
-        patch_sheng_ufs_dir(feed_ufs)
+    for td in ufs_targets:
+        patch_sheng_ufs_dir(td)
 
     for flp in (
         unixnu_root / "kits/XnuPrelink/fileset_layout.py",
