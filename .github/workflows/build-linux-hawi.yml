@@ -182,7 +182,7 @@ jobs:
 
           menuentry "Mainline Linux (SM8975 NX819J - Initramfs Bring-up)" {
               echo "Loading SM8975 Hawi mainline Linux Image..."
-              linux /EFI/LINUX/Image clk_ignore_unused pd_ignore_unused efi=novamap earlycon=efifb console=tty0 fbcon=font:TER16x32 loglevel=7
+              linux /EFI/LINUX/Image clk_ignore_unused pd_ignore_unused regulator_ignore_unused efi=novamap earlycon=efifb console=tty0 fbcon=font:TER16x32 loglevel=7
               echo "Loading BusyBox ARM64 initramfs..."
               initrd /EFI/LINUX/initramfs.cpio.gz
               echo "Loading hawi-redmagic-nx819j.dtb..."
@@ -191,7 +191,7 @@ jobs:
           }
 
           menuentry "Mainline Linux (SM8975 NX819J - alt_os EXT4 Root)" {
-              linux /EFI/LINUX/Image root=PARTLABEL=alt_os rw rootwait clk_ignore_unused pd_ignore_unused efi=novamap earlycon=efifb console=tty0 fbcon=font:TER16x32 loglevel=7
+              linux /EFI/LINUX/Image root=PARTLABEL=alt_os rw rootwait clk_ignore_unused pd_ignore_unused regulator_ignore_unused efi=novamap earlycon=efifb console=tty0 fbcon=font:TER16x32 loglevel=7
               devicetree /DTBS/hawi-redmagic-nx819j.dtb
           }
           EOF

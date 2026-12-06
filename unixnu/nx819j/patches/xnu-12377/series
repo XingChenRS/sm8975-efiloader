@@ -1,5 +1,18 @@
-# SM8975 (NX819J) XNU 12377 (iOS/iPadOS 27 arm64e) board-specific patches
+# SM8975 (NX819J) XNU 12377 (iOS/iPadOS 27 arm64e) board-specific patch stack
+# See docs/BRINGUP_STATUS.md for full root-cause notes and bring-up history.
+
+# 1. Zero 2MB ramoops in _start, keep full 2GB boot_args->memSize & arm64e PAC SCTLR_EL1_DEFAULT,
+#    map 0xD7D00000 (0xfffffff0c0100000) + GOP (0xfffffff10007a000) as Normal Non-Cacheable (0x605),
+#    clean pagetable cachelines (dc civac), and dump ESR/ELR/FAR on early EL1 exceptions (TPIDR_EL1==0).
 nx819j-early-ramoops-map.patch
+
+# 2. Lockless ASCII ramoops logger across arm_init -> ml_io_map_wcomb, kprintf/console/early-panic hooks,
+#    live 2x-scaled GOP text console (kPETextMode + VM_WIMG_WCOMB), and _unixnu_kernel_stack_shift=15 for AMFI.
 nx819j-ramoops-console.patch
+
+# 3. Darwin 26/27 (24A446) userspace launch compatibility: 0x100-byte _posix_spawnattr layout translation,
+#    security.mac.lockdown_mode_state_public sysctl, sandboxed hw.pagesize read, and critical daemon exit logs.
 nx819j-darwin27-userspace-abi.patch
+
+# 4. Provide non-weak arm64_platform_sleep_hook symbol referenced by ArmCpu.cpp on arm64e builds.
 nx819j-platform-sleep.patch
