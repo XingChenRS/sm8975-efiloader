@@ -198,7 +198,7 @@ def main() -> int:
         require(pva in side_sp.functions, f"iPad IOSurface fn {label} ({ipad_va_hex}) not in starts")
         if pva in iosurf_matcher.pairs:
             hva = iosurf_matcher.pairs[pva]
-            print(f"[nx819j-legacy-display] Matched {label}: {pva:#x} -> {hva:#x} (via Matcher/{iosurf_matcher.reason.get(pva)})", flush=True)
+            print(f"[nx819j-legacy-display] Matched {label}: {pva:#x} -> {hva:#x} (via Matcher/{iosurf_matcher.how.get(pva)})", flush=True)
             return hva
         csig = (side_sp.checked_functions[pva]["digest"], side_sp.functions[pva]["length"])
         cands = sh_by_checked.get(csig, [])
@@ -556,6 +556,7 @@ __attribute__((weak)) void sheng_backlight_probe(void) {}
 __attribute__((weak)) void sheng_keyboard_probe(void) {}
 __attribute__((weak)) void sheng_sleep_probe(void) {}
 __attribute__((weak)) void sheng_dpu_probe(void) {}
+__attribute__((weak)) void native_touch_probe(void) {}
 __attribute__((weak)) void native_hid_input_probe(void) {}
 __attribute__((weak)) void native_iogpu_load_probe(void) {}
 }
