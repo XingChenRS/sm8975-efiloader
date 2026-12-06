@@ -151,7 +151,9 @@ def patch_sheng_ufs_dir(ufs_dir: Path) -> None:
             stxt = stxt.replace(old_cfg_top, new_cfg_top, 1)
         smmu_h.write_text(stxt)
 
-    # 3. RootLayout.h: bind strictly to Slot 12 "ios_userdata" (never touch Android "userdata"!)
+    # 3. RootLayout.h & RootQueue.h:
+    #    - RootLayout.h: bind strictly to Slot 12 "ios_userdata" (never touch Android "userdata"!)
+    #    - RootQueue.h: use yield instead of IODelay(10) in early-boot hostWaitRegister (SM8750/SM8975 Oryon)
     rl_h = ufs_dir / "RootLayout.h"
     if rl_h.is_file():
         rl_h.write_text(
@@ -160,6 +162,12 @@ def patch_sheng_ufs_dir(ufs_dir: Path) -> None:
                 'static const char wanted[] = "ios_userdata";',
             )
         )
+    rq_h = ufs_dir / "RootQueue.h"
+    if rq_h.is_file():
+        rq_txt = rq_h.read_text()
+        if '__asm__ volatile ("yield")' not in rq_txt:
+            rq_txt = rq_txt.replace('    IODelay (10);', '    __asm__ volatile ("yield");')
+            rq_h.write_text(rq_txt)
 
     # 4. NativeUfs.cpp:
     #    (a) apps_smmu @ 0x02e00000 (size 0x100000) & pure polling mode (skip SPI 265 attach on ESPI 329)
@@ -182,8 +190,14 @@ static void nx819jUfsLog (const char *s)
 }
 static uint32_t nx819jUicCmd (uintptr_t hc, uint32_t cmd, uint32_t arg1, uint32_t *outArg2, uint32_t *outArg3, uint32_t *outIs)
 {
-  if (!(read32 (hc, 0x30) & 0x8U)) return 0xffffffffU;
-  write32 (hc, 0x20, 0x460U); /* clear UCCS | UHES | UHXS */
+  uint64_t dl = 0;
+  clock_interval_to_deadline (100, kMillisecondScale, &dl);
+  while (!(read32 (hc, 0x30) & 0x8U)) {
+    if (mach_absolute_time () >= dl) return 0xffffffffU;
+    __asm__ volatile ("yield");
+  }
+  const uint32_t clr = (cmd == 0x18U) ? 0x420U : 0x400U; /* UCCS | UHXS (bit 5 = 0x20) for DME_HIBERNATE_EXIT (0x18) */
+  write32 (hc, 0x20, clr);
   __asm__ volatile ("dsb sy" ::: "memory");
   write32 (hc, 0x94, arg1);
   write32 (hc, 0x98, 0);
@@ -191,18 +205,44 @@ static uint32_t nx819jUicCmd (uintptr_t hc, uint32_t cmd, uint32_t arg1, uint32_
   write32 (hc, 0x90, cmd);
   __asm__ volatile ("dsb sy" ::: "memory");
   uint32_t isv = 0;
-  for (unsigned i = 0; i < 5000; ++i) {
+  clock_interval_to_deadline (200, kMillisecondScale, &dl);
+  for (;;) {
     isv = read32 (hc, 0x20);
     if (isv & 0x400U) break;
-    IODelay (10);
+    if (mach_absolute_time () >= dl) break;
+    __asm__ volatile ("yield");
   }
   uint32_t a2 = read32 (hc, 0x98);
+  if ((isv & 0x400U) && !(a2 & 0xffU) && cmd == 0x18U && !(isv & (kUfsFatalStatus | 4U))) {
+    clock_interval_to_deadline (500, kMillisecondScale, &dl);
+    for (;;) {
+      isv = read32 (hc, 0x20);
+      if (isv & 0x20U) break;
+      if (mach_absolute_time () >= dl) break;
+      __asm__ volatile ("yield");
+    }
+  }
   uint32_t a3 = read32 (hc, 0x9c);
   if (outArg2) *outArg2 = a2;
   if (outArg3) *outArg3 = a3;
   if (outIs) *outIs = isv;
-  write32 (hc, 0x20, isv & 0x460U);
+  write32 (hc, 0x20, isv & clr);
   return (isv & 0x400U) ? (a2 & 0xffU) : 0xfffffffeU;
+}
+static void nx819jSyncUfsSmmu (uintptr_t smmu)
+{
+  if (!smmu) return;
+  /* Qualcomm trapped MMIO requires non-WZR value (QCOM_DUMMY_VAL = 0xffffffff). */
+  write32 (smmu, 0x68, 0xffffffffU); /* TLBIALLNSNH */
+  __asm__ volatile ("dsb sy" ::: "memory");
+  write32 (smmu, 0x70, 0xffffffffU); /* sTLBGSYNC */
+  __asm__ volatile ("dsb sy" ::: "memory");
+  uint64_t dl = 0;
+  clock_interval_to_deadline (100, kMillisecondScale, &dl);
+  while (read32 (smmu, 0x74) & 1U) {
+    if (mach_absolute_time () >= dl) break;
+    __asm__ volatile ("yield");
+  }
 }
 static uint64_t gNx819jFwUtrl = 0;
 static void nx819jUfsLogPreTakeover (uintptr_t hc)
@@ -250,64 +290,10 @@ static void nx819jUfsLogPreTakeover (uintptr_t hc)
     nx819jUfsLog (buf);
   }
 }
-static void nx819jProbeNopAt (const char *tag, uintptr_t hc, uint64_t basePhys, uint32_t dword0)
-{
-  char buf[256];
-  if (!basePhys || (basePhys & 0xfffULL)) return;
-  IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress (basePhys, 8192, kIODirectionInOut);
-  if (!md) { nx819jUfsLog ("[nx-ufs] probe md fail\\n"); return; }
-  IOMemoryMap *mm = md->map (kIOMapAnywhere);
-  if (!mm) { md->release (); nx819jUfsLog ("[nx-ufs] probe mm fail\\n"); return; }
-  uint8_t *v = reinterpret_cast<uint8_t *> (mm->getVirtualAddress ());
-  bzero (v, 8192);
-  uint32_t *utrd = reinterpret_cast<uint32_t *> (v);
-  uint8_t *ucd = v + 4096;
-  uint64_t ucdPhys = basePhys + 4096;
-  ucd[0] = 0x00; ucd[3] = 0x01; /* NOP OUT, task tag 1 */
-  utrd[0] = dword0;
-  utrd[2] = 0x0fU;
-  utrd[4] = static_cast<uint32_t> (ucdPhys);
-  utrd[5] = static_cast<uint32_t> (ucdPhys >> 32);
-  utrd[6] = (512U >> 2) | ((512U >> 2) << 16);
-  utrd[7] = (1024U >> 2) << 16;
-  cacheCivac (v, 8192);
-  write32 (hc, 0x60, 0); __asm__ volatile ("dsb sy" ::: "memory");
-  for (unsigned i = 0; i < 5000 && (read32 (hc, 0x60) & 1U); ++i) IODelay (10);
-  write32 (hc, 0x50, static_cast<uint32_t> (basePhys));
-  write32 (hc, 0x54, static_cast<uint32_t> (basePhys >> 32));
-  write32 (hc, 0x20, 0xffffffffU);
-  write32 (hc, 0x60, 1); __asm__ volatile ("dsb sy" ::: "memory");
-  for (unsigned i = 0; i < 5000 && !(read32 (hc, 0x60) & 1U); ++i) IODelay (10);
-  write32 (hc, 0x58, 1U); __asm__ volatile ("dsb sy" ::: "memory");
-  uint32_t db = 1, isv = 0, cnr = 0;
-  unsigned polls = 0;
-  for (; polls < 5000; ++polls) {
-    db = read32 (hc, 0x58);
-    isv = read32 (hc, 0x20);
-    cnr = read32 (hc, 0x64);
-    if (!(db & 1U)) break;
-    IODelay (20);
-  }
-  cacheInvalidate (v, 8192);
-  uint32_t ocs = utrd[2] & 0xffU;
-  uint32_t rsp0 = *reinterpret_cast<uint32_t *> (ucd + 512);
-  snprintf (buf, sizeof (buf),
-    "[nx-ufs] probe(%s) pa=%llx d0=%08x -> polls=%u db=%x cnr=%x is=%08x ocs=%02x rsp0=%08x hcs=%08x\\n",
-    tag, (unsigned long long) basePhys, dword0, polls, db, cnr, isv, ocs, rsp0, read32 (hc, 0x30));
-  nx819jUfsLog (buf);
-  if (db & 1U) {
-    write32 (hc, 0x5c, ~1U); /* UTRLCLR clear slot 0 */
-  }
-  write32 (hc, 0x60, 0); __asm__ volatile ("dsb sy" ::: "memory");
-  for (unsigned i = 0; i < 5000 && (read32 (hc, 0x60) & 1U); ++i) IODelay (10);
-  bzero (v, 8192);
-  cacheCivac (v, 8192);
-  mm->release ();
-  md->release ();
-}
 static void nx819jUfsPrepareLegacyAndWake (uintptr_t hc)
 {
   char buf[256];
+  nx819jSyncUfsSmmu (gHost.smmu);
   uint32_t cfg = read32 (hc, 0x300);
   if (cfg & 1U) {
     write32 (hc, 0x300, cfg & ~1U);
@@ -315,19 +301,27 @@ static void nx819jUfsPrepareLegacyAndWake (uintptr_t hc)
     snprintf (buf, sizeof (buf), "[nx-ufs] MCQE cleared: 0x300 %08x -> %08x\\n", cfg, read32 (hc, 0x300));
     nx819jUfsLog (buf);
   }
-  uint32_t pwr = 0, txl = 0, pa2 = 0, ta2 = 0;
-  uint32_t prc = nx819jUicCmd (hc, 0x01U, 0x15710000U, &pa2, &pwr, nullptr); /* DME_GET PA_PWRMODE */
-  uint32_t trc = nx819jUicCmd (hc, 0x01U, 0x15600000U, &ta2, &txl, nullptr); /* DME_GET PA_ACTIVETXDATALANES */
-  snprintf (buf, sizeof (buf),
-    "[nx-ufs] link: hcs=%08x pwr_rc=%x pwr=%08x txl_rc=%x txl=%08x dbg_f4=%08x dbg_100=%08x dbg_104=%08x\\n",
-    read32 (hc, 0x30), prc, pwr, trc, txl, read32 (hc, 0xf4), read32 (hc, 0x100), read32 (hc, 0x104));
-  nx819jUfsLog (buf);
-  /* Test 1: XNU cached gHost.phys with I=1 (0x11000000) */
-  nx819jProbeNopAt ("xnu-cached-I1", hc, gHost.phys, 0x11000000U);
-  /* Test 2: UEFI <4GiB fwList with I=1 (0x11000000) */
-  if (gNx819jFwUtrl) {
-    nx819jProbeNopAt ("fw-low4g-I1", hc, gNx819jFwUtrl, 0x11000000U);
+  /* Disable auto-hibernation (AHIT @ 0x18) and interrupt aggregation (UTRIACR @ 0x4c). */
+  uint32_t ahitBefore = read32 (hc, 0x18);
+  if (ahitBefore) {
+    write32 (hc, 0x18, 0);
+    __asm__ volatile ("dsb sy" ::: "memory");
   }
+  uint32_t iacrBefore = read32 (hc, 0x4c);
+  write32 (hc, 0x4c, 0);
+  __asm__ volatile ("dsb sy" ::: "memory");
+  /* Check live M-PHY TX_FSM_STATE (0x00410000): 1 = HIBERN8! Wake via DME_HIBERNATE_EXIT (0x18)! */
+  uint32_t txBefore = 0xffffffffU, txAfter = 0xffffffffU, a2 = 0, isv = 0, hrc = 0;
+  uint32_t rc1 = nx819jUicCmd (hc, 0x01U, 0x00410000U, &a2, &txBefore, &isv);
+  txAfter = txBefore;
+  if (rc1 == 0U && txBefore == 1U) {
+    hrc = nx819jUicCmd (hc, 0x18U, 0U, &a2, nullptr, &isv); /* DME_HIBERNATE_EXIT = 0x18! */
+    (void) nx819jUicCmd (hc, 0x01U, 0x00410000U, nullptr, &txAfter, nullptr);
+  }
+  snprintf (buf, sizeof (buf),
+    "[nx-ufs] wake: ahit=%08x iacr=%08x->%08x tx_rc=%x tx=%u->%u hib8x_rc=%x is=%08x hcs=%08x\\n",
+    ahitBefore, iacrBefore, read32 (hc, 0x4c), rc1, txBefore, txAfter, hrc, isv, read32 (hc, 0x30));
+  nx819jUfsLog (buf);
 }
 static bool hostBringUp (const char **why)
 {"""
@@ -593,7 +587,7 @@ def main() -> int:
     # Reset cached ShengUfs copies to pristine upstream before applying the latest SM8975 patches
     for td in ufs_targets:
         if td.is_dir() and td.resolve() != ufs_dst.resolve():
-            for fn in ("GccUfs.h", "SmmuTakeover.h", "RootLayout.h", "NativeUfs.cpp"):
+            for fn in ("GccUfs.h", "SmmuTakeover.h", "RootLayout.h", "RootQueue.h", "NativeUfs.cpp"):
                 src_f = ufs_dst / fn
                 dst_f = td / fn
                 if src_f.is_file() and dst_f.is_file():
