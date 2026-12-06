@@ -417,33 +417,49 @@ def augment_iphone_got_anchors(result: dict, iphone_kc_path: Path, xnuprelink_di
         return
     if str(xnuprelink_dir) not in sys.path:
         sys.path.insert(0, str(xnuprelink_dir))
-    import kc_image
+    from kc_image import Image
+    from fileset_match import Side
 
-    kc = kc_image.Image(iphone_kc_path.read_bytes())
-    fixups = kc_image.fixups(kc)
-    existing_fns = {e["native_symbol"] for e in result.get("functions", [])}
+    iphone_raw = iphone_kc_path.read_bytes()
+    kc = Image(iphone_raw)
+    fixups = kc.fixups()
+    existing_fns = {e["native_symbol"]: e["original"] for e in result.get("functions", [])}
+    existing_origs = {int(e["original"], 16): e["native_symbol"] for e in result.get("functions", [])}
     sb_va = fixups.get(0xFFFFFFF0083C23C0, (0, 0))[0]
     apfs_va = fixups.get(0xFFFFFFF0083D63F8, (0, 0))[0]
+    iosurf_va = fixups.get(0xFFFFFFF0083216D0, (0, 0))[0]
     print(
         f"[port-24A446] GOT check: Sandbox(0x83c23c0)={sb_va:#x} APFS(0x83d63f8)={apfs_va:#x} "
-        f"IOSurface(0x83216d0)={fixups.get(0xFFFFFFF0083216D0, (0, 0))[0]:#x}",
+        f"IOSurface(0x83216d0)={iosurf_va:#x}",
         flush=True,
     )
-    if "_thread_tid" not in existing_fns and sb_va:
+    if sb_va and "_thread_tid" not in existing_fns and sb_va not in existing_origs:
         if apfs_va and apfs_va != sb_va:
             raise RuntimeError(f"Sandbox/APFS _thread_tid GOT mismatch: {sb_va:#x} vs {apfs_va:#x}")
-        result["functions"].append(
-            {
-                "original": hex(sb_va),
-                "native_symbol": "_thread_tid",
-                "evidence": (
-                    "Verified identical target across Sandbox GOT 0xfffffff0083c23c0 "
-                    "(between _task_is_privileged & _ubc_is_mapped_writable, formatted as %0llx) "
-                    "and APFS GOT 0xfffffff0083d63f8 (between _thread_terminate & _throttle_info_reset_window)."
-                ),
-            }
+        phn_kern = Image(iphone_raw, kc.entries["com.apple.kernel"][1])
+        phn_side = Side(phn_kern, fixups, phn_kern.mapped())
+        fn_info = phn_side.functions.get(sb_va)
+        entry = {
+            "original": hex(sb_va),
+            "native_symbol": "_thread_tid",
+            "evidence": (
+                "Verified identical target across Sandbox GOT 0xfffffff0083c23c0 "
+                "(between _task_is_privileged & _ubc_is_mapped_writable, formatted as %0llx) "
+                "and APFS GOT 0xfffffff0083d63f8 (between _thread_terminate & _throttle_info_reset_window)."
+            ),
+        }
+        if fn_info is not None:
+            sz = fn_info["end"] - sb_va
+            entry["original_size"] = sz
+            entry["original_sha256"] = sha256_bytes(phn_side.image.read(sb_va, sz))
+        result["functions"].append(entry)
+        print(
+            f"[port-24A446] Augmented _thread_tid -> {sb_va:#x} "
+            f"(size={entry.get('original_size')}, sha={str(entry.get('original_sha256', ''))[:12]})",
+            flush=True,
         )
-        print(f"[port-24A446] Augmented _thread_tid -> {sb_va:#x}", flush=True)
+    elif sb_va in existing_origs:
+        print(f"[port-24A446] Note: {sb_va:#x} already mapped to {existing_origs[sb_va]}", flush=True)
 
 
 def main() -> int:
