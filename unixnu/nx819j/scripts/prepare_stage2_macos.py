@@ -204,20 +204,38 @@ static uint32_t nx819jUicCmd (uintptr_t hc, uint32_t cmd, uint32_t arg1, uint32_
   write32 (hc, 0x20, isv & 0x460U);
   return (isv & 0x400U) ? (a2 & 0xffU) : 0xfffffffeU;
 }
+static uint64_t gNx819jFwUtrl = 0;
 static void nx819jUfsLogPreTakeover (uintptr_t hc)
 {
   char buf[256];
+  uint32_t utrlLo = read32 (hc, 0x50), utrlHi = read32 (hc, 0x54);
+  gNx819jFwUtrl = (uint64_t (utrlHi) << 32) | utrlLo;
   snprintf (buf, sizeof (buf),
-    "[nx-ufs] pre: cap=%08x ver=%08x hcs=%08x hce=%08x is=%08x ie=%08x rsr=%08x db=%08x\\n",
+    "[nx-ufs] pre: cap=%08x ver=%08x hcs=%08x hce=%08x is=%08x ie=%08x rsr=%08x db=%08x cnr=%08x\\n",
     read32 (hc, 0x00), read32 (hc, 0x08), read32 (hc, 0x30), read32 (hc, 0x34),
-    read32 (hc, 0x20), read32 (hc, 0x24), read32 (hc, 0x60), read32 (hc, 0x58));
+    read32 (hc, 0x20), read32 (hc, 0x24), read32 (hc, 0x60), read32 (hc, 0x58), read32 (hc, 0x64));
   nx819jUfsLog (buf);
   snprintf (buf, sizeof (buf),
-    "[nx-ufs] pre2: cfg300=%08x mcq380=%08x cfg1_dc=%08x sys1_c0=%08x utrl=%08x_%08x ahit=%08x\\n",
-    read32 (hc, 0x300), read32 (hc, 0x380), read32 (hc, 0xdc), read32 (hc, 0xc0),
-    read32 (hc, 0x54), read32 (hc, 0x50), read32 (hc, 0x18));
+    "[nx-ufs] pre2: cfg300=%08x hwver=%08x cfg1=%08x cfg2=%08x cfg3=%08x utrl=%08x_%08x\\n",
+    read32 (hc, 0x300), read32 (hc, 0xe4), read32 (hc, 0xdc), read32 (hc, 0xe0), read32 (hc, 0xe8),
+    utrlHi, utrlLo);
   nx819jUfsLog (buf);
-  OSSharedPtr<IOMemoryMap> smMap, gMap;
+  if (gNx819jFwUtrl && !(gNx819jFwUtrl & 0xfffULL)) {
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress (gNx819jFwUtrl, 4096, kIODirectionInOut);
+    if (md) {
+      IOMemoryMap *mm = md->map (kIOMapAnywhere);
+      if (mm) {
+        const volatile uint32_t *w = reinterpret_cast<const volatile uint32_t *> (mm->getVirtualAddress ());
+        snprintf (buf, sizeof (buf),
+          "[nx-ufs] fw-utrd0: %08x %08x %08x %08x %08x %08x %08x %08x\\n",
+          w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+        nx819jUfsLog (buf);
+        mm->release ();
+      }
+      md->release ();
+    }
+  }
+  OSSharedPtr<IOMemoryMap> smMap;
   uintptr_t sm = mapPhys (0x02e00000ULL, 0x100000, smMap);
   if (sm) {
     uint32_t id1 = read32 (sm, 0x24);
@@ -226,22 +244,66 @@ static void nx819jUfsLogPreTakeover (uintptr_t hc)
     unsigned b = s2cr2 & 255U;
     uintptr_t cb = sm + (pages + b) * 4096ULL;
     snprintf (buf, sizeof (buf),
-      "[nx-ufs] smmu-pre: scr0=%08x smr2=%08x s2cr2=%08x b=%u cbar=%08x cba2r=%08x sctlr=%08x ttbr0=%08x_%08x\\n",
+      "[nx-ufs] smmu-pre: scr0=%08x smr2=%08x s2cr2=%08x b=%u cbar=%08x cba2r=%08x sctlr=%08x\\n",
       read32 (sm, 0x00), smr2, s2cr2, b, read32 (sm, 0x1000 + 4 * b), read32 (sm, 0x1800 + 4 * b),
-      read32 (cb, 0x00), read32 (cb, 0x24), read32 (cb, 0x20));
+      read32 (cb, 0x00));
     nx819jUfsLog (buf);
   }
-  uintptr_t g = mapPhys (GCC_BASE + 0x77000ULL, 0x1000, gMap);
-  if (g) {
-    snprintf (buf, sizeof (buf),
-      "[nx-ufs] gcc: gdsc=%08x axi=%08x ahb=%08x uni=%08x ice=%08x aux=%08x tx0=%08x rx0=%08x agg=%08x\\n",
-      read32 (g, GCC_UFS_PHY_GDSCR - 0x77000), read32 (g, GCC_UFS_PHY_AXI_ENABLE - 0x77000),
-      read32 (g, GCC_UFS_PHY_AHB_ENABLE - 0x77000), read32 (g, GCC_UFS_PHY_UNIPRO_CORE_ENABLE - 0x77000),
-      read32 (g, GCC_UFS_PHY_ICE_CORE_ENABLE - 0x77000), read32 (g, GCC_UFS_PHY_PHY_AUX_ENABLE - 0x77000),
-      read32 (g, GCC_UFS_PHY_TX_SYMBOL0_ENABLE - 0x77000), read32 (g, GCC_UFS_PHY_RX_SYMBOL0_ENABLE - 0x77000),
-      read32 (g, GCC_AGGRE_UFS_PHY_AXI_ENABLE - 0x77000));
-    nx819jUfsLog (buf);
+}
+static void nx819jProbeNopAt (const char *tag, uintptr_t hc, uint64_t basePhys, uint32_t dword0)
+{
+  char buf[256];
+  if (!basePhys || (basePhys & 0xfffULL)) return;
+  IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress (basePhys, 8192, kIODirectionInOut);
+  if (!md) { nx819jUfsLog ("[nx-ufs] probe md fail\\n"); return; }
+  IOMemoryMap *mm = md->map (kIOMapAnywhere);
+  if (!mm) { md->release (); nx819jUfsLog ("[nx-ufs] probe mm fail\\n"); return; }
+  uint8_t *v = reinterpret_cast<uint8_t *> (mm->getVirtualAddress ());
+  bzero (v, 8192);
+  uint32_t *utrd = reinterpret_cast<uint32_t *> (v);
+  uint8_t *ucd = v + 4096;
+  uint64_t ucdPhys = basePhys + 4096;
+  ucd[0] = 0x00; ucd[3] = 0x01; /* NOP OUT, task tag 1 */
+  utrd[0] = dword0;
+  utrd[2] = 0x0fU;
+  utrd[4] = static_cast<uint32_t> (ucdPhys);
+  utrd[5] = static_cast<uint32_t> (ucdPhys >> 32);
+  utrd[6] = (512U >> 2) | ((512U >> 2) << 16);
+  utrd[7] = (1024U >> 2) << 16;
+  cacheCivac (v, 8192);
+  write32 (hc, 0x60, 0); __asm__ volatile ("dsb sy" ::: "memory");
+  for (unsigned i = 0; i < 5000 && (read32 (hc, 0x60) & 1U); ++i) IODelay (10);
+  write32 (hc, 0x50, static_cast<uint32_t> (basePhys));
+  write32 (hc, 0x54, static_cast<uint32_t> (basePhys >> 32));
+  write32 (hc, 0x20, 0xffffffffU);
+  write32 (hc, 0x60, 1); __asm__ volatile ("dsb sy" ::: "memory");
+  for (unsigned i = 0; i < 5000 && !(read32 (hc, 0x60) & 1U); ++i) IODelay (10);
+  write32 (hc, 0x58, 1U); __asm__ volatile ("dsb sy" ::: "memory");
+  uint32_t db = 1, isv = 0, cnr = 0;
+  unsigned polls = 0;
+  for (; polls < 5000; ++polls) {
+    db = read32 (hc, 0x58);
+    isv = read32 (hc, 0x20);
+    cnr = read32 (hc, 0x64);
+    if (!(db & 1U)) break;
+    IODelay (20);
   }
+  cacheInvalidate (v, 8192);
+  uint32_t ocs = utrd[2] & 0xffU;
+  uint32_t rsp0 = *reinterpret_cast<uint32_t *> (ucd + 512);
+  snprintf (buf, sizeof (buf),
+    "[nx-ufs] probe(%s) pa=%llx d0=%08x -> polls=%u db=%x cnr=%x is=%08x ocs=%02x rsp0=%08x hcs=%08x\\n",
+    tag, (unsigned long long) basePhys, dword0, polls, db, cnr, isv, ocs, rsp0, read32 (hc, 0x30));
+  nx819jUfsLog (buf);
+  if (db & 1U) {
+    write32 (hc, 0x5c, ~1U); /* UTRLCLR clear slot 0 */
+  }
+  write32 (hc, 0x60, 0); __asm__ volatile ("dsb sy" ::: "memory");
+  for (unsigned i = 0; i < 5000 && (read32 (hc, 0x60) & 1U); ++i) IODelay (10);
+  bzero (v, 8192);
+  cacheCivac (v, 8192);
+  mm->release ();
+  md->release ();
 }
 static void nx819jUfsPrepareLegacyAndWake (uintptr_t hc)
 {
@@ -257,9 +319,15 @@ static void nx819jUfsPrepareLegacyAndWake (uintptr_t hc)
   uint32_t prc = nx819jUicCmd (hc, 0x01U, 0x15710000U, &pa2, &pwr, nullptr); /* DME_GET PA_PWRMODE */
   uint32_t trc = nx819jUicCmd (hc, 0x01U, 0x15600000U, &ta2, &txl, nullptr); /* DME_GET PA_ACTIVETXDATALANES */
   snprintf (buf, sizeof (buf),
-    "[nx-ufs] link: hcs=%08x pwr_rc=%x pwr=%08x txl_rc=%x txl=%08x\\n",
-    read32 (hc, 0x30), prc, pwr, trc, txl);
+    "[nx-ufs] link: hcs=%08x pwr_rc=%x pwr=%08x txl_rc=%x txl=%08x dbg_f4=%08x dbg_100=%08x dbg_104=%08x\\n",
+    read32 (hc, 0x30), prc, pwr, trc, txl, read32 (hc, 0xf4), read32 (hc, 0x100), read32 (hc, 0x104));
   nx819jUfsLog (buf);
+  /* Test 1: XNU cached gHost.phys with I=1 (0x11000000) */
+  nx819jProbeNopAt ("xnu-cached-I1", hc, gHost.phys, 0x11000000U);
+  /* Test 2: UEFI <4GiB fwList with I=1 (0x11000000) */
+  if (gNx819jFwUtrl) {
+    nx819jProbeNopAt ("fw-low4g-I1", hc, gNx819jFwUtrl, 0x11000000U);
+  }
 }
 static bool hostBringUp (const char **why)
 {"""
