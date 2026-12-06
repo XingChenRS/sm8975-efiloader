@@ -193,26 +193,20 @@ def main() -> int:
     for feed_ufs in (unixnu_root / "out/feeds").glob("ShengUfs-*"):
         patch_sheng_ufs_dir(feed_ufs)
 
-    # Also copy device/package into out_root/tree/kits/nx819j and kits/sheng so device_source() finds everything!
+    # Keep out_root/tree/kits/* and out_root/tree/scripts/* as symlinks so tree.assemble() can unlink & refresh them!
     for kit_name in ("nx819j", "sheng"):
-        kit_dir = out_root / "tree/kits" / kit_name
-        if kit_dir.is_symlink():
-            kit_dir.unlink()
-        kit_dir.mkdir(parents=True, exist_ok=True)
-        for f in pkg_dst.iterdir():
-            if f.is_file():
-                shutil.copyfile(f, kit_dir / f.name)
-    # Sync updated device scripts into out_root/tree/scripts/
-    for sf in scripts_dst.glob("*.py"):
+        kit_link = out_root / "tree/kits" / kit_name
+        if kit_link.is_dir() and not kit_link.is_symlink():
+            shutil.rmtree(kit_link)
+        if not kit_link.exists() and not kit_link.is_symlink():
+            kit_link.parent.mkdir(parents=True, exist_ok=True)
+            kit_link.symlink_to(pkg_dst)
+    for sf in list(scripts_dst.glob("*.py")) + list(scripts_dst.glob("*.json")):
         dst_sf = out_root / "tree/scripts" / sf.name
-        if dst_sf.is_symlink():
+        if dst_sf.exists() or dst_sf.is_symlink():
             dst_sf.unlink()
-        shutil.copyfile(sf, dst_sf)
-    if (scripts_dst / "legacy-display-24A446-ipad.json").is_file():
-        shutil.copyfile(
-            scripts_dst / "legacy-display-24A446-ipad.json",
-            out_root / "tree/scripts/legacy-display-24A446-ipad.json",
-        )
+        dst_sf.parent.mkdir(parents=True, exist_ok=True)
+        dst_sf.symlink_to(sf)
 
     # 2. Load UniXNU context & IPSW helper
     sys.path.insert(0, str(unixnu_root / "scripts"))
