@@ -223,7 +223,7 @@ def main() -> int:
     top = u_cli.parser()
     parsed = top.parse_args(["status", "--os", args.os_profile, "-D", str(device_dir)])
     from unixnu.config import Context
-    ctx = Context(unixnu_root, parsed)
+    ctx = Context(parsed)
     source = u_ipsw.Ipsw(ctx)
 
     # 3. RSA-3072 Owner Keypair + VerifiedRoot policies + .vroot block hash tables!
@@ -336,7 +336,7 @@ def main() -> int:
     shutil.copyfile(seed_meta, vroot_export / "data-seed-info.json")
 
     # Inject exact XNU_OWNER_DATA_VOLUME_UUID into both device defconfig and resolved $OUT_ROOT/config!
-    for cfg_file in (device_dir / "configs/nx819j_ios27_defconfig", out_root / "config"):
+    for cfg_file in (device_dir / "configs/nx819j_ios27_defconfig", out_root / ".config"):
         if cfg_file.is_file():
             txt = cfg_file.read_text()
             line = f'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="{data_uuid}"'
