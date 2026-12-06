@@ -62,7 +62,7 @@ loader = "payload"
 title = "UniXNU iOS 27 (SM8975 NX819J)"
 dram_size = "0x180000000"
 panic_screen = false
-timeout = 5
+timeout = 0
 kernel_args = [
   "-v",
   "-enable_kprintf_spam",
@@ -100,11 +100,6 @@ kernel_args = [
   "armcpu-spi-ipi=1",
   "armcpu-self-ipi=1",
   "nx-panic-reboot=2",
-  "nx-wdog=45",
-  "nx-wdog-max=180",
-  "nx-wdog-goal=2",
-  "nx-exc-reboot=6",
-  "nx-exc-window=90",
 ]
 
 [payload.adt]

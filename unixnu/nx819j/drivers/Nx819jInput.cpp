@@ -157,7 +157,7 @@ struct SpmiV8Pon {
                          "[nx-hid] spmi-v8 pon probe: ver=%08x apid=%u raw=%08x type=%02x sub=%02x rt=%02x\n",
                          ver, apid, val, ptype, psub, rt);
                 logBoth(buf);
-                if (ptype == 0x08u) { // QPNP PON peripheral type = 0x08
+                if ((ptype == 0x01u && psub == 0x09u) || ptype == 0x08u) { // PMK8550/8850 PON_GEN3_HLOS (01/09) or PON_GEN1 (08)
                     ponApid = (int32_t)apid;
                     return true;
                 }
@@ -287,7 +287,12 @@ void geniDelayUs(void *, unsigned us) { IODelay(us); }
 
 int s3910SpiRead(void *ctx, uint8_t *buf, size_t len) {
     auto *sc = static_cast<SpiCtx *>(ctx);
-    return geni_spi_transfer(&sc->spi, nullptr, buf, len, 0);
+    if (!buf || !len) return -22;
+    // Synaptics TCM SPI requires full-duplex 0xFF clocked on MOSI during reads (verified in PaganiInput.cpp:118).
+    uint8_t dummy[S3910_PAYLOAD_MAX + 8];
+    if (len > sizeof(dummy)) return -90;
+    memset(dummy, 0xff, len);
+    return geni_spi_transfer(&sc->spi, dummy, buf, len, 0);
 }
 int s3910SpiWrite(void *ctx, const uint8_t *buf, size_t len) {
     auto *sc = static_cast<SpiCtx *>(ctx);
@@ -340,7 +345,8 @@ void configureTouchPinsAndReset(const MmioWin &tlmm) {
     // Touch IRQ gpio158: GPIO input, pull-up
     cfgPin(158, 0x00000003u);
 
-    // Touch RST gpio66: GPIO output, active-low 20ms -> high -> wait 220ms
+    // Touch RST gpio66: drive high before enabling output (PaganiInput.cpp:279), then pulse active-low 20ms -> high 220ms
+    setOut(66, 1u);
     cfgPin(66, (1u << 9) | (0u << 6));
     setOut(66, 0u);
     IOSleep(20);
@@ -432,9 +438,10 @@ void inputWorker(void *, wait_result_t) {
 
             char buf[256];
             snprintf(buf, sizeof(buf),
-                     "[nx-touch] geni_spi: init=%d setup=%d clk=%d fifo=%u/%ub irq158=%u->%u\n",
-                     irc, src, crc, spiCtx.spi.info.tx_fifo_depth, spiCtx.spi.info.fifo_width_bits,
-                     irqPre, irqPost);
+                     "[nx-touch] geni_spi: init=%d setup=%d clk=%d fw=%08x ifdis=%x st=%08x fifo=%u/%ub irq158=%u->%u\n",
+                     irc, src, crc, spiCtx.spi.info.fw_revision, spiCtx.spi.info.if_disable,
+                     spiCtx.spi.info.geni_status, spiCtx.spi.info.tx_fifo_depth,
+                     spiCtx.spi.info.fifo_width_bits, irqPre, irqPost);
             logBoth(buf);
 
             if (crc == 0) {
@@ -474,11 +481,14 @@ void inputWorker(void *, wait_result_t) {
                     touchOnline = (touchDev != nullptr);
                 } else {
                     uint8_t raw[16] = {};
-                    int prc = geni_spi_transfer(&spiCtx.spi, nullptr, raw, sizeof(raw), 0);
+                    uint8_t ff[16];
+                    memset(ff, 0xff, sizeof(ff));
+                    int prc = geni_spi_transfer(&spiCtx.spi, ff, raw, sizeof(raw), 0);
                     snprintf(buf, sizeof(buf),
-                             "[nx-touch] s3910_start FAIL rc=%d stage=%s detail=%08x raw(%d)=%02x%02x%02x%02x %02x%02x%02x%02x\n",
+                             "[nx-touch] s3910_start FAIL rc=%d stage=%s detail=%08x raw(%d)=%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\n",
                              trc, ts.stage ? ts.stage : "none", ts.detail, prc,
-                             raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]);
+                             raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+                             raw[8], raw[9], raw[10], raw[11]);
                     logBoth(buf);
                 }
             }

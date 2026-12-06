@@ -241,7 +241,9 @@ def main() -> int:
             soak_toml = re.sub(r"nx-soak=\d+", f"nx-soak={args.soak}", orig)
         else:
             soak_toml = orig.replace("nx-panic-reboot=", f"nx-soak={args.soak} nx-panic-reboot=", 1)
-        with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False, encoding="utf-8") as tf:
+        if "timeout = " in soak_toml:
+            soak_toml = re.sub(r"timeout\s*=\s*\d+", "timeout = 0", soak_toml)
+        with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False, encoding="utf-8", newline="\n") as tf:
             tf.write(soak_toml)
             tmp_path = Path(tf.name)
         try:
