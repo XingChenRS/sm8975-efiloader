@@ -25,8 +25,8 @@ from pathlib import Path
 
 MIB = 1 << 20
 CHUNK = 8 * MIB
-OS_SHA256 = "3543a192a4942b87db1a934f4541a50baac67d96db17b18e7b70371175be6599"
-SYSOS_SHA256 = "0a79a3ddba5f313b99eb27130d891c34fa77a32357f1fa8657f37583a221b829"
+OS_SHA256 = "4b8719fe44a2b80cba9e108ebcec91b6b8a03a3c3ffe353befce3b100f2e6f25"
+SYSOS_SHA256 = "f6d10101770604271c332d27290a48558ceb34f041c4020aae07ee6ca80dbb1b"
 IPSW_WIN_URL = "https://github.com/blacktop/ipsw/releases/download/v3.1.758/ipsw_3.1.758_windows_x86_64.zip"
 
 
