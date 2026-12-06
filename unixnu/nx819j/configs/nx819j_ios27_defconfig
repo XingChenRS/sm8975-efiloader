@@ -1,7 +1,7 @@
 # Stage-2 full iOS 27 (24A446, iPhone17,2, arm64e) defconfig for RedMagic NX819J (SM8975 / Hawi)
 # Includes Polling ShengUfs (ios_userdata) + SourceStorage + VerifiedRoot + RamBlock (Data) + LegacyDisplay (GOP)
 CONFIG_XNU_BUILD_ARCHIVES=y
-CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
+CONFIG_XNU_CRYPTO_BOOTSTRAP="prelinked"
 CONFIG_XNU_DT_PANIC_REGION=y
 CONFIG_XNU_BOOT_PROGRESS=n
 CONFIG_XNU_ARMVIRT_PLATFORM=n

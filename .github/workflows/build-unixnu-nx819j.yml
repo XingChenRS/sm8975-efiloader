@@ -71,8 +71,9 @@ jobs:
             cp -rv device-repo/unixnu/nx819j/profiles/os/* UniXNU/profiles/os/
           fi
 
-      - name: Cache UniXNU feeds & EDK2 build outputs (incremental)
-        uses: actions/cache@v4
+      - name: Restore UniXNU Linux cache
+        id: linux-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             UniXNU/out/feeds
@@ -82,7 +83,6 @@ jobs:
           restore-keys: |
             unixnu-linux-${{ inputs.os_profile }}-
             unixnu-linux-
-          save-always: true
 
       - name: Resolve UniXNU Format-2 config & fetch components
         working-directory: UniXNU
@@ -126,6 +126,16 @@ jobs:
           fi
           ls -laR ../out-artifacts/EFI/UNIXNU/
 
+      - name: Save UniXNU Linux cache (always)
+        if: always() && steps.linux-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            UniXNU/out/feeds
+            UniXNU/out/nx819j
+            UniXNU/package/Mu_Basecore/BaseTools/Source/C/bin
+          key: ${{ steps.linux-cache.outputs.cache-primary-key }}
+
       - name: Upload UniXNU UEFI package & DTB artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -164,8 +174,9 @@ jobs:
             cp -rv device-repo/unixnu/nx819j/profiles/os/* UniXNU/profiles/os/
           fi
 
-      - name: Cache UniXNU feeds, IPSW extracts & incremental XNU objects
-        uses: actions/cache@v4
+      - name: Restore UniXNU macOS cache (feeds, IPSW, Stage-2, XNU/LTO objects)
+        id: macos-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             UniXNU/out/feeds
@@ -176,7 +187,6 @@ jobs:
           restore-keys: |
             unixnu-macos26-${{ inputs.os_profile }}-
             unixnu-macos26-
-          save-always: true
 
       - name: Locate Xcode 26 & expose Xcode Toolchain llvm-nm
         run: |
@@ -306,6 +316,17 @@ jobs:
           name: unixnu-nx819j-vroot-${{ inputs.os_profile }}
           path: vroot-out/
           retention-days: 14
+
+      - name: Save UniXNU macOS cache (always, preserves IPSW/Stage-2/XNU/LTO even on late errors)
+        if: always() && steps.macos-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            UniXNU/out/feeds
+            UniXNU/out/ipsw
+            UniXNU/out/nx819j
+            UniXNU/out/nx819j-stage2
+          key: ${{ steps.macos-cache.outputs.cache-primary-key }}
 
       - name: Upload XNU kernel & build logs
         if: always()
