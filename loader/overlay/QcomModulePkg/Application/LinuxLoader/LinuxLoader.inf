@@ -32,6 +32,8 @@
 	SfbLogFs.c
 	SfbDiagUi.h
 	SfbDiagUi.c
+	SfbAutoLoop.h
+	SfbAutoLoop.c
 	SuperFbMenu.h
 	SuperFbFat.c
 	SuperFbBrowser.c
