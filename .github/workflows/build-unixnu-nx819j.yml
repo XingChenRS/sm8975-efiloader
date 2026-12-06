@@ -211,6 +211,7 @@ jobs:
           esac
           ./unixnu defconfig "$DEFCONFIG" --os "${{ inputs.os_profile }}" -D ../device-repo/unixnu/nx819j
           ./unixnu fetch --os "${{ inputs.os_profile }}"
+          ./unixnu tree --os "${{ inputs.os_profile }}"
           ./unixnu status --os "${{ inputs.os_profile }}" --json > ../kernel-out/logs/status.json
           ./unixnu ipsw info --os "${{ inputs.os_profile }}" 2>&1 | tee ../kernel-out/logs/ipsw-info.log
           ./unixnu ipsw fetch --os "${{ inputs.os_profile }}" 2>&1 | tee ../kernel-out/logs/ipsw-fetch.log

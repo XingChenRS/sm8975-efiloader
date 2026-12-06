@@ -427,7 +427,7 @@ def main() -> int:
     tree_fix_dir = out_root / "tree/kits/XnuPrelink/fixtures"
     ipad_fix_path = tree_fix_dir / "fileset-24A446-symbols.json"
     if not ipad_fix_path.is_file():
-        found = sorted((unixnu_root / "out/feeds").glob("XnuPrelink-*/fixtures/fileset-24A446-symbols.json"))
+        found = [p for p in [unixnu_root / "kits/XnuPrelink/fixtures/fileset-24A446-symbols.json", *sorted((unixnu_root / "out/feeds").glob("XnuPrelink-*/fixtures/fileset-24A446-symbols.json"))] if p.is_file()]
         if not found:
             raise RuntimeError("Could not locate XnuPrelink fixtures/fileset-24A446-symbols.json")
         ipad_fix_path = found[0]
@@ -451,7 +451,7 @@ def main() -> int:
     targets = []
     if tree_fix_dir.is_dir():
         targets.append(tree_fix_dir / "fileset-24A446-iphone17-symbols.json")
-    for feed_fix in (unixnu_root / "out/feeds").glob("XnuPrelink-*/fixtures"):
+    for feed_fix in [unixnu_root / "kits/XnuPrelink/fixtures", *(unixnu_root / "out/feeds").glob("XnuPrelink-*/fixtures")]:
         if feed_fix.is_dir():
             targets.append(feed_fix / "fileset-24A446-iphone17-symbols.json")
     for t in targets:
