@@ -174,9 +174,9 @@ def main() -> int:
                     written += len(chunk)
                     rem.extend(chunk)
                     full_4k = (len(rem) // 4096) * 4096
-                    mv = memoryview(rem)
-                    for pos in range(0, full_4k, 4096):
-                        vf.write(hashlib.sha256(mv[pos : pos + 4096]).digest())
+                    with memoryview(rem) as mv:
+                        for pos in range(0, full_4k, 4096):
+                            vf.write(hashlib.sha256(mv[pos : pos + 4096]).digest())
                     del rem[:full_4k]
                 if rem:
                     vf.write(hashlib.sha256(bytes(rem)).digest())

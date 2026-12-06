@@ -191,6 +191,7 @@ def main() -> int:
 
     patch_sheng_ufs_dir(ufs_dst)
     patch_sheng_ufs_dir(out_root / "tree/drivers/ShengUfs")
+    patch_sheng_ufs_dir(unixnu_root / "drivers/ShengUfs")
     for feed_ufs in (unixnu_root / "out/feeds").glob("ShengUfs-*"):
         patch_sheng_ufs_dir(feed_ufs)
 
@@ -234,7 +235,7 @@ def main() -> int:
 
     vroot_tool_dir = out_root / "tree/kits/VerifiedRoot/tools"
     if not vroot_tool_dir.is_dir():
-        found_vr = sorted((unixnu_root / "out/feeds").glob("VerifiedRoot-*/tools"))
+        found_vr = [p for p in [unixnu_root / "kits/VerifiedRoot/tools", *sorted((unixnu_root / "out/feeds").glob("VerifiedRoot-*/tools"))] if p.is_dir()]
         vroot_tool_dir = found_vr[0]
     sys.path.insert(0, str(vroot_tool_dir))
     import manifest as vr_manifest
