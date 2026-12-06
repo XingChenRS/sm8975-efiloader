@@ -357,6 +357,225 @@ def patch_gop_framebuffer_dir(gop_dir: Path) -> None:
         print(f"[stage2] Patched GopFramebuffer primary display check -> {nld}")
 
 
+def patch_armcpu_espi_dir(armcpu_dir: Path) -> None:
+    """Add ARM GICv3.1 Extended SPI (ESPI, INTID 4096..5119) support to ArmCpu.cpp for SM8975 GPU/UFS/Touch IRQs."""
+    cpp = armcpu_dir / "ArmCpu.cpp"
+    if not cpp.is_file():
+        return
+    txt = cpp.read_text()
+    if "gEspiRoutes" in txt:
+        return
+
+    old1 = """static ArmCpuSpi gSpi[ARMCPU_SPI_SLOTS];
+static uint32_t gSpiRoutes[1024];"""
+    new1 = """static ArmCpuSpi gSpi[ARMCPU_SPI_SLOTS];
+static uint32_t gSpiRoutes[1024];
+static uint32_t gEspiRoutes[1024];
+static inline unsigned armcpuEspiCount (uintptr_t dist)
+{
+  const uint32_t typer = read32 (dist, 4);
+  return (typer & 0x100U) ? ((((typer >> 27) & 31U) + 1U) * 32U) : 0U;
+}
+static inline uint32_t *armcpuRoutePtr (uint32_t intid)
+{
+  if (intid >= 32U && intid < 1024U) { return &gSpiRoutes[intid]; }
+  if (intid >= 4096U && intid < 5120U) { return &gEspiRoutes[intid - 4096U]; }
+  return nullptr;
+}"""
+    if old1 not in txt:
+        raise RuntimeError(f"ArmCpu ESPI patch anchor 1 missing in {cpp}")
+    txt = txt.replace(old1, new1, 1)
+
+    old2 = """  if (intid < 32 || intid >= 1024) { return false; }
+  uint32_t routes = __atomic_load_n (&gSpiRoutes[intid], __ATOMIC_ACQUIRE);"""
+    new2 = """  uint32_t *rp = armcpuRoutePtr (intid);
+  if (rp == nullptr) { return false; }
+  uint32_t routes = __atomic_load_n (rp, __ATOMIC_ACQUIRE);"""
+    if old2 not in txt:
+        raise RuntimeError(f"ArmCpu ESPI patch anchor 2 missing in {cpp}")
+    txt = txt.replace(old2, new2, 1)
+
+    old3 = """  for (unsigned id = 32; id < interrupts && id < 1020; id += 32) {
+    write32 (dist, 0x180 + id / 8, 0xffffffff);
+  }"""
+    new3 = """  for (unsigned id = 32; id < interrupts && id < 1020; id += 32) {
+    write32 (dist, 0x180 + id / 8, 0xffffffff);
+  }
+  const unsigned espiCnt = armcpuEspiCount (dist);
+  for (unsigned e = 0; e < espiCnt && e < 1024U; e += 32U) {
+    write32 (dist, 0x1400U + (e / 32U) * 4U, 0xffffffffU);
+  }"""
+    if old3 not in txt:
+        raise RuntimeError(f"ArmCpu ESPI patch anchor 3 missing in {cpp}")
+    txt = txt.replace(old3, new3, 1)
+
+    old4 = """      } else if (intid >= 32 && gDist != 0) {
+        armcpu_spi_unhandled = armcpu_spi_unhandled + 1;
+        armcpu_spi_unhandled_id = intid;
+        write32 (gDist, 0x180 + (intid / 32) * 4, 1U << (intid % 32));"""
+    new4 = """      } else if (intid >= 32 && gDist != 0) {
+        armcpu_spi_unhandled = armcpu_spi_unhandled + 1;
+        armcpu_spi_unhandled_id = intid;
+        if (intid >= 4096U && intid < 5120U) {
+          const uint32_t e = intid - 4096U;
+          write32 (gDist, 0x1400U + (e / 32U) * 4U, 1U << (e % 32U));
+        } else if (intid < 1024U) {
+          write32 (gDist, 0x180 + (intid / 32) * 4, 1U << (intid % 32));
+        }"""
+    if old4 not in txt:
+        raise RuntimeError(f"ArmCpu ESPI patch anchor 4 missing in {cpp}")
+    txt = txt.replace(old4, new4, 1)
+
+    old5 = """  const unsigned interrupts = ((read32 (gDist, 4) & 31) + 1) * 32;
+  if (intid < 32 || intid >= 1020 || intid >= interrupts) { return kIOReturnBadArgument; }
+  const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
+  for (uint32_t slot = 0; slot < used; slot++) {
+    if (gSpi[slot].id == intid) { return kIOReturnExclusiveAccess; }
+  }
+  if (used >= ARMCPU_SPI_SLOTS) { return kIOReturnNoResources; }
+  const uint32_t word = (intid / 32) * 4, bit = 1U << (intid % 32);
+  write32 (gDist, 0x180 + word, bit); // ICENABLER while it is reconfigured
+  if (!waitClear (gDist, 0, 1U << 31)) { return kIOReturnTimeout; }
+  write32 (gDist, 0x80 + word, read32 (gDist, 0x80 + word) | bit); // IGROUPR: group 1 (RAZ/WI if secure owns it)
+  write8 (gDist, 0x400 + intid, 0xa0);
+  const unsigned cfg = 0xc00 + (intid / 16) * 4, shift = (intid % 16) * 2 + 1;
+  write32 (gDist, cfg, (read32 (gDist, cfg) & ~(1U << shift)) | ((edge ? 1U : 0U) << shift));
+  write64 (gDist, 0x6000 + 8 * intid, gBootAffinity);
+  gSpi[used] = {intid, handler, context, 0};
+  __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);
+  __atomic_fetch_or (&gSpiRoutes[intid], 1U << used, __ATOMIC_RELEASE);
+  __asm__ volatile ("dsb sy" ::: "memory");
+  write32 (gDist, 0x100 + word, bit); // ISENABLER
+  if (readback != nullptr) {
+    *readback = ((read32 (gDist, 0x80 + word) & bit) ? 1U : 0U) | ((read32 (gDist, 0x100 + word) & bit) ? 2U : 0U) |
+                (((read32 (gDist, cfg) >> shift) & 1U) << 2) |
+                (static_cast<uint32_t> (read8 (gDist, 0x400 + intid)) << 8);
+  }
+  if (router != nullptr) { *router = read64 (gDist, 0x6000 + 8 * intid); }"""
+    new5 = """  const bool isEspi = (intid >= 4096U && intid < 5120U);
+  if (isEspi) {
+    const unsigned espiCnt = armcpuEspiCount (gDist);
+    if ((intid - 4096U) >= espiCnt) { return kIOReturnBadArgument; }
+  } else {
+    const unsigned interrupts = ((read32 (gDist, 4) & 31) + 1) * 32;
+    if (intid < 32 || intid >= 1020 || intid >= interrupts) { return kIOReturnBadArgument; }
+  }
+  const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
+  for (uint32_t slot = 0; slot < used; slot++) {
+    if (gSpi[slot].id == intid) { return kIOReturnExclusiveAccess; }
+  }
+  if (used >= ARMCPU_SPI_SLOTS) { return kIOReturnNoResources; }
+  const uint32_t idx = isEspi ? (intid - 4096U) : intid;
+  const uint32_t word = (idx / 32U) * 4U, bit = 1U << (idx % 32U);
+  const uint32_t igrpReg  = (isEspi ? 0x1000U : 0x0080U) + word;
+  const uint32_t isenaReg = (isEspi ? 0x1200U : 0x0100U) + word;
+  const uint32_t icenaReg = (isEspi ? 0x1400U : 0x0180U) + word;
+  const uint32_t iprioReg = (isEspi ? 0x2000U : 0x0400U) + idx;
+  const unsigned cfg      = (isEspi ? 0x3000U : 0x0c00U) + (idx / 16U) * 4U;
+  const unsigned shift    = (idx % 16U) * 2U + 1U;
+  const uint32_t iroutReg = (isEspi ? 0x8000U : 0x6000U) + 8U * idx;
+  write32 (gDist, icenaReg, bit); // ICENABLER while it is reconfigured
+  if (!waitClear (gDist, 0, 1U << 31)) { return kIOReturnTimeout; }
+  write32 (gDist, igrpReg, read32 (gDist, igrpReg) | bit); // IGROUPR: group 1
+  write8 (gDist, iprioReg, 0xa0);
+  write32 (gDist, cfg, (read32 (gDist, cfg) & ~(1U << shift)) | ((edge ? 1U : 0U) << shift));
+  write64 (gDist, iroutReg, gBootAffinity);
+  gSpi[used] = {intid, handler, context, 0};
+  __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);
+  __atomic_fetch_or (armcpuRoutePtr (intid), 1U << used, __ATOMIC_RELEASE);
+  __asm__ volatile ("dsb sy" ::: "memory");
+  write32 (gDist, isenaReg, bit); // ISENABLER
+  if (readback != nullptr) {
+    *readback = ((read32 (gDist, igrpReg) & bit) ? 1U : 0U) | ((read32 (gDist, isenaReg) & bit) ? 2U : 0U) |
+                (((read32 (gDist, cfg) >> shift) & 1U) << 2) |
+                (static_cast<uint32_t> (read8 (gDist, iprioReg)) << 8);
+  }
+  if (router != nullptr) { *router = read64 (gDist, iroutReg); }"""
+    if old5 not in txt:
+        raise RuntimeError(f"ArmCpu ESPI patch anchor 5 missing in {cpp}")
+    txt = txt.replace(old5, new5, 1)
+
+    old6 = """extern "C" IOReturn armcpu_spi_share (uint32_t intid, void (*handler) (void *), void *context)
+{
+  if (gDist == 0 || !armcpu_gic_ready || handler == nullptr || intid < 32 || intid >= 1020) { return kIOReturnBadArgument; }
+  IOLock *lock = spiRegistrationLock ();
+  if (lock == nullptr) { return kIOReturnNoResources; }
+  IOLockLock (lock);
+  const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
+  bool found = false; IOReturn result = kIOReturnSuccess;
+  for (uint32_t slot = 0; slot < used; ++slot) {
+    if (gSpi[slot].id != intid) { continue; }
+    found = true;
+    if (gSpi[slot].handler == handler && gSpi[slot].context == context) { IOLockUnlock (lock); return kIOReturnSuccess; }
+  }
+  if (!found) { result = spiAttachUnlocked (intid, false, handler, context, nullptr, nullptr); }
+  else if (read32 (gDist, 0xc00 + (intid / 16) * 4) & (2U << ((intid % 16) * 2))) { result = kIOReturnBadArgument; }
+  else if (used >= ARMCPU_SPI_SLOTS) { result = kIOReturnNoResources; }
+  else {
+    gSpi[used] = {intid, handler, context, 0};
+    __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);
+    __atomic_fetch_or (&gSpiRoutes[intid], 1U << used, __ATOMIC_RELEASE);
+  }
+  IOLockUnlock (lock); return result;
+}
+
+// Usable from primary IRQ context; no lock, allocation or serial-engine access.
+extern "C" IOReturn armcpu_spi_mask (uint32_t intid, bool masked)
+{
+  if (!gDist || !armcpu_gic_ready || intid < 32 || intid >= 1020) { return kIOReturnNotReady; }
+  if (!__atomic_load_n (&gSpiRoutes[intid], __ATOMIC_ACQUIRE)) { return kIOReturnNotFound; }
+  write32 (gDist, (masked ? 0x180U : 0x100U) + (intid / 32) * 4, 1U << (intid % 32));
+  __asm__ volatile ("dsb sy" ::: "memory");
+  return kIOReturnSuccess;
+}"""
+    new6 = """extern "C" IOReturn armcpu_spi_share (uint32_t intid, void (*handler) (void *), void *context)
+{
+  const bool isEspi = (intid >= 4096U && intid < 5120U);
+  if (gDist == 0 || !armcpu_gic_ready || handler == nullptr || (!isEspi && (intid < 32 || intid >= 1020))) { return kIOReturnBadArgument; }
+  IOLock *lock = spiRegistrationLock ();
+  if (lock == nullptr) { return kIOReturnNoResources; }
+  IOLockLock (lock);
+  const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
+  bool found = false; IOReturn result = kIOReturnSuccess;
+  for (uint32_t slot = 0; slot < used; ++slot) {
+    if (gSpi[slot].id != intid) { continue; }
+    found = true;
+    if (gSpi[slot].handler == handler && gSpi[slot].context == context) { IOLockUnlock (lock); return kIOReturnSuccess; }
+  }
+  const uint32_t idx = isEspi ? (intid - 4096U) : intid;
+  const uint32_t cfgReg = (isEspi ? 0x3000U : 0x0c00U) + (idx / 16U) * 4U;
+  if (!found) { result = spiAttachUnlocked (intid, false, handler, context, nullptr, nullptr); }
+  else if (read32 (gDist, cfgReg) & (2U << ((idx % 16U) * 2U))) { result = kIOReturnBadArgument; }
+  else if (used >= ARMCPU_SPI_SLOTS) { result = kIOReturnNoResources; }
+  else {
+    gSpi[used] = {intid, handler, context, 0};
+    __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);
+    __atomic_fetch_or (armcpuRoutePtr (intid), 1U << used, __ATOMIC_RELEASE);
+  }
+  IOLockUnlock (lock); return result;
+}
+
+// Usable from primary IRQ context; no lock, allocation or serial-engine access.
+extern "C" IOReturn armcpu_spi_mask (uint32_t intid, bool masked)
+{
+  uint32_t *rp = armcpuRoutePtr (intid);
+  if (!gDist || !armcpu_gic_ready || rp == nullptr) { return kIOReturnNotReady; }
+  if (!__atomic_load_n (rp, __ATOMIC_ACQUIRE)) { return kIOReturnNotFound; }
+  const bool isEspi = (intid >= 4096U && intid < 5120U);
+  const uint32_t idx = isEspi ? (intid - 4096U) : intid;
+  const uint32_t regBase = isEspi ? (masked ? 0x1400U : 0x1200U) : (masked ? 0x0180U : 0x0100U);
+  write32 (gDist, regBase + (idx / 32U) * 4U, 1U << (idx % 32U));
+  __asm__ volatile ("dsb sy" ::: "memory");
+  return kIOReturnSuccess;
+}"""
+    if old6 not in txt:
+        raise RuntimeError(f"ArmCpu ESPI patch anchor 6 missing in {cpp}")
+    txt = txt.replace(old6, new6, 1)
+
+    cpp.write_text(txt)
+    print(f"[stage2] Patched ArmCpu GICv3.1 ESPI (INTID 4096..5119) -> {cpp}")
+
+
 def patch_fileset_layout(layout_py: Path) -> None:
     """Allow __DATA_CONST to borrow free 16K pages from __PRELINK_TEXT tail,
     map 8-byte __LASTDATA_CONST to exact 4K pages, and allow __DATA to borrow
@@ -616,6 +835,23 @@ def main() -> int:
         *sorted((unixnu_root / "out/feeds").glob("GopFramebuffer-*")),
     ):
         patch_gop_framebuffer_dir(gop_dir)
+
+    armcpu_patched = False
+    for armcpu_dir in (
+        out_root / "tree/drivers/ArmCpu",
+        unixnu_root / "drivers/ArmCpu",
+        *sorted((unixnu_root / "out/feeds").glob("ArmCpu-*")),
+    ):
+        before = (armcpu_dir / "ArmCpu.cpp").read_text() if (armcpu_dir / "ArmCpu.cpp").is_file() else ""
+        patch_armcpu_espi_dir(armcpu_dir)
+        after = (armcpu_dir / "ArmCpu.cpp").read_text() if (armcpu_dir / "ArmCpu.cpp").is_file() else ""
+        if before != after:
+            armcpu_patched = True
+    if armcpu_patched:
+        for stale in (out_root / "tree/build/arm-cpu", out_root / "tree/build/ArmCpu"):
+            if stale.is_dir():
+                shutil.rmtree(stale, ignore_errors=True)
+                print(f"[stage2] Cleared stale ArmCpu build cache -> {stale}")
 
     for flp in (
         unixnu_root / "kits/XnuPrelink/fileset_layout.py",
