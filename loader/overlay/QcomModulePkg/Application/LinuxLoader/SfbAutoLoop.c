@@ -154,6 +154,7 @@ SfbLocateEspVolume (
   }
   *OutVolume = NULL;
 
+  SfbEnsurePartitionsEnumerated ();
   Status = SfbStartFatStack ();
   if (EFI_ERROR (Status)) {
     return Status;
