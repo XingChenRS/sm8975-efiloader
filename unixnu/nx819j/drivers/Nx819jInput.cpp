@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// NX819J (RedMagic 12, SM8975) Stage-3 Input & Hardware Bring-Up:
-//   1. Physical Side Buttons (TLMM gpio101 Vol+, TLMM gpio188 Competitive Key -> Home/Menu pulse)
-//      published via runtime-adopted IOHIDDevice (Consumer Control + Keyboard).
+// NX819J (RedMagic 12, SM8975) Stage-3 Input & Hardware Bring-Up (R14):
+//   1. Physical Side Buttons published via runtime-adopted IOHIDDevice (Consumer Control):
+//      - SPMI v8 observer (0x0c400000 / 0x0c403000 / 0x0c4c0000) -> pon_hlos@1300 (PPID 0x013):
+//          * bit 7 (kpdpwr / RedMagic Power-Home key) -> Power (0x30)
+//          * bit 6 (resin  / RedMagic Vol- key)       -> Volume Decrement (0xea)
+//      - TLMM gpio101 (active-low)                    -> Volume Increment (0xe9)
 //   2. Synaptics TCM SPI19 Touchscreen (spi19@0x01a80000, qupv3_4@0x01ac0000):
+//      - Powers on L4B_E0 (1.8V VDD) and L14B_E0 (3.2V AVDD) via apps_rsc DRV-2 RPMh AMC TCS
 //      - Loads SM8975 QUPv3 v5.0 SPI SE microcode from Nx819jQupSpiFw.h if FW_REVISION_RO == 0
 //      - Configures TLMM gpio48..51 (func_sel=1), resets gpio66 (20ms low / 220ms high), reads IRQ gpio158
 //      - Drives Synaptics TouchComm (TCM v1/v2) via QcomGeniSpi FIFO PIO -> 10-finger IOHIDDevice
 //        with Touch Valid (0x47) = 1.
-//   3. Fixed cmd-db@0x81c60000 VRM lookup + read-only RSC/SPMI telemetry.
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
@@ -23,6 +26,7 @@
 #include "GeniSpi.h"
 #include "Nx819jHidDevice.h"
 #include "Nx819jQupSpiFw.h"
+#include "Nx819jRpmh.h"
 #include "Nx819jS3910.h"
 
 extern "C" void nx819j_ramoops_tail_puts(const char *s);
@@ -102,98 +106,102 @@ uint64_t nowMs() {
     return ns / 1000000ull;
 }
 
-// Fixed Qualcomm cmd-db parser matching Linux drivers/soc/qcom/cmd-db.c:
-//   +0x00 version(4), +0x04 magic(4)=0x0c0330db, +0x08 rsc_hdr[8] (16B each),
-//   +0x88 checksum(4), +0x8c reserved(4), +0x90 data[].
-//   entry_header (24B): +0 id[8], +8 priority[2], +16 addr(4), +20 len(2), +22 offset(2).
-uint32_t lookupCmdDbFixed(const MmioWin &cmddb, size_t len, const char *name) {
-    if (len < 0x100 || cmddb.r32(4) != 0x0c0330dbu) return 0;
-    uint32_t want0 = 0, want1 = 0;
-    char padded[8] = {};
-    for (unsigned k = 0; k < 8 && name[k]; ++k) padded[k] = name[k];
-    memcpy(&want0, padded, 4);
-    memcpy(&want1, padded + 4, 4);
+// Read-only SPMI v8 PMIC Arbiter observer for SM8975 (qcom,hawi-spmi-pmic-arb @ 0x0c400000).
+// Verified against Linux drivers/spmi/spmi-pmic-arb.c (pmic_arb_v8):
+//   chnl_map = 0x0c403000 (0x8000): entry[apid] bits[12:0] = ppid ((sid << 8) | pid)
+//   obsrvr   = 0x0c4c0000 (0x400000): ee=0 offset = 0x20 * apid
+//     +0x00 CMD:    (PMIC_ARB_OP_EXT_READL=1 << 27) | ((reg & 0xff) << 4) | (bc=0)
+//     +0x08 STATUS: bit0=DONE, bits[4:1]=errors
+//     +0x18 RDATA0: read byte in bits[7:0]
+struct SpmiV8Pon {
+    MmioWin obsrvr;
+    int32_t ponApid = -1;
 
-    for (unsigned s = 0; s < 8; ++s) {
-        size_t hdrOff = 8 + s * 16;
-        uint32_t w0 = cmddb.r32(hdrOff + 0);
-        uint32_t w1 = cmddb.r32(hdrOff + 4);
-        uint16_t slvId = (uint16_t)(w0 & 0xffffu);
-        uint16_t entOff = (uint16_t)(w0 >> 16);
-        uint16_t cnt = (uint16_t)(w1 >> 16);
-        if (!slvId || !cnt) continue;
-        size_t base = 0x90 + entOff;
-        for (unsigned i = 0; i < cnt; ++i) {
-            size_t e = base + i * 24;
-            if (e + 24 > len) break;
-            if (cmddb.r32(e) == want0 && cmddb.r32(e + 4) == want1) {
-                return cmddb.r32(e + 16);
+    bool readByte(uint16_t apid, uint8_t reg, uint8_t *out) const {
+        if (!obsrvr.base || !out) return false;
+        const uint64_t off = (uint64_t)apid * 0x20ULL;
+        const uint32_t cmd = (1u << 27) | ((uint32_t)reg << 4) | 0u;
+        obsrvr.w32(off + 0x00ULL, cmd);
+        for (unsigned i = 0; i < 2000u; ++i) {
+            const uint32_t st = obsrvr.r32(off + 0x08ULL);
+            if (st & 1u) {
+                if (st & 0x1eu) return false;
+                *out = (uint8_t)(obsrvr.r32(off + 0x18ULL) & 0xffu);
+                return true;
             }
+            IODelay(2);
         }
+        return false;
     }
-    return 0;
-}
 
-void probeCmdDbAndRsc() {
-    char buf[256];
-    MmioWin cmddb;
-    if (cmddb.open(0x81c60000ULL, 0x20000ULL)) {
-        uint32_t ver = cmddb.r32(0);
-        uint32_t magic = cmddb.r32(4);
-        uint32_t ldob4 = lookupCmdDbFixed(cmddb, 0x20000ULL, "ldob4");
-        uint32_t ldob14 = lookupCmdDbFixed(cmddb, 0x20000ULL, "ldob14");
-        uint32_t ldo4b = lookupCmdDbFixed(cmddb, 0x20000ULL, "ldo4b");
-        uint32_t ldo14b = lookupCmdDbFixed(cmddb, 0x20000ULL, "ldo14b");
-        snprintf(buf, sizeof(buf),
-                 "[nx-hw] cmddb2: ver=%08x magic=%08x ldob4=%08x ldob14=%08x ldo4b=%08x ldo14b=%08x\n",
-                 ver, magic, ldob4, ldob14, ldo4b, ldo14b);
-        logBoth(buf);
-
-        // Dump first 12 VRM (slv_id=4) LDO names matching "ldo" so we never guess SM8975 naming.
-        if (magic == 0x0c0330dbu) {
-            for (unsigned s = 0; s < 8; ++s) {
-                size_t hdrOff = 8 + s * 16;
-                uint32_t w0 = cmddb.r32(hdrOff + 0);
-                uint32_t w1 = cmddb.r32(hdrOff + 4);
-                uint16_t slvId = (uint16_t)(w0 & 0xffffu);
-                uint16_t entOff = (uint16_t)(w0 >> 16);
-                uint16_t cnt = (uint16_t)(w1 >> 16);
-                if (slvId != 4 || !cnt) continue;
-                size_t base = 0x90 + entOff;
-                char list[220];
-                size_t pos = (size_t)snprintf(list, sizeof(list), "[nx-hw] vrm(cnt=%u):", cnt);
-                unsigned shown = 0;
-                for (unsigned i = 0; i < cnt && shown < 10; ++i) {
-                    size_t e = base + i * 24;
-                    if (e + 24 > 0x20000ULL) break;
-                    uint32_t id0 = cmddb.r32(e), id1 = cmddb.r32(e + 4), addr = cmddb.r32(e + 16);
-                    char nm[9] = {};
-                    memcpy(nm, &id0, 4);
-                    memcpy(nm + 4, &id1, 4);
-                    if (nm[0] == 'l' && nm[1] == 'd' && (nm[3] == 'b' || nm[4] == 'b' || nm[5] == 'b')) {
-                        int n = snprintf(list + pos, sizeof(list) - pos, " %s=%x", nm, addr);
-                        if (n > 0 && pos + (size_t)n < sizeof(list) - 2) pos += (size_t)n;
-                        ++shown;
-                    }
+    bool init() {
+        char buf[192];
+        MmioWin core, chnl;
+        if (!core.open(0x0c400000ULL, 0x3000ULL) ||
+            !chnl.open(0x0c403000ULL, 0x8000ULL) ||
+            !obsrvr.open(0x0c4c0000ULL, 0x40000ULL)) {
+            logBoth("[nx-hid] spmi-v8 map FAILED\n");
+            return false;
+        }
+        const uint32_t ver = core.r32(0x00u);
+        // Locate pon_hlos@1300 (SID=0, PID=0x13 -> PPID=0x013) in APID map
+        for (uint16_t apid = 0; apid < 2048u; ++apid) {
+            const uint32_t val = chnl.r32((uint64_t)apid * 4ULL);
+            if (!val) continue;
+            const uint16_t ppid = (uint16_t)(val & 0x1fffu);
+            if (ppid != 0x013u) continue;
+            uint8_t ptype = 0, psub = 0, rt = 0;
+            if (readByte(apid, 0x04u, &ptype) && readByte(apid, 0x05u, &psub) &&
+                readByte(apid, 0x10u, &rt)) {
+                snprintf(buf, sizeof(buf),
+                         "[nx-hid] spmi-v8 pon probe: ver=%08x apid=%u raw=%08x type=%02x sub=%02x rt=%02x\n",
+                         ver, apid, val, ptype, psub, rt);
+                logBoth(buf);
+                if (ptype == 0x08u) { // QPNP PON peripheral type = 0x08
+                    ponApid = (int32_t)apid;
+                    return true;
                 }
-                snprintf(list + pos, sizeof(list) - pos, "\n");
-                logBoth(list);
             }
         }
+        snprintf(buf, sizeof(buf), "[nx-hid] spmi-v8 pon_hlos(PPID 0x013) NOT found (ver=%08x)\n", ver);
+        logBoth(buf);
+        return false;
     }
 
-    MmioWin rsc, spmi;
-    uint32_t rscId = 0, rscCfg = 0, spmiVer = 0;
-    if (rsc.open(0x18920000ULL, 0x1000ULL)) {
-        rscId = rsc.r32(0x00);
-        rscCfg = rsc.r32(0x04);
+    bool pollKeys(bool *pwrDown, bool *volDnDown) const {
+        if (ponApid < 0) return false;
+        uint8_t rt = 0;
+        if (!readByte((uint16_t)ponApid, 0x10u, &rt)) return false;
+        // Linux pm8941-pwrkey.c (qcom,pmk8350-pwrkey / resin):
+        //   PON_GEN3_KPDPWR_N_SET = BIT(7) (0x80)
+        //   PON_GEN3_RESIN_N_SET  = BIT(6) (0x40)
+        *pwrDown = (rt & 0x80u) != 0u;
+        *volDnDown = (rt & 0x40u) != 0u;
+        return true;
     }
-    if (spmi.open(0x0c400000ULL, 0x1000ULL)) {
-        spmiVer = spmi.r32(0x00);
-    }
-    snprintf(buf, sizeof(buf), "[nx-hw] rsc_drv2: id=%08x cfg=%08x spmi_core0=%08x\n",
-             rscId, rscCfg, spmiVer);
+};
+
+bool enableTouchPowerRails() {
+    char buf[256];
+    uint32_t addr4 = 0, addr14 = 0;
+    Nx819jRpmhResult r4 = {}, r14 = {};
+
+    // Verified from images/vendor_boot_a.img DTB[0] & dtbo_a.img @ 0x9e8736:
+    //   synaptics_tcm@0: vdd-supply = L4B_E0 (1.8V), avdd-supply = L14B_E0 (3.2V), power-delay-ms = 200
+    int rc4 = nx819j_rpmh_vrm_enable("L4B_E0", 1800u, NX819J_PMIC_LDO_MODE_HPM, &addr4, &r4);
+    int rc14 = nx819j_rpmh_vrm_enable("L14B_E0", 3200u, NX819J_PMIC_LDO_MODE_HPM, &addr14, &r14);
+
+    snprintf(buf, sizeof(buf),
+             "[nx-touch] rpmh rails: L4B_E0(1.8V) addr=%x rc=%d tcs=%u p=%u st=%u cs=%x/%x/%x | "
+             "L14B_E0(3.2V) addr=%x rc=%d tcs=%u p=%u st=%u cs=%x/%x/%x\n",
+             addr4, rc4, r4.tcs, r4.polls, r4.step, r4.cmd_sts[0], r4.cmd_sts[1], r4.cmd_sts[2],
+             addr14, rc14, r14.tcs, r14.polls, r14.step, r14.cmd_sts[0], r14.cmd_sts[1], r14.cmd_sts[2]);
     logBoth(buf);
+
+    if (rc4 == 0 || rc14 == 0) {
+        IOSleep(200); // synaptics,power-delay-ms = 0xc8 (200 ms)
+    }
+    return (rc4 == 0 && rc14 == 0);
 }
 
 // Program SM8975 QUPv3 v5.0 SPI SE microcode into spi19@0x01a80000 (exact Linux geni_load_se_fw sequence).
@@ -211,7 +219,7 @@ bool loadGeniSpiFirmware(const MmioWin &wrap, const MmioWin &se) {
 
     // Disable outputs & ungate program RAM clocks
     se.w32(GENI_OUTPUT_CTRL, 0u);
-    se.w32(SE_GENI_CGC_CTRL, se.r32(SE_GENI_CGC_CTRL) | (1u << 8) | (1u << 9)); // PROG_RAM_HCLK_OFF | SCLK_OFF
+    se.w32(SE_GENI_CGC_CTRL, se.r32(SE_GENI_CGC_CTRL) | (1u << 8) | (1u << 9));
     se.w32(0x2000, 0u); // SE_GENI_CLK_CTRL
     se.w32(SE_GENI_CGC_CTRL, se.r32(SE_GENI_CGC_CTRL) & ~((1u << 8) | (1u << 9)));
 
@@ -237,10 +245,10 @@ bool loadGeniSpiFirmware(const MmioWin &wrap, const MmioWin &se) {
     se.w32(SE_IRQ_EN, 0x0fu);
     se.w32(SE_GSI_EVENT_EN, 0u);
 
-    // Write FW revision (proto=1, ver=0x10 -> low byte of fw_version per Linux FW_REV_VERSION_MSK 0xff)
+    // Write FW revision (proto=1, ver=0x10)
     const uint32_t fwRev = (((uint32_t)kNx819jQupSpiProto & 0xffu) << 8) | (kNx819jQupSpiFwVer & 0xffu);
-    se.w32(0x1000, fwRev); // SE_GENI_FW_REVISION
-    se.w32(0x1004, fwRev); // SE_GENI_S_FW_REVISION
+    se.w32(0x1000, fwRev);
+    se.w32(0x1004, fwRev);
 
     // Write 447 microcode instructions into SE_GENI_CFG_RAMN (0x1010)
     for (unsigned i = 0; i < kNx819jQupSpiFwCount; ++i) {
@@ -250,12 +258,12 @@ bool loadGeniSpiFirmware(const MmioWin &wrap, const MmioWin &se) {
     // Force default pads + finalize RAM programming & select serial clock
     se.w32(GENI_FORCE_DEFAULT_REG, 1u);
     se.w32(SE_GENI_CGC_CTRL, se.r32(SE_GENI_CGC_CTRL) | (1u << 8) | (1u << 9));
-    se.w32(0x2000, se.r32(0x2000) | 1u); // SER_CLK_SEL
+    se.w32(0x2000, se.r32(0x2000) | 1u);
     se.w32(SE_GENI_CGC_CTRL, se.r32(SE_GENI_CGC_CTRL) & ~((1u << 8) | (1u << 9)));
 
-    // Enable DMA IF + clear FIFO_IF_DISABLE so FIFO PIO works!
-    se.w32(0x2004, se.r32(0x2004) | 1u); // SE_DMA_IF_EN
-    se.w32(0x2008, se.r32(0x2008) & ~1u); // SE_FIFO_IF_DISABLE = 0
+    // Enable DMA IF + clear FIFO_IF_DISABLE so FIFO PIO works
+    se.w32(0x2004, se.r32(0x2004) | 1u);
+    se.w32(0x2008, se.r32(0x2008) & ~1u);
 
     const uint32_t fwAfter = se.r32(GENI_FW_REVISION_RO);
     const uint32_t ifDis = se.r32(GENI_IF_DISABLE_RO);
@@ -323,17 +331,17 @@ void configureTouchPinsAndReset(const MmioWin &tlmm) {
         tlmm.w32((uint64_t)g * 0x1000ULL + 0x04ULL, hi ? 2u : 0u);
     };
 
-    // spi19: gpio48..51 func_sel=1 (qup4_se0), 6 mA (drv=2 -> bits[8:6]=2<<6=0x80), no-pull / CS pull-up
-    cfgPin(48, (2u << 6) | (1u << 2) | 0u); // MISO
-    cfgPin(49, (2u << 6) | (1u << 2) | 0u); // MOSI
-    cfgPin(50, (2u << 6) | (1u << 2) | 0u); // SCLK
-    cfgPin(51, (2u << 6) | (1u << 2) | 3u); // CS0 pull-up
+    // spi19: gpio48..51 func_sel=1 (qup4_se0), 6 mA (drv=2), MISO/MOSI/SCLK no-pull, CS pull-up
+    cfgPin(48, (2u << 6) | (1u << 2) | 0u);
+    cfgPin(49, (2u << 6) | (1u << 2) | 0u);
+    cfgPin(50, (2u << 6) | (1u << 2) | 0u);
+    cfgPin(51, (2u << 6) | (1u << 2) | 3u);
 
     // Touch IRQ gpio158: GPIO input, pull-up
     cfgPin(158, 0x00000003u);
 
     // Touch RST gpio66: GPIO output, active-low 20ms -> high -> wait 220ms
-    cfgPin(66, (1u << 9) | (0u << 6)); // OE=1, 2mA, no-pull
+    cfgPin(66, (1u << 9) | (0u << 6));
     setOut(66, 0u);
     IOSleep(20);
     setOut(66, 1u);
@@ -356,7 +364,6 @@ void inputWorker(void *, wait_result_t) {
 
     // Wait briefly for IOHIDFamily to be live
     IOSleep(1500);
-    probeCmdDbAndRsc();
 
     MmioWin tlmm;
     if (!tlmm.open(0x0f100000ULL, 0x00100000ULL)) {
@@ -365,7 +372,10 @@ void inputWorker(void *, wait_result_t) {
         return;
     }
 
-    // 1. Publish Physical Side Buttons IOHIDDevice (works immediately via TLMM 101 & 188!)
+    // 1. Initialize SPMI v8 PON observer (RedMagic Power/Home + Vol-) & Publish Buttons HID
+    SpmiV8Pon spmiPon;
+    const bool ponOk = spmiPon.init();
+
     const Nx819jHidConfig btnCfg = {
         "GPIO",
         "Nubia",
@@ -381,12 +391,18 @@ void inputWorker(void *, wait_result_t) {
     };
     IOService *btnDev = nx819j_hid_create_device(platform, &btnCfg);
     if (btnDev) {
-        logBoth("[nx-hid] buttons active: TLMM101=Vol+, TLMM188(switch)=Home/Menu\n");
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "[nx-hid] buttons active: Power=%s Vol-=pon(%d) Vol+=TLMM101\n",
+                 ponOk ? "SPMI-PON(bit7)" : "OFF", ponOk ? 1 : 0);
+        logBoth(msg);
     } else {
         logBoth("[nx-hid] buttons HID creation FAILED\n");
     }
 
-    // 2. Bring up Synaptics TCM SPI19 Touchscreen
+    // 2. Power on Touch VRM Rails (L4B_E0 1.8V + L14B_E0 3.2V) & Bring up Synaptics TCM SPI19
+    (void)enableTouchPowerRails();
+
     MmioWin qupWrap, spiSe;
     SpiCtx spiCtx = {};
     struct s3910 ts = {};
@@ -397,7 +413,9 @@ void inputWorker(void *, wait_result_t) {
         qupWrap.open(0x01ac0000ULL, 0x1000ULL) &&
         spiSe.open(0x01a80000ULL, 0x4000ULL)) {
         if (loadGeniSpiFirmware(qupWrap, spiSe)) {
+            const uint32_t irqPre = tlmm.r32(158ULL * 0x1000ULL + 4ULL) & 1u;
             configureTouchPinsAndReset(tlmm);
+            const uint32_t irqPost = tlmm.r32(158ULL * 0x1000ULL + 4ULL) & 1u;
 
             spiCtx.wrap = &qupWrap;
             spiCtx.se = &spiSe;
@@ -413,10 +431,10 @@ void inputWorker(void *, wait_result_t) {
             int crc = (src == 0) ? geni_spi_set_clock(&spiCtx.spi, 1000000u, 19200000u, 0u) : src;
 
             char buf[256];
-            uint32_t irqLvl = tlmm.r32(158ULL * 0x1000ULL + 4ULL) & 1u;
             snprintf(buf, sizeof(buf),
-                     "[nx-touch] geni_spi: init=%d setup=%d clk=%d fifo=%u/%ub irq158=%u\n",
-                     irc, src, crc, spiCtx.spi.info.tx_fifo_depth, spiCtx.spi.info.fifo_width_bits, irqLvl);
+                     "[nx-touch] geni_spi: init=%d setup=%d clk=%d fifo=%u/%ub irq158=%u->%u\n",
+                     irc, src, crc, spiCtx.spi.info.tx_fifo_depth, spiCtx.spi.info.fifo_width_bits,
+                     irqPre, irqPost);
             logBoth(buf);
 
             if (crc == 0) {
@@ -426,11 +444,11 @@ void inputWorker(void *, wait_result_t) {
                 ts.bus.write = s3910SpiWrite;
                 ts.bus.sleep_ms = s3910SleepMs;
 
-                int trc = s3910_start(&ts);
-                if (trc != 0) {
-                    // One retry after brief delay in case controller was still booting post-reset
-                    IOSleep(100);
+                int trc = -1;
+                for (unsigned attempt = 0; attempt < 3u; ++attempt) {
                     trc = s3910_start(&ts);
+                    if (trc == 0) break;
+                    IOSleep(100);
                 }
                 if (trc == 0) {
                     (void)geni_spi_set_clock(&spiCtx.spi, 4800000u, 19200000u, 0u);
@@ -471,12 +489,9 @@ void inputWorker(void *, wait_result_t) {
         logBoth("[nx-touch] spi19 clocks/MMIO init failed\n");
     }
 
-    // 3. Unified low-overhead polling loop (Buttons + Touch)
-    uint32_t lastSwitch = tlmm.r32(188ULL * 0x1000ULL + 4ULL) & 1u;
-    uint64_t switchChangeMs = 0;
-    uint64_t homePulseUntilMs = 0;
-    bool lastVolUp = false;
-    uint64_t volChangeMs = 0;
+    // 3. Unified low-overhead polling loop (Buttons: Power/Home + Vol+ + Vol-, and Synaptics Touch)
+    bool lastPwr = false, lastVolUp = false, lastVolDn = false;
+    uint64_t pwrChgMs = 0, volUpChgMs = 0, volDnChgMs = 0;
     uint8_t lastBtnBits = 0;
     uint32_t btnEvents = 0;
 
@@ -488,31 +503,39 @@ void inputWorker(void *, wait_result_t) {
     for (;;) {
         const uint64_t now = nowMs();
 
-        // --- Buttons poll (TLMM 101 Vol+ active-low, TLMM 188 Competitive Key toggle -> 120ms Home pulse) ---
+        // --- Buttons poll (SPMI v8 PON Power + Vol-, TLMM 101 Vol+) ---
         if (btnDev) {
-            const bool volRaw = ((tlmm.r32(101ULL * 0x1000ULL + 4ULL) & 1u) == 0u);
-            if (volRaw != lastVolUp && (now - volChangeMs) >= 30ull) {
-                lastVolUp = volRaw;
-                volChangeMs = now;
+            const bool volUpRaw = ((tlmm.r32(101ULL * 0x1000ULL + 4ULL) & 1u) == 0u);
+            if (volUpRaw != lastVolUp && (now - volUpChgMs) >= 25ull) {
+                lastVolUp = volUpRaw;
+                volUpChgMs = now;
             }
-            const uint32_t swRaw = tlmm.r32(188ULL * 0x1000ULL + 4ULL) & 1u;
-            if (swRaw != lastSwitch && (now - switchChangeMs) >= 60ull) {
-                lastSwitch = swRaw;
-                switchChangeMs = now;
-                homePulseUntilMs = now + 120ull;
+            if (ponOk) {
+                bool pwrRaw = false, volDnRaw = false;
+                if (spmiPon.pollKeys(&pwrRaw, &volDnRaw)) {
+                    if (pwrRaw != lastPwr && (now - pwrChgMs) >= 25ull) {
+                        lastPwr = pwrRaw;
+                        pwrChgMs = now;
+                    }
+                    if (volDnRaw != lastVolDn && (now - volDnChgMs) >= 25ull) {
+                        lastVolDn = volDnRaw;
+                        volDnChgMs = now;
+                    }
+                }
             }
             uint8_t bits = 0;
-            if (now < homePulseUntilMs) bits |= 0x01u; // Menu / Home
-            if (lastVolUp) bits |= 0x04u;              // Volume Increment
+            if (lastPwr) bits |= 0x02u;   // Power (0x30) -> RedMagic Power/Home lock-wake key
+            if (lastVolUp) bits |= 0x04u; // Volume Increment (0xe9)
+            if (lastVolDn) bits |= 0x08u; // Volume Decrement (0xea)
             if (bits != lastBtnBits) {
                 uint8_t rep[2] = {0x02u, bits};
                 IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::withBytes(rep, sizeof(rep), kIODirectionNone);
                 if (md) {
                     if (nx819j_hid_handle_report(btnDev, md) == kIOReturnSuccess) {
                         lastBtnBits = bits;
-                        if (++btnEvents <= 16u) {
-                            printf("[nx-hid] btn report #%u bits=0x%02x (home=%u vol+=%u)\n",
-                                   btnEvents, bits, bits & 1u, (bits >> 2) & 1u);
+                        if (++btnEvents <= 32u) {
+                            printf("[nx-hid] btn report #%u bits=0x%02x (pwr=%u vol+=%u vol-=%u)\n",
+                                   btnEvents, bits, (bits >> 1) & 1u, (bits >> 2) & 1u, (bits >> 3) & 1u);
                         }
                     }
                     md->release();
@@ -535,7 +558,7 @@ void inputWorker(void *, wait_result_t) {
                             (void)nx819j_hid_handle_report(touchDev, md);
                             md->release();
                         }
-                        if (++touchReports <= 8u) {
+                        if (++touchReports <= 16u) {
                             printf("[nx-touch] report #%u contacts=%u\n", touchReports, report[61]);
                         }
                     }
@@ -545,6 +568,12 @@ void inputWorker(void *, wait_result_t) {
                     }
                     prevFrame = cur;
                     touchErrors = 0;
+                } else if (prc == -104) {
+                    // Controller restarted: re-initialize once
+                    if (s3910_start(&ts) == 0) {
+                        memset(&prevFrame, 0, sizeof(prevFrame));
+                        fingersDown = false;
+                    }
                 } else if (prc < 0 && ++touchErrors <= 5u) {
                     printf("[nx-touch] poll err #%u rc=%d stage=%s detail=%08x\n",
                            touchErrors, prc, ts.stage ? ts.stage : "none", ts.detail);
@@ -552,7 +581,7 @@ void inputWorker(void *, wait_result_t) {
             }
         }
 
-        IOSleep((touchOnline && (fingersDown || ((tlmm.r32(158ULL * 0x1000ULL + 4ULL) & 1u) == 0u))) ? 8u : 25u);
+        IOSleep((touchOnline && (fingersDown || ((tlmm.r32(158ULL * 0x1000ULL + 4ULL) & 1u) == 0u))) ? 8u : 20u);
     }
 }
 

@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// NX819J (RedMagic 12, SM8975) Stage-4A Adreno 850v2 (0x44051401) GPU Bring-Up Driver.
+// NX819J (RedMagic 12, SM8975) Stage-4A Adreno 850v2 (0x44051401) GPU Bring-Up Driver (R14).
 //
-// Controlled by boot-arg `nx-gpu=<level>` (default 2 = safe CX power + clocks + SMMU/GMU/ESPI preflight):
+// Controlled by boot-arg `nx-gpu=<level>` (default 2 = safe CX + PLL0 788MHz + GMU clk + SMMU/GMU readback):
 //   0 = disabled
-//   1 = read-only preflight (QFPROM speedbin, CMD-DB GPU RPMh table, GCC/GPUCC/GXCLKCTL state)
-//   2 = enable GCC GPU clocks + GPUCC CX_GDSC + HUB/GMU/AHB/SMMU clocks + SMMU v500 SMR/CB scan
-//       + GMU status readback + GICv3.1 ESPI attach verification (INTID 4464/4465)
+//   1 = read-only preflight (QFPROM speedbin, CMD-DB ARC/BCM tables, GCC/GPUCC state)
+//   2 = Stage-4A-2b: GCC clocks + GPUCC CX_GDSC + GPU_CC_PLL0 (Taycan EHA-T 788 MHz) + GMU_RCG +
+//       all critical CBCRs + SMMU v500 scan + live GMU/RSCC/CX_MISC/GX_GDSCR readback + ESPI 4464/4465
+//   3 = Stage-4A-3: all of level 2 + SMMU CB2 (SID 5, 4K AArch64 page tables for GMU DDR/PERSIST/LOG/HFI)
+//       + gen81100_gmu.bin TCM/DDR load + Gen8 CM3 cold-start (B1..B8) + HFI_CTRL_INIT ready check!
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
+#include <kern/clock.h>
+#include <kern/task.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
@@ -16,7 +21,9 @@
 #include <string.h>
 
 #include "Nx819jGpu.h"
+#include "Nx819jGpuFwSlot.h"
 #include "Nx819jGpuInputs.h"
+#include "Nx819jRpmh.h"
 
 extern "C" void nx819j_ramoops_tail_puts(const char *s);
 extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
@@ -47,7 +54,10 @@ struct GpuWin {
         return *reinterpret_cast<const volatile uint32_t *>(base + off);
     }
     void w32(uint64_t off, uint32_t val) const {
-        *reinterpret_cast<volatile uint32_t *>(base + off) = val;
+        // Explicit register store (never str wzr) for hypervisor-emulated SMMU/GMU safety
+        uint32_t v = val;
+        volatile uint32_t *p = reinterpret_cast<volatile uint32_t *>(base + off);
+        __asm__ volatile("str %w0, [%1]" :: "r"(v), "r"(p) : "memory");
         __asm__ volatile("dsb sy" ::: "memory");
     }
     void setBits(uint64_t off, uint32_t mask) const { w32(off, r32(off) | mask); }
@@ -63,6 +73,21 @@ struct GpuWin {
 void gpuLog(const char *msg) {
     printf("%s", msg);
     nx819j_ramoops_tail_puts(msg);
+}
+
+void cleanDcacheRange(const void *ptr, size_t bytes) {
+    uintptr_t p = reinterpret_cast<uintptr_t>(ptr) & ~uintptr_t(63);
+    uintptr_t end = reinterpret_cast<uintptr_t>(ptr) + bytes;
+    for (; p < end; p += 64) {
+        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+uint64_t nowUs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000ull;
 }
 
 bool enableBranchVoted(const GpuWin &w, uint64_t reg, bool haltDelayOnly = false) {
@@ -82,7 +107,7 @@ bool enableBranchVoted(const GpuWin &w, uint64_t reg, bool haltDelayOnly = false
 bool enableGdsc(const GpuWin &gpucc, uint64_t gdscr, uint64_t hwCtrl) {
     uint32_t v = gpucc.r32(gdscr);
     if ((v & 0x80000000u) != 0 && (v & 1u) == 0) return true;
-    gpucc.w32(gdscr, v & ~1u); // clear SW_COLLAPSE
+    gpucc.w32(gdscr, v & ~1u);
     for (int i = 0; i < 400; ++i) {
         uint32_t cur = gpucc.r32(gdscr);
         uint32_t hw = hwCtrl ? gpucc.r32(hwCtrl) : 0u;
@@ -92,9 +117,11 @@ bool enableGdsc(const GpuWin &gpucc, uint64_t gdscr, uint64_t hwCtrl) {
     return false;
 }
 
-bool updateRcg(const GpuWin &gpucc, uint64_t cmdReg, uint64_t cfgReg, uint32_t cfgVal) {
+bool updateRcg(const GpuWin &gpucc, uint64_t cmdReg, uint64_t cfgReg, uint32_t cfgVal, bool setRootEn = false) {
     gpucc.w32(cfgReg, cfgVal);
-    gpucc.w32(cmdReg, gpucc.r32(cmdReg) | 1u); // CMD_UPDATE
+    uint32_t cmd = gpucc.r32(cmdReg) | 1u;
+    if (setRootEn) cmd |= (1u << 1); // CMD_ROOT_EN
+    gpucc.w32(cmdReg, cmd);
     for (int i = 0; i < 200; ++i) {
         if ((gpucc.r32(cmdReg) & 1u) == 0) return true;
         IODelay(20);
@@ -102,31 +129,446 @@ bool updateRcg(const GpuWin &gpucc, uint64_t cmdReg, uint64_t cfgReg, uint32_t c
     return false;
 }
 
-uint32_t lookupCmdDb(const GpuWin &cmddb, size_t len, const char *name) {
-    if (len < 0x100 || cmddb.r32(4) != 0x0c0330dbu) return 0;
-    uint32_t want0 = 0, want1 = 0;
-    char padded[8] = {};
-    for (unsigned k = 0; k < 8 && name[k]; ++k) padded[k] = name[k];
-    memcpy(&want0, padded, 4);
-    memcpy(&want1, padded + 4, 4);
-    for (unsigned s = 0; s < 8; ++s) {
-        size_t hdrOff = 8 + s * 16;
-        uint32_t w0 = cmddb.r32(hdrOff + 0);
-        uint32_t w1 = cmddb.r32(hdrOff + 4);
-        uint16_t slvId = (uint16_t)(w0 & 0xffffu);
-        uint16_t entOff = (uint16_t)(w0 >> 16);
-        uint16_t cnt = (uint16_t)(w1 >> 16);
-        if (!slvId || !cnt) continue;
-        size_t base = 0x90 + entOff;
-        for (unsigned i = 0; i < cnt; ++i) {
-            size_t e = base + i * 24;
-            if (e + 24 > len) break;
-            if (cmddb.r32(e) == want0 && cmddb.r32(e + 4) == want1) {
-                return cmddb.r32(e + 16);
+// Configure & lock GPU_CC_PLL0 (CLK_ALPHA_PLL_TYPE_TAYCAN_EHA_T == TAYCAN_ELU, 788.0 MHz).
+// Exact sequence from Linux drivers/clk/qcom/gpucc-hawi.c + clk-alpha-pll.c (clk_lucid_evo_pll_configure/enable).
+bool enableGpuCcPll0(const GpuWin &gpucc, uint32_t *outMode) {
+    uint32_t mode = gpucc.r32(NX819J_GPUCC_PLL0_MODE);
+    const bool alreadyLocked = ((mode & 0x80000001u) == 0x80000001u) &&
+                               (gpucc.r32(NX819J_GPUCC_PLL0_OPMODE) == 1u);
+    if (!alreadyLocked) {
+        // L = 0x29, CAL_L = 0x44 (TRION_PLL_CAL_VAL << 16) -> 788.0 MHz
+        gpucc.w32(NX819J_GPUCC_PLL0_L_VAL, 0x00440029u);
+        gpucc.w32(NX819J_GPUCC_PLL0_ALPHA_VAL, 0x00000aaau);
+        gpucc.w32(NX819J_GPUCC_PLL0_CFG_CTL, 0xa5c400e7u);
+        gpucc.w32(NX819J_GPUCC_PLL0_CFG_CTL_U, 0x0a8060e0u);
+        gpucc.w32(NX819J_GPUCC_PLL0_CFG_CTL_U1, 0xf51dea20u);
+        gpucc.w32(NX819J_GPUCC_PLL0_USER_CTL, 0x00000000u);
+        gpucc.w32(NX819J_GPUCC_PLL0_USER_CTL_U, 0x00000002u);
+
+        gpucc.clrBits(NX819J_GPUCC_PLL0_MODE, 1u);        // OUTCTRL = 0
+        gpucc.w32(NX819J_GPUCC_PLL0_OPMODE, 0u);          // STANDBY
+        gpucc.setBits(NX819J_GPUCC_PLL0_MODE, 1u << 2);   // RESET_N = 1
+        gpucc.w32(NX819J_GPUCC_PLL0_OPMODE, 1u);          // RUN
+
+        bool locked = false;
+        for (int i = 0; i < 500; ++i) {
+            mode = gpucc.r32(NX819J_GPUCC_PLL0_MODE);
+            if (mode & 0x80000000u) {
+                locked = true;
+                break;
             }
+            IODelay(10);
+        }
+        if (!locked) {
+            if (outMode) *outMode = mode;
+            return false;
+        }
+        gpucc.setBits(NX819J_GPUCC_PLL0_USER_CTL, 0x7u);  // PLL_OUT_MASK
+        gpucc.setBits(NX819J_GPUCC_PLL0_MODE, 1u);        // OUTCTRL = 1
+        mode = gpucc.r32(NX819J_GPUCC_PLL0_MODE);
+    }
+    if (outMode) *outMode = mode;
+    return (mode & 0x80000001u) == 0x80000001u;
+}
+
+void dumpCmdDbGpuTables() {
+    char buf[256];
+    const char *arcs[4] = {"gfx.lvl", "gmxc.lvl", "cx.lvl", "mx.lvl"};
+    for (unsigned a = 0; a < 4u; ++a) {
+        uint32_t addr = 0, auxLen = 0;
+        uint16_t slv = 0;
+        uint8_t aux[32] = {};
+        if (nx819j_cmddb_find(arcs[a], &addr, &slv, aux, sizeof(aux), &auxLen) == 0) {
+            size_t pos = (size_t)snprintf(buf, sizeof(buf), "[nx-gpu] arc %s=%x(n=%u):",
+                                          arcs[a], addr, auxLen / 2u);
+            for (unsigned i = 0; i + 1u < auxLen && i < 32u; i += 2u) {
+                uint16_t vl = (uint16_t)(aux[i] | ((uint16_t)aux[i + 1u] << 8));
+                if (i > 0 && vl == 0) break;
+                int n = snprintf(buf + pos, sizeof(buf) - pos, " %x", vl);
+                if (n > 0 && pos + (size_t)n < sizeof(buf) - 2u) pos += (size_t)n;
+            }
+            snprintf(buf + pos, sizeof(buf) - pos, "\n");
+            gpuLog(buf);
         }
     }
-    return 0;
+    const char *bcms[4] = {"SH0", "MC0", "ACV", "CN0"};
+    size_t pos = (size_t)snprintf(buf, sizeof(buf), "[nx-gpu] bcm:");
+    for (unsigned b = 0; b < 4u; ++b) {
+        uint32_t addr = 0, auxLen = 0;
+        uint16_t slv = 0;
+        uint8_t aux[16] = {};
+        if (nx819j_cmddb_find(bcms[b], &addr, &slv, aux, sizeof(aux), &auxLen) == 0) {
+            uint32_t unit = (auxLen >= 4u) ? (uint32_t)(aux[0] | (aux[1] << 8) | (aux[2] << 16) | (aux[3] << 24)) : 0u;
+            uint16_t width = (auxLen >= 6u) ? (uint16_t)(aux[4] | (aux[5] << 8)) : 0u;
+            uint8_t vcd = (auxLen >= 7u) ? aux[6] : 0u;
+            int n = snprintf(buf + pos, sizeof(buf) - pos, " %s=%x(u=%u,w=%u,v=%u)",
+                             bcms[b], addr, unit, width, vcd);
+            if (n > 0 && pos + (size_t)n < sizeof(buf) - 2u) pos += (size_t)n;
+        }
+    }
+    snprintf(buf + pos, sizeof(buf) - pos, "\n");
+    gpuLog(buf);
+}
+
+// --- Stage-4A-3: Minimal self-contained 4K AArch64 SMMU CB2 (SID 5) page table for GMU ---
+struct ContigBuf {
+    IOBufferMemoryDescriptor *md = nullptr;
+    uint8_t *va = nullptr;
+    uint64_t pa = 0;
+    size_t size = 0;
+
+    bool alloc(size_t bytes) {
+        size_t aligned = (bytes + 0xfffu) & ~size_t(0xfffu);
+        md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous,
+            aligned, 0x00000000fffff000ULL);
+        if (!md) return false;
+        if (md->prepare() != kIOReturnSuccess) {
+            md->release();
+            md = nullptr;
+            return false;
+        }
+        va = static_cast<uint8_t *>(md->getBytesNoCopy());
+        IOByteCount segLen = 0;
+        pa = md->getPhysicalSegment(0, &segLen);
+        if (!va || !pa || segLen < aligned) {
+            md->complete();
+            md->release();
+            md = nullptr;
+            va = nullptr;
+            pa = 0;
+            return false;
+        }
+        memset(va, 0, aligned);
+        cleanDcacheRange(va, aligned);
+        size = aligned;
+        return true;
+    }
+};
+
+// Covers GMU 32-bit VA space: L1[0] (0x00000000..0x3fffffff) & L1[1] (0x40000000..0x7fffffff),
+// with L3 tables for 0x00000000..0x001fffff, 0x00200000..0x003fffff, and 0x60000000..0x601fffff.
+struct GmuCb2Space {
+    ContigBuf l1;
+    ContigBuf l2_lo; // covers 0x00000000..0x3fffffff
+    ContigBuf l2_hi; // covers 0x40000000..0x7fffffff
+    ContigBuf l3_0;  // 0x00000000..0x001fffff (ICACHE 0x4000, DDR 0x100000)
+    ContigBuf l3_1;  // 0x00200000..0x003fffff (DDR 0x200000, 0x300000)
+    ContigBuf l3_60; // 0x60000000..0x601fffff (PERSIST, LOG, HFI)
+
+    bool initTables() {
+        if (!l1.alloc(4096) || !l2_lo.alloc(4096) || !l2_hi.alloc(4096) ||
+            !l3_0.alloc(4096) || !l3_1.alloc(4096) || !l3_60.alloc(4096)) {
+            return false;
+        }
+        auto *pL1 = reinterpret_cast<uint64_t *>(l1.va);
+        auto *pL2Lo = reinterpret_cast<uint64_t *>(l2_lo.va);
+        auto *pL2Hi = reinterpret_cast<uint64_t *>(l2_hi.va);
+        pL1[0] = (l2_lo.pa & 0x0000fffffffff000ULL) | 0x3ULL;
+        pL1[1] = (l2_hi.pa & 0x0000fffffffff000ULL) | 0x3ULL;
+        pL2Lo[0] = (l3_0.pa & 0x0000fffffffff000ULL) | 0x3ULL;
+        pL2Lo[1] = (l3_1.pa & 0x0000fffffffff000ULL) | 0x3ULL;
+        pL2Hi[256] = (l3_60.pa & 0x0000fffffffff000ULL) | 0x3ULL; // 0x60000000 - 0x40000000 = 0x20000000 = 256 * 2MiB
+        cleanDcacheRange(l1.va, 4096);
+        cleanDcacheRange(l2_lo.va, 4096);
+        cleanDcacheRange(l2_hi.va, 4096);
+        return true;
+    }
+
+    bool mapRange(uint32_t iova, uint64_t pa, size_t bytes) {
+        // MAIR0 index 0 = NC (0x44), AP_EL0=1 (RW), SH_OUTER, AF=1, NG=1, executable for GMU CM3
+        const uint64_t pteFlags = 0x0000000000000e43ULL;
+        for (size_t off = 0; off < bytes; off += 4096u) {
+            uint32_t va = iova + (uint32_t)off;
+            uint64_t *l3 = nullptr;
+            uint32_t idx = (va >> 12) & 0x1ffu;
+            if (va < 0x00200000u) {
+                l3 = reinterpret_cast<uint64_t *>(l3_0.va);
+            } else if (va < 0x00400000u) {
+                l3 = reinterpret_cast<uint64_t *>(l3_1.va);
+            } else if (va >= 0x60000000u && va < 0x60200000u) {
+                l3 = reinterpret_cast<uint64_t *>(l3_60.va);
+            } else {
+                return false;
+            }
+            l3[idx] = ((pa + off) & 0x0000fffffffff000ULL) | pteFlags;
+        }
+        cleanDcacheRange(l3_0.va, 4096);
+        cleanDcacheRange(l3_1.va, 4096);
+        cleanDcacheRange(l3_60.va, 4096);
+        return true;
+    }
+
+    bool programSmmuCb2(const GpuWin &smmu, uint32_t idr1) {
+        const uint32_t globalPages = 2u << ((idr1 >> 28) & 7u);
+        const uint32_t cb = 2u; // CB2 for GMU (avoid CB1!)
+        const uint32_t slot = 1u; // SMR slot 1 (skip slot 2 reserved for TZ)
+        const uint32_t asid = cb + 1u;
+        const uint32_t cbOff = (globalPages + cb) * 0x1000u;
+
+        // 1. Reset CB2 & clear faults
+        smmu.w32(cbOff + 0x000u, 0u);          // SCTLR = 0
+        smmu.w32(cbOff + 0x058u, 0xc00001feu); // FSR clear
+        // 2. GR1 CBAR[2] & CBA2R[2]
+        smmu.w32(0x1000u + 0x800u + 4u * cb, 1u);          // CBA2R: VA64
+        smmu.w32(0x1000u + 4u * cb, 0x0001f300u);          // CBAR: S1_TRANS_S2_BYPASS | WB | NSH
+        // 3. ACTLR / TCR2 / TCR / MAIR / TTBR0
+        smmu.w32(cbOff + 0x004u, 0x00000303u); // ACTLR
+        smmu.w32(cbOff + 0x010u, 0x00038011u); // TCR2: PASIZE=36, AS=16b, SEP=UPSTREAM
+        smmu.w32(cbOff + 0x030u, 0x80803520u); // TCR: T0SZ=32, WBWA, IS, TG0=4K, EPD1=1, TG1=4K
+        smmu.w32(cbOff + 0x038u, 0x0000ff44u); // MAIR0: idx0=NC(0x44), idx1=WB(0xFF)
+        smmu.w32(cbOff + 0x03cu, 0u);          // MAIR1
+        const uint64_t ttbr0 = ((uint64_t)asid << 48) | (l1.pa & 0x0000ffffffffffffULL);
+        smmu.w32(cbOff + 0x020u, (uint32_t)ttbr0);
+        smmu.w32(cbOff + 0x024u, (uint32_t)(ttbr0 >> 32));
+        smmu.w32(cbOff + 0x028u, 0u);
+        smmu.w32(cbOff + 0x02cu, 0u);
+        // 4. TLB invalidate + sync
+        smmu.w32(cbOff + 0x618u, 0xffffffffu); // TLBIALL
+        smmu.w32(cbOff + 0x7f0u, 0u);          // TLBSYNC
+        for (int i = 0; i < 1000; ++i) {
+            if ((smmu.r32(cbOff + 0x7f4u) & 1u) == 0u) break;
+            IODelay(1);
+        }
+        // 5. Enable CB2 translation
+        smmu.w32(cbOff + 0x000u, 0x00001167u); // SCTLR: M | TRE | AFE | CFRE | CFIE | HUPCF | ASIDPNE
+        // 6. Route SID 5 (GMU) -> CB2 via SMR[1] / S2CR[1]
+        smmu.w32(0xc00u + 4u * slot, 0x00000300u | cb);               // S2CR: TRANS | NSH | CB2
+        smmu.w32(0x800u + 4u * slot, (1u << 31) | NX819J_GPU_SID_GMU); // SMR: VALID | SID=5
+
+        const uint32_t sctlrRb = smmu.r32(cbOff + 0x000u);
+        const uint32_t smrRb = smmu.r32(0x800u + 4u * slot);
+        const uint32_t s2crRb = smmu.r32(0xc00u + 4u * slot);
+        char buf[192];
+        snprintf(buf, sizeof(buf),
+                 "[nx-gpu] smmu-cb2: l1=%llx sctlr=%08x smr1=%08x s2cr1=%08x fsr=%08x\n",
+                 (unsigned long long)l1.pa, sctlrRb, smrRb, s2crRb, smmu.r32(cbOff + 0x058u));
+        gpuLog(buf);
+        return (sctlrRb & 1u) != 0u && (smrRb & (1u << 31)) != 0u;
+    }
+};
+
+static uint32_t rdLe32(const volatile uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+// Keep GMU allocations alive for the life of the kernel once Stage-4A-3 starts.
+static GmuCb2Space gGmuCb2;
+static ContigBuf gGmuPersist, gGmuLogBuf, gGmuHfiBuf;
+static ContigBuf gGmuDdrBufs[8];
+static unsigned gGmuDdrCount = 0;
+
+static bool gpuFwMagicMatch(const volatile char *m) {
+    const char *want = NX819J_GPUFW_MAGIC_STR;
+    for (unsigned i = 0; i < 15u; ++i) {
+        if (m[i] != want[i]) return false;
+    }
+    return m[15] == '\0';
+}
+
+void runStage4a3GmuColdStart(const GpuWin &smmu, uint32_t idr1,
+                             const GpuWin &gmu, const GpuWin &rscc, const GpuWin &kgsl) {
+    char buf[256];
+    if (!gpuFwMagicMatch(gNx819jGpuFwSlot.hdr.magic) ||
+        (gNx819jGpuFwSlot.hdr.flags & NX819J_GPUFW_FLAG_VALID) == 0u ||
+        gNx819jGpuFwSlot.hdr.gmu_len == 0u ||
+        gNx819jGpuFwSlot.hdr.gmu_off + gNx819jGpuFwSlot.hdr.gmu_len > NX819J_GPUFW_CAPACITY) {
+        gpuLog("[nx-gpu] Stage-4A-3: fw-slot empty (run tools/inject_gpu_fw.py to inject gen81100_gmu.bin)\n");
+        return;
+    }
+
+    const volatile uint8_t *fwBase = &gNx819jGpuFwSlot.payload[gNx819jGpuFwSlot.hdr.gmu_off];
+    const uint32_t fwLen = gNx819jGpuFwSlot.hdr.gmu_len;
+    snprintf(buf, sizeof(buf), "[nx-gpu] Stage-4A-3: gen81100_gmu.bin present (%u B) — building SMMU CB2 & loading GMU\n",
+             fwLen);
+    gpuLog(buf);
+
+    // 1. Setup CB2 tables + standard GMU regions (PERSIST 16K, LOG 16K, HFI 16K)
+    if (!gGmuCb2.initTables() || !gGmuPersist.alloc(0x4000u) ||
+        !gGmuLogBuf.alloc(NX819J_GMU_LOG_BYTES) || !gGmuHfiBuf.alloc(NX819J_GMU_HFI_BYTES)) {
+        gpuLog("[nx-gpu] Stage-4A-3 FAIL: ContigBuf allocation failed\n");
+        return;
+    }
+    if (!gGmuCb2.mapRange(NX819J_GMU_VA_PERSIST, gGmuPersist.pa, 0x4000u) ||
+        !gGmuCb2.mapRange(NX819J_GMU_VA_LOG, gGmuLogBuf.pa, NX819J_GMU_LOG_BYTES) ||
+        !gGmuCb2.mapRange(NX819J_GMU_VA_HFI, gGmuHfiBuf.pa, NX819J_GMU_HFI_BYTES)) {
+        gpuLog("[nx-gpu] Stage-4A-3 FAIL: CB2 fixed map failed\n");
+        return;
+    }
+
+    // 2. B1/B2: Assert CM3 reset, mask & clear GMU/AO interrupts
+    gmu.w32(NX819J_GMU_CM3_SYSRESET, 1u);
+    gmu.w32(NX819J_GMU_AO_HOST_INTR_MSK, 0xffffffffu);
+    gmu.w32(NX819J_GMU_G2H_INTR_MASK, 0xffffffffu);
+    gmu.w32(NX819J_GMU_AO_HOST_INTR_CLR, 0xffffffffu);
+    gmu.w32(NX819J_GMU_G2H_INTR_CLR, 0xffffffffu);
+
+    // B3: Wake RSCC if asleep (A840/A850 uses bit30; check bit16/bit30)
+    const uint32_t rscSt = rscc.r32(NX819J_RSCC_STATUS0_DRV0);
+    if (rscSt & ((1u << 30) | (1u << 16))) {
+        gmu.w32(NX819J_GMU_RSCC_CTRL_REQ, 1u << 1);
+        for (int i = 0; i < 1000; ++i) {
+            if (gmu.r32(NX819J_GMU_RSCC_CTRL_ACK) & (1u << 1)) break;
+            IODelay(10);
+        }
+        gmu.w32(NX819J_GMU_RSCC_CTRL_REQ, 0u);
+    }
+
+    // 3. Parse gen81100_gmu.bin blocks: write ITCM/DTCM via MMIO, allocate & map DDR blocks in CB2
+    uint32_t off = 0, tcmWords = 0, ddrMapped = 0;
+    while (off + 16u <= fwLen) {
+        const uint32_t addr = rdLe32(fwBase + off + 0u);
+        const uint32_t size = rdLe32(fwBase + off + 4u);
+        const uint32_t type = rdLe32(fwBase + off + 8u);
+        const uint32_t val  = rdLe32(fwBase + off + 12u);
+        off += 16u;
+        if (off + size > fwLen) break;
+
+        if (size == 0u) {
+            // Prealloc metadata block (type 1 = DDR/TCM prealloc, type 7 = persist already mapped)
+            if (type == 1u && addr >= 0x00100000u && addr < 0x00400000u && gGmuDdrCount < 8u) {
+                if (gGmuDdrBufs[gGmuDdrCount].alloc(val) &&
+                    gGmuCb2.mapRange(addr, gGmuDdrBufs[gGmuDdrCount].pa, gGmuDdrBufs[gGmuDdrCount].size)) {
+                    ddrMapped += (uint32_t)gGmuDdrBufs[gGmuDdrCount].size;
+                    ++gGmuDdrCount;
+                }
+            }
+            continue;
+        }
+        if (type == 0xefbeaddeu) {
+            if (addr < 0x00004000u && (addr + size) <= 0x00004000u) {
+                // ITCM
+                for (uint32_t b = 0; b + 4u <= size; b += 4u) {
+                    gmu.w32(NX819J_GMU_ITCM_START + addr + b, rdLe32(fwBase + off + b));
+                    ++tcmWords;
+                }
+            } else if (addr >= 0x10004000u && (addr + size) <= 0x10008000u) {
+                // DTCM
+                const uint32_t rel = addr - 0x10004000u;
+                for (uint32_t b = 0; b + 4u <= size; b += 4u) {
+                    gmu.w32(NX819J_GMU_DTCM_START + rel + b, rdLe32(fwBase + off + b));
+                    ++tcmWords;
+                }
+            } else if (addr >= 0x00004000u && addr < 0x00400000u && gGmuDdrCount < 8u) {
+                // DDR ICACHE/DATA block (e.g. blk[20]: addr=0x00004000, size=148416 B)
+                ContigBuf &db = gGmuDdrBufs[gGmuDdrCount];
+                if (db.alloc(size)) {
+                    for (uint32_t b = 0; b < size; ++b) db.va[b] = fwBase[off + b];
+                    cleanDcacheRange(db.va, db.size);
+                    if (gGmuCb2.mapRange(addr, db.pa, db.size)) {
+                        ddrMapped += (uint32_t)db.size;
+                        ++gGmuDdrCount;
+                    }
+                }
+            }
+        }
+        off += size;
+    }
+
+    // 4. Program SMMU CB2 (SID 5 -> CB2)
+    if (!gGmuCb2.programSmmuCb2(smmu, idr1)) {
+        gpuLog("[nx-gpu] Stage-4A-3 FAIL: SMMU CB2 enable failed\n");
+        return;
+    }
+
+    // 5. Initialize HFI queue table + 3 queues (CMDQ=0, MSGQ=1, DBGQ=2) at 0x60008000
+    auto *hfi = reinterpret_cast<uint32_t *>(gGmuHfiBuf.va);
+    memset(hfi, 0, NX819J_GMU_HFI_BYTES);
+    hfi[0] = 0u;
+    hfi[1] = 24u + 3u * 48u; // table header (6 dwords) + 3 queue headers (12 dwords each)
+    hfi[2] = 6u;             // qhdr0 offset in dwords
+    hfi[3] = 12u;            // qhdr size in dwords
+    hfi[4] = 3u;             // num queues
+    hfi[5] = 3u;             // active queues
+    for (uint32_t q = 0; q < 3u; ++q) {
+        uint32_t *qh = hfi + 6u + q * 12u;
+        const uint32_t qByteOff = 0x1000u + q * 0x1000u; // 4 KiB (1024 dwords) per queue
+        qh[0] = 1u;                                      // STATUS = ENABLED
+        qh[1] = NX819J_GMU_VA_HFI + qByteOff;            // START_ADDR (GMU IOVA)
+        qh[2] = (10u << 8) | q;                          // TYPE = (priority 10 << 8) | id
+        qh[3] = 1024u;                                   // QUEUE_SIZE in dwords
+        qh[4] = 0u;                                      // READ_INDEX
+        qh[5] = 0u;                                      // WRITE_INDEX
+        qh[6] = 1u;                                      // RX_WATERMARK
+        qh[7] = 1u;                                      // TX_WATERMARK
+        qh[8] = 1u;                                      // RX_REQUEST
+    }
+    cleanDcacheRange(gGmuHfiBuf.va, NX819J_GMU_HFI_BYTES);
+
+    // 6. B5/B6: Read back DTCM versions & program Gen8 GMU + GBIF CX registers
+    const uint32_t coreVer = gmu.r32(NX819J_GMU_DTCM_CORE_VER);
+    const uint32_t pwrVer = gmu.r32(NX819J_GMU_DTCM_PWR_VER);
+    const uint32_t hfiVer = gmu.r32(NX819J_GMU_DTCM_HFI_VER);
+    const uint32_t itcm0 = gmu.r32(NX819J_GMU_ITCM_START);
+
+    gmu.w32(NX819J_GMU_RPMH_PWR_STATE, 0xfu);
+    gmu.w32(NX819J_GMU_CX_FALNEXT_INTF, 1u);
+    gmu.w32(NX819J_GMU_CX_FAL_INTF, 1u);
+    gmu.w32(NX819J_GMU_FW_INIT_RESULT, 0u);
+    gmu.w32(NX819J_GMU_CM3_BOOT_CFG, 0x2u);
+    gmu.w32(NX819J_GMU_HFI_QTBL_ADDR, NX819J_GMU_VA_HFI);
+    gmu.w32(NX819J_GMU_HFI_QTBL_INFO, 1u);
+    gmu.w32(NX819J_GMU_AHB_FENCE_R0, 0x80c808c0u); // Linux Gen8 lower bound 0x8c0
+    gmu.w32(NX819J_GMU_CM3_CFG, 0x4052u);
+    kgsl.w32(NX819J_GBIF_QSB_SIDE0, 0x00071e20u);
+    kgsl.w32(NX819J_GBIF_QSB_SIDE1, 0x00071e20u);
+    kgsl.w32(NX819J_GBIF_QSB_SIDE2, 0x00071e20u);
+    kgsl.w32(NX819J_GBIF_QSB_SIDE3, 0x00071e20u);
+    kgsl.w32(NX819J_GBIF_CX_CONFIG, 0x20023000u);
+    gmu.w32(NX819J_GMU_MRC_GBIF_QOS, 0x33u);
+    kgsl.w32(NX819J_GBIF_HALT, 1u << 3);
+    gmu.w32(NX819J_GMU_GENERAL_9, 0u);
+    gmu.w32(NX819J_GMU_GENERAL_10, NX819J_GPU_GMU_CHIP_ID);
+    gmu.w32(NX819J_GMU_GENERAL_8, (NX819J_GMU_VA_LOG & 0xfffff000u) | ((NX819J_GMU_LOG_BYTES / 0x1000u) - 1u));
+    gmu.w32(NX819J_GMU_SYS_BUS_CFG, 1u);
+    gmu.w32(NX819J_GMU_ICACHE_CFG, 1u);
+    gmu.w32(NX819J_GMU_DCACHE_CFG, 1u);
+
+    // 7. B7: Release CM3_SYSRESET and poll CM3_FW_INIT_RESULT (up to 100 ms)
+    const uint64_t t0 = nowUs();
+    gmu.w32(NX819J_GMU_CM3_SYSRESET, 0u);
+    uint32_t initRes = 0;
+    bool fwReady = false;
+    while ((nowUs() - t0) < 100000ull) {
+        initRes = gmu.r32(NX819J_GMU_FW_INIT_RESULT);
+        if ((initRes & 0x1ffu) == 0x100u || initRes == 0xbabefaceu) {
+            fwReady = true;
+            break;
+        }
+        if (initRes & 0xe00u) break; // NMI/reset fault
+        IODelay(100);
+    }
+    const uint32_t initUs = (uint32_t)(nowUs() - t0);
+
+    // 8. B8: If CM3 ready, trigger HFI_CTRL_INIT and poll HFI_CTRL_STATUS (up to 500 ms)
+    uint32_t hfiSts = 0;
+    bool hfiReady = false;
+    if (fwReady) {
+        gmu.w32(NX819J_GMU_G2H_INTR_CLR, 0xffffffffu);
+        gmu.w32(NX819J_GMU_HFI_CTRL_INIT, 1u);
+        const uint64_t t1 = nowUs();
+        while ((nowUs() - t1) < 500000ull) {
+            hfiSts = gmu.r32(NX819J_GMU_HFI_CTRL_STATUS);
+            if (hfiSts & 1u) {
+                hfiReady = true;
+                break;
+            }
+            IODelay(200);
+        }
+    }
+
+    const uint32_t globalPages = 2u << ((idr1 >> 28) & 7u);
+    const uint32_t cb2Off = (globalPages + 2u) * 0x1000u;
+    const uint32_t cb2Fsr = smmu.r32(cb2Off + 0x058u);
+    const uint32_t cb2FarLo = smmu.r32(cb2Off + 0x060u);
+    snprintf(buf, sizeof(buf),
+             "[nx-gpu] Stage-4A-3 RESULT: tcm_w=%u ddr=%u itcm0=%08x ver=%08x/%08x/%08x | "
+             "fw_ok=%d init=%08x(%uus) hfi_ok=%d hfi=%08x g2h=%08x ao=%08x cb2_fsr=%08x far=%08x\n",
+             tcmWords, ddrMapped, itcm0, coreVer, pwrVer, hfiVer,
+             fwReady, initRes, initUs, hfiReady, hfiSts,
+             gmu.r32(NX819J_GMU_G2H_INTR_INFO), gmu.r32(NX819J_GMU_AO_HOST_INTR_STS),
+             cb2Fsr, cb2FarLo);
+    gpuLog(buf);
 }
 
 volatile uint32_t gGpuHfiIrqHits = 0;
@@ -154,29 +596,19 @@ void gpuBringupThread(void *arg, wait_result_t) {
              NX819J_GPU_CHIP_ID, NX819J_GPU_UBWC_MODE, level);
     gpuLog(buf);
 
-    // 1. Read QFPROM 9-bit gpu_speed_bin + CMD-DB GPU RPMh resource table
-    GpuWin qfprom, cmddb;
+    // 1. Read QFPROM 9-bit gpu_speed_bin + CMD-DB GPU ARC/BCM tables
+    GpuWin qfprom;
     uint32_t speedBin = 0xffffffffu;
     if (qfprom.open(NX819J_GPU_PA_QFPROM, NX819J_GPU_SZ_QFPROM)) {
         uint32_t w = qfprom.r32(NX819J_QFPROM_SPEEDBIN_WORD);
         speedBin = (w >> NX819J_QFPROM_SPEEDBIN_SH) & NX819J_QFPROM_SPEEDBIN_MSK;
     }
-    if (cmddb.open(NX819J_GPU_PA_CMD_DB, NX819J_GPU_SZ_CMD_DB)) {
-        uint32_t gfx = lookupCmdDb(cmddb, NX819J_GPU_SZ_CMD_DB, "gfx.lvl");
-        uint32_t gmxc = lookupCmdDb(cmddb, NX819J_GPU_SZ_CMD_DB, "gmxc.lvl");
-        uint32_t cx = lookupCmdDb(cmddb, NX819J_GPU_SZ_CMD_DB, "cx.lvl");
-        uint32_t mx = lookupCmdDb(cmddb, NX819J_GPU_SZ_CMD_DB, "mx.lvl");
-        uint32_t sh0 = lookupCmdDb(cmddb, NX819J_GPU_SZ_CMD_DB, "SH0");
-        uint32_t mc0 = lookupCmdDb(cmddb, NX819J_GPU_SZ_CMD_DB, "MC0");
-        uint32_t acv = lookupCmdDb(cmddb, NX819J_GPU_SZ_CMD_DB, "ACV");
-        uint32_t cn0 = lookupCmdDb(cmddb, NX819J_GPU_SZ_CMD_DB, "CN0");
-        snprintf(buf, sizeof(buf),
-                 "[nx-gpu] silicon: speedbin=0x%x cmd-db: gfx=%x gmxc=%x cx=%x mx=%x SH0=%x MC0=%x ACV=%x CN0=%x\n",
-                 speedBin, gfx, gmxc, cx, mx, sh0, mc0, acv, cn0);
-        gpuLog(buf);
-    }
+    snprintf(buf, sizeof(buf), "[nx-gpu] silicon: speedbin=0x%x fw_slot_flags=0x%x gmu_len=%u\n",
+             speedBin, gNx819jGpuFwSlot.hdr.flags, gNx819jGpuFwSlot.hdr.gmu_len);
+    gpuLog(buf);
+    dumpCmdDbGpuTables();
 
-    // 2. Map GCC, enable GCC_GPU_CFG_AHB + GCC_GPU_RSC_CORE before touching GPUCC!
+    // 2. Map GCC & GPUCC; enable GCC_GPU_CFG_AHB + GCC_GPU_RSC_CORE before touching GPUCC!
     GpuWin gcc, gpucc, gxclk;
     if (!gcc.open(NX819J_GPU_PA_GCC, NX819J_GPU_SZ_GCC) ||
         !gpucc.open(NX819J_GPU_PA_GPUCC, NX819J_GPU_SZ_GPUCC)) {
@@ -185,7 +617,6 @@ void gpuBringupThread(void *arg, wait_result_t) {
         return;
     }
     uint32_t cfgAhbPre = gcc.r32(NX819J_GCC_GPU_CFG_AHB);
-    uint32_t rscCorePre = gcc.r32(NX819J_GCC_GPU_RSC_CORE);
     bool cfgAhbOk = ((cfgAhbPre & 0x80000000u) == 0);
     if (!cfgAhbOk && level >= 2u) {
         cfgAhbOk = enableBranchVoted(gcc, NX819J_GCC_GPU_CFG_AHB);
@@ -194,105 +625,108 @@ void gpuBringupThread(void *arg, wait_result_t) {
         (void)enableBranchVoted(gcc, NX819J_GCC_GPU_RSC_CORE);
     }
     if (!cfgAhbOk) {
-        snprintf(buf, sizeof(buf), "[nx-gpu] clk-pre: gcc_cfg_ahb=%08x rsc_core=%08x (GPUCC gated, skip read)\n",
-                 cfgAhbPre, rscCorePre);
+        snprintf(buf, sizeof(buf), "[nx-gpu] clk-pre: gcc_cfg_ahb=%08x (GPUCC gated, skip)\n", cfgAhbPre);
         gpuLog(buf);
         thread_terminate(current_thread());
         return;
     }
     (void)gxclk.open(NX819J_GPU_PA_GXCLKCTL, NX819J_GPU_SZ_GXCLKCTL);
 
-    snprintf(buf, sizeof(buf),
-             "[nx-gpu] clk-pre: cfg_ahb=%08x->%08x gpll=%08x gemnoc=%08x smmuv=%08x cx_gdsc=%08x/%08x mxg=%08x ahb=%08x gmu=%08x\n",
-             cfgAhbPre, gcc.r32(NX819J_GCC_GPU_CFG_AHB),
-             gcc.r32(NX819J_GCC_GPLL0_VOTE), gcc.r32(NX819J_GCC_GPU_GEMNOC_GFX),
-             gcc.r32(NX819J_GCC_GPU_SMMU_VOTE), gpucc.r32(NX819J_GPUCC_CX_GDSCR),
-             gpucc.r32(NX819J_GPUCC_CX_GDS_HW_CTRL), gpucc.r32(NX819J_GPUCC_MXG_GDSCR),
-             gpucc.r32(NX819J_GPUCC_AHB_CLK), gpucc.r32(NX819J_GPUCC_CX_GMU_CLK));
-    gpuLog(buf);
-
     if (level < 2u) {
         thread_terminate(current_thread());
         return;
     }
 
-    // 3. Stage-4A-2: Power on GCC GPU clocks + GPUCC CX_GDSC + HUB/GMU/AHB/SMMU clocks
+    // 3. Stage-4A-2b: Power on GCC GPU clocks + CX_GDSC + GPU_CC_PLL0 (Taycan EHA-T 788 MHz) + GMU_RCG
     gcc.setBits(NX819J_GCC_GPLL0_VOTE, NX819J_GCC_GPU_GPLL0_BIT | NX819J_GCC_GPU_GPLL0_DIV_BIT);
     IODelay(20);
     bool gemnocOk = enableBranchVoted(gcc, NX819J_GCC_GPU_GEMNOC_GFX);
     bool gccSmmuOk = enableBranchVoted(gcc, NX819J_GCC_GPU_SMMU_VOTE);
     bool cxGdscOk = enableGdsc(gpucc, NX819J_GPUCC_CX_GDSCR, NX819J_GPUCC_CX_GDS_HW_CTRL);
 
-    // Enable critical CBCRs & HUB/GMU RCGs (HUB = GPLL0/3 = 200 MHz: src=5, hid_div=5 -> 0x505; GMU = safe XO 19.2 MHz)
-    bool hubRcgOk = updateRcg(gpucc, NX819J_GPUCC_HUB_CMD_RCGR, NX819J_GPUCC_HUB_CFG_RCGR, (5u << 8) | 5u);
-    bool gmuRcgOk = updateRcg(gpucc, NX819J_GPUCC_GMU_CMD_RCGR, NX819J_GPUCC_GMU_CFG_RCGR, 0u);
+    uint32_t pll0Mode = 0;
+    bool pll0Ok = enableGpuCcPll0(gpucc, &pll0Mode);
 
-    // BRANCH_HALT_DELAY for AHB (per gpucc-hawi.c: no halt bit poll!)
+    // HUB = GPLL0/3 (200 MHz: src=5, hid_div=5 -> 0x505), GMU = PLL0_OUT_MAIN (788 MHz: src=1, hid_div=1 -> 0x101)
+    bool hubRcgOk = updateRcg(gpucc, NX819J_GPUCC_HUB_CMD_RCGR, NX819J_GPUCC_HUB_CFG_RCGR, (5u << 8) | 5u, true);
+    uint32_t gmuCfg = pll0Ok ? ((1u << 8) | 1u) : 0u;
+    bool gmuRcgOk = updateRcg(gpucc, NX819J_GPUCC_GMU_CMD_RCGR, NX819J_GPUCC_GMU_CFG_RCGR, gmuCfg, true);
+
     bool ahbOk = enableBranchVoted(gpucc, NX819J_GPUCC_AHB_CLK, true);
     bool gpuSmmuOk = enableBranchVoted(gpucc, NX819J_GPUCC_SMMU_VOTE_CLK);
-    (void)enableBranchVoted(gpucc, NX819J_GPUCC_CXO_AON_CLK);
-    (void)enableBranchVoted(gpucc, NX819J_GPUCC_CXO_CLK);
-    (void)enableBranchVoted(gpucc, NX819J_GPUCC_RSCC_XO_AON);
-    (void)enableBranchVoted(gpucc, NX819J_GPUCC_RSCC_HUB_AON);
-    (void)enableBranchVoted(gpucc, NX819J_GPUCC_CB_CLK);
-    (void)enableBranchVoted(gpucc, NX819J_GPUCC_SLEEP_CLK);
+    (void)enableBranchVoted(gpucc, NX819J_GPUCC_CXO_AON_CLK, true);
+    (void)enableBranchVoted(gpucc, NX819J_GPUCC_CXO_CLK, true);
+    (void)enableBranchVoted(gpucc, NX819J_GPUCC_RSCC_XO_AON, true);
+    (void)enableBranchVoted(gpucc, NX819J_GPUCC_RSCC_HUB_AON, true);
+    (void)enableBranchVoted(gpucc, NX819J_GPUCC_CB_CLK, true);
+    (void)enableBranchVoted(gpucc, NX819J_GPUCC_MXG_XO_CLK, true);
+    (void)enableBranchVoted(gpucc, NX819J_GPUCC_SLEEP_CLK, true);
+    (void)enableBranchVoted(gpucc, NX819J_GPUCC_CX_ACCU_SHIFT);
+    (void)enableBranchVoted(gpucc, NX819J_GPUCC_DEMET_CLK);
     bool hubAonOk = enableBranchVoted(gpucc, NX819J_GPUCC_HUB_AON_CLK);
     bool hubCxOk = enableBranchVoted(gpucc, NX819J_GPUCC_HUB_CX_INT_CLK);
     bool memnocOk = enableBranchVoted(gpucc, NX819J_GPUCC_MEMNOC_GFX_CLK);
     bool cxGmuOk = enableBranchVoted(gpucc, NX819J_GPUCC_CX_GMU_CLK);
 
     snprintf(buf, sizeof(buf),
-             "[nx-gpu] clk-post: gem=%d gsm=%d cx=%d hrcg=%d grcg=%d ahb=%d smmu=%d haon=%d hcx=%d mnoc=%d gmu=%d (cx=%08x/%08x ahb=%08x gmu=%08x)\n",
-             gemnocOk, gccSmmuOk, cxGdscOk, hubRcgOk, gmuRcgOk, ahbOk, gpuSmmuOk, hubAonOk, hubCxOk, memnocOk, cxGmuOk,
-             gpucc.r32(NX819J_GPUCC_CX_GDSCR), gpucc.r32(NX819J_GPUCC_CX_GDS_HW_CTRL),
-             gpucc.r32(NX819J_GPUCC_AHB_CLK), gpucc.r32(NX819J_GPUCC_CX_GMU_CLK));
+             "[nx-gpu] clk-post: gem=%d gsm=%d cx=%d pll0=%d(%08x) hrcg=%d grcg=%d(%08x/%08x) "
+             "ahb=%d smmu=%d haon=%d hcx=%d mnoc=%d gmu=%d(%08x)\n",
+             gemnocOk, gccSmmuOk, cxGdscOk, pll0Ok, pll0Mode, hubRcgOk, gmuRcgOk,
+             gpucc.r32(NX819J_GPUCC_GMU_CMD_RCGR), gpucc.r32(NX819J_GPUCC_GMU_CFG_RCGR),
+             ahbOk, gpuSmmuOk, hubAonOk, hubCxOk, memnocOk, cxGmuOk,
+             gpucc.r32(NX819J_GPUCC_CX_GMU_CLK));
     gpuLog(buf);
 
-    // 4. GPU SMMU v500 read-only inventory (only when CX GDSC + SMMU vote clocks are ON)
-    if (cxGdscOk && gpuSmmuOk) {
-        GpuWin smmu;
-        if (smmu.open(NX819J_GPU_PA_SMMU, NX819J_GPU_SZ_SMMU)) {
-            uint32_t scr0 = smmu.r32(0x000);
-            uint32_t idr0 = smmu.r32(0x020);
-            uint32_t idr1 = smmu.r32(0x024);
-            uint32_t idr2 = smmu.r32(0x028);
-            uint32_t numSmrg = idr0 & 0xffu;
-            uint32_t numCb = idr1 & 0xffu;
-            uint32_t validSmrMask = 0;
-            for (uint32_t i = 0; i < numSmrg && i < 16u; ++i) {
-                if (smmu.r32(0x800u + 4u * i) & 0x80000000u) {
-                    validSmrMask |= (1u << i);
-                }
-            }
-            snprintf(buf, sizeof(buf),
-                     "[nx-gpu] smmu-v500: scr0=%08x idr0=%08x idr1=%08x idr2=%08x smrg=%u cb=%u active_smr=%04x\n",
-                     scr0, idr0, idr1, idr2, numSmrg, numCb, validSmrMask);
-            gpuLog(buf);
+    // 4. GPU SMMU v500 read-only inventory
+    GpuWin smmu;
+    uint32_t smmuIdr1 = 0;
+    bool smmuReady = false;
+    if (cxGdscOk && gpuSmmuOk && smmu.open(NX819J_GPU_PA_SMMU, NX819J_GPU_SZ_SMMU)) {
+        uint32_t scr0 = smmu.r32(0x000);
+        uint32_t idr0 = smmu.r32(0x020);
+        smmuIdr1 = smmu.r32(0x024);
+        uint32_t idr2 = smmu.r32(0x028);
+        uint32_t numSmrg = idr0 & 0xffu;
+        uint32_t numCb = smmuIdr1 & 0xffu;
+        uint32_t validSmrMask = 0;
+        for (uint32_t i = 0; i < numSmrg && i < 16u; ++i) {
+            if (smmu.r32(0x800u + 4u * i) & 0x80000000u) validSmrMask |= (1u << i);
         }
+        smmuReady = true;
+        snprintf(buf, sizeof(buf),
+                 "[nx-gpu] smmu-v500: scr0=%08x idr0=%08x idr1=%08x idr2=%08x smrg=%u cb=%u active_smr=%04x\n",
+                 scr0, idr0, smmuIdr1, idr2, numSmrg, numCb, validSmrMask);
+        gpuLog(buf);
     }
 
-    // 5. GMU + RSCC + CX_MISC live register readback (only when CX + AHB + GMU clocks are ON)
-    if (cxGdscOk && ahbOk && cxGmuOk) {
-        GpuWin gmu, rscc, cxMisc;
-        if (gmu.open(NX819J_GPU_PA_GMU, NX819J_GPU_SZ_GMU) &&
-            rscc.open(NX819J_GPU_PA_RSCC, NX819J_GPU_SZ_RSCC) &&
-            cxMisc.open(NX819J_GPU_PA_CX_MISC, NX819J_GPU_SZ_CX_MISC)) {
-            uint32_t sysrst = gmu.r32(NX819J_GMU_CM3_SYSRESET);
-            uint32_t fwRes = gmu.r32(NX819J_GMU_FW_INIT_RESULT);
-            uint32_t hfiSt = gmu.r32(NX819J_GMU_HFI_CTRL_STATUS);
-            uint32_t gfxSt = gmu.r32(NX819J_GMU_GFX_PWR_CLK_STS);
-            uint32_t rpmhSt = gmu.r32(NX819J_GMU_RPMH_PWR_STATE);
-            uint32_t aoIrq = gmu.r32(NX819J_GMU_AO_HOST_INTR_STS);
-            uint32_t rsccBusy = rscc.r32(NX819J_RSCC_SEQ_BUSY_DRV0);
-            uint32_t gxGdsc = gxclk.base ? gxclk.r32(NX819J_GXCLKCTL_GX_GDSCR) : 0u;
-            snprintf(buf, sizeof(buf),
-                     "[nx-gpu] gmu-pre: sysrst=%08x fw_res=%08x hfi=%08x gfx_pwr=%08x rpmh=%08x ao_irq=%08x rscc=%08x gx_gdsc=%08x\n",
-                     sysrst, fwRes, hfiSt, gfxSt, rpmhSt, aoIrq, rsccBusy, gxGdsc);
-            gpuLog(buf);
-        }
+    // 5. GMU + RSCC + CX_MISC live register readback
+    GpuWin gmu, rscc, cxMisc, kgsl;
+    bool gmuMapped = false;
+    if (cxGdscOk && ahbOk && cxGmuOk &&
+        gmu.open(NX819J_GPU_PA_GMU, NX819J_GPU_SZ_GMU) &&
+        rscc.open(NX819J_GPU_PA_RSCC, NX819J_GPU_SZ_RSCC) &&
+        cxMisc.open(NX819J_GPU_PA_CX_MISC, NX819J_GPU_SZ_CX_MISC) &&
+        kgsl.open(NX819J_GPU_PA_KGSL, NX819J_GPU_SZ_KGSL)) {
+        gmuMapped = true;
+        uint32_t sysrst = gmu.r32(NX819J_GMU_CM3_SYSRESET);
+        uint32_t fwRes = gmu.r32(NX819J_GMU_FW_INIT_RESULT);
+        uint32_t hfiSt = gmu.r32(NX819J_GMU_HFI_CTRL_STATUS);
+        uint32_t gfxSt = gmu.r32(NX819J_GMU_GFX_PWR_CLK_STS);
+        uint32_t rpmhSt = gmu.r32(NX819J_GMU_RPMH_PWR_STATE);
+        uint32_t aoIrq = gmu.r32(NX819J_GMU_AO_HOST_INTR_STS);
+        uint32_t gen11 = gmu.r32(NX819J_GMU_GENERAL_11);
+        uint32_t rscSt0 = rscc.r32(NX819J_RSCC_STATUS0_DRV0);
+        uint32_t rsccBusy = rscc.r32(NX819J_RSCC_SEQ_BUSY_DRV0);
+        uint32_t gxGdsc = gxclk.base ? gxclk.r32(NX819J_GXCLKCTL_GX_GDSCR) : 0u;
+        uint32_t swFuse = cxMisc.r32(NX819J_CX_MISC_SW_FUSE_VAL);
+        snprintf(buf, sizeof(buf),
+                 "[nx-gpu] gmu-pre: sysrst=%08x fw_res=%08x hfi=%08x gfx_pwr=%08x rpmh=%08x "
+                 "ao_irq=%08x gen11=%08x rsc0=%08x rscc=%08x gx_gdsc=%08x fuse=%08x\n",
+                 sysrst, fwRes, hfiSt, gfxSt, rpmhSt, aoIrq, gen11, rscSt0, rsccBusy, gxGdsc, swFuse);
+        gpuLog(buf);
     }
 
-    // 6. Verify GICv3.1 ESPI attach on HFI (4464) & GMU (4465), then mask cleanly until Stage-4A-3 cold-start
+    // 6. Verify GICv3.1 ESPI attach on HFI (4464) & GMU (4465)
     uint32_t rbHfi = 0, rbGmu = 0;
     uint64_t rtHfi = 0, rtGmu = 0;
     IOReturn rcHfi = armcpu_spi_attach(NX819J_GPU_IRQ_HFI, false, gpuHfiIrqStub, nullptr, &rbHfi, &rtHfi);
@@ -304,6 +738,11 @@ void gpuBringupThread(void *arg, wait_result_t) {
              NX819J_GPU_IRQ_HFI, rcHfi, rbHfi, (unsigned long long)rtHfi,
              NX819J_GPU_IRQ_GMU, rcGmu, rbGmu, (unsigned long long)rtGmu);
     gpuLog(buf);
+
+    // 7. Stage-4A-3 (nx-gpu=3): SMMU CB2 + gen81100_gmu.bin TCM/DDR load + CM3 cold start + HFI init!
+    if (level >= 3u && smmuReady && gmuMapped) {
+        runStage4a3GmuColdStart(smmu, smmuIdr1, gmu, rscc, kgsl);
+    }
 
     thread_terminate(current_thread());
 }
