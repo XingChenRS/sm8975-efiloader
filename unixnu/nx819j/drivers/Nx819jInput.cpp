@@ -17,6 +17,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <kern/clock.h>
+#include <kern/task.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
@@ -278,8 +279,145 @@ bool loadGeniSpiFirmware(const MmioWin &wrap, const MmioWin &se) {
 struct SpiCtx {
     MmioWin *wrap;
     MmioWin *se;
+    IOBufferMemoryDescriptor *dmaMd;
     struct geni_spi spi;
 };
+
+void dmaClean(void *, void *addr, size_t len) {
+    uintptr_t p = (uintptr_t)addr & ~63ULL;
+    uintptr_t end = (uintptr_t)addr + len;
+    for (; p < end; p += 64u) __asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+void dmaCleanInval(void *, void *addr, size_t len) {
+    uintptr_t p = (uintptr_t)addr & ~63ULL;
+    uintptr_t end = (uintptr_t)addr + len;
+    for (; p < end; p += 64u) __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+void dmaInval(void *, void *addr, size_t len) {
+    dmaCleanInval(nullptr, addr, len);
+}
+
+// Configure SM8975 apps_smmu@0x02e00000 VA64 bypass for geniqup@1ac0000 (SID = 291 / 0x0123)
+// and allocate 8 KiB physically contiguous TX/RX DMA pages (matching PaganiInput.cpp:126-156).
+bool setupTouchDma(SpiCtx *sc) {
+    char buf[256];
+    constexpr size_t kPage = 4096u;
+    constexpr uint16_t kQup4Sid = 0x0123u; // 291 from vendor_boot_a.img DTB[0] geniqup@1ac0000 iommus
+
+    IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task,
+        (IOOptionBits)(kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryMapperNone),
+        2u * kPage, kPage);
+    if (!md) {
+        logBoth("[nx-touch] dma alloc FAILED\n");
+        return false;
+    }
+    IOByteCount contig = 0;
+    const uint64_t pa = md->getPhysicalSegment(0, &contig, kIOMemoryMapperNone);
+    uint8_t *va = static_cast<uint8_t *>(md->getBytesNoCopy());
+    if (!va || !pa || (pa & (kPage - 1u)) || contig < 2u * kPage) {
+        md->release();
+        logBoth("[nx-touch] dma phys seg FAILED\n");
+        return false;
+    }
+    memset(va, 0, 2u * kPage);
+    dmaCleanInval(nullptr, va, 2u * kPage);
+
+    MmioWin smmu;
+    if (!smmu.open(0x02e00000ULL, 0x00100000ULL)) {
+        md->release();
+        logBoth("[nx-touch] apps_smmu map FAILED\n");
+        return false;
+    }
+    const uint32_t idr0 = smmu.r32(0x20u);
+    const uint32_t idr1 = smmu.r32(0x24u);
+    uint32_t smrgCnt = idr0 & 0xffu;
+    if (smrgCnt > 128u) smrgCnt = 128u;
+    const uint32_t banks = idr1 & 0xffu;
+    const uint32_t pages = 1u << (((idr1 >> 28) & 7u) + 1u);
+
+    int32_t existSlot = -1;
+    uint32_t existBank = 0;
+    int32_t freeSlot = -1;
+    uint8_t bankUsed[128] = {};
+    for (uint32_t i = 0; i < smrgCnt; ++i) {
+        const uint32_t smr = smmu.r32(0x800u + 4u * i);
+        if (!(smr & 0x80000000u)) {
+            if (freeSlot < 0) freeSlot = (int32_t)i;
+            continue;
+        }
+        const uint32_t s2cr = smmu.r32(0xc00u + 4u * i);
+        const uint32_t b = s2cr & 0xffu;
+        if (((s2cr >> 16) & 3u) == 0u && b < 128u) bankUsed[b] = 1;
+        const uint32_t mask = (smr >> 16) & 0x7fffu;
+        if (((smr ^ kQup4Sid) & 0xffffu & ~mask) == 0u) {
+            existSlot = (int32_t)i;
+            existBank = b;
+        }
+    }
+
+    bool ok = false;
+    uint32_t chosenSlot = 0, chosenBank = 0;
+    if (existSlot >= 0) {
+        chosenSlot = (uint32_t)existSlot;
+        chosenBank = existBank;
+        const uint32_t sctlr = smmu.r32((pages + chosenBank) * 0x1000u);
+        ok = ((sctlr & 1u) == 0u);
+        snprintf(buf, sizeof(buf),
+                 "[nx-touch] dma smmu reuse: sid=0x%x slot=%u bank=%u sctlr=%08x pa=%llx ok=%d\n",
+                 kQup4Sid, chosenSlot, chosenBank, sctlr, (unsigned long long)pa, ok);
+        logBoth(buf);
+    } else if (freeSlot >= 0) {
+        chosenSlot = (uint32_t)freeSlot;
+        for (int32_t b = (int32_t)banks - 1; b >= 3; --b) {
+            if (bankUsed[b]) continue;
+            const uint32_t cbOff = (pages + (uint32_t)b) * 0x1000u;
+            if (smmu.r32(cbOff) & 1u) continue;
+            // Program VA64 Stage-1 bypass on bank b and verify readback (Gunyah EL2 safe probe)
+            smmu.w32(0x1800u + 4u * (uint32_t)b, 1u);
+            smmu.w32(0x1000u + 4u * (uint32_t)b, 0x00010000u);
+            smmu.w32(cbOff, 0u);
+            if ((smmu.r32(0x1800u + 4u * (uint32_t)b) & 1u) != 1u ||
+                smmu.r32(0x1000u + 4u * (uint32_t)b) != 0x00010000u) {
+                continue;
+            }
+            smmu.w32(0xc00u + 4u * chosenSlot, (uint32_t)b);
+            smmu.w32(0x800u + 4u * chosenSlot, 0x80000000u | kQup4Sid);
+            if (smmu.r32(0x800u + 4u * chosenSlot) == (0x80000000u | kQup4Sid)) {
+                chosenBank = (uint32_t)b;
+                ok = true;
+                break;
+            }
+        }
+        snprintf(buf, sizeof(buf),
+                 "[nx-touch] dma smmu prog: sid=0x%x slot=%u bank=%u smr=%08x s2cr=%08x pa=%llx ok=%d\n",
+                 kQup4Sid, chosenSlot, chosenBank,
+                 smmu.r32(0x800u + 4u * chosenSlot), smmu.r32(0xc00u + 4u * chosenSlot),
+                 (unsigned long long)pa, ok);
+        logBoth(buf);
+    }
+
+    if (!ok) {
+        md->release();
+        return false;
+    }
+
+    // Sync SMMU TLBs
+    smmu.w32(0x68u, 0xffffffffu); // TLBIALLNSNH
+    smmu.w32(0x70u, 0xffffffffu); // sTLBGSYNC
+    for (unsigned p = 0; p < 10000u; ++p) {
+        if ((smmu.r32(0x74u) & 1u) == 0u) break;
+        IODelay(1);
+    }
+
+    sc->dmaMd = md;
+    sc->spi.use_dma = 1;
+    sc->spi.poll_only = 2; // Keep SE_IRQ_EN active so SE_DMA_TX/RX_IRQ_STAT updates for polling
+    sc->spi.dma = {nullptr, dmaClean, dmaCleanInval, dmaInval, va, va + kPage, pa, pa + kPage, kPage};
+    return true;
+}
 
 uint32_t geniSeRd(void *ctx, uint32_t reg) { return static_cast<MmioWin *>(ctx)->r32(reg); }
 void geniSeWr(void *ctx, uint32_t reg, uint32_t val) { static_cast<MmioWin *>(ctx)->w32(reg, val); }
@@ -425,6 +563,7 @@ void inputWorker(void *, wait_result_t) {
 
             spiCtx.wrap = &qupWrap;
             spiCtx.se = &spiSe;
+            spiCtx.dmaMd = nullptr;
             memset(&spiCtx.spi, 0, sizeof(spiCtx.spi));
             spiCtx.spi.se = {&spiSe, geniSeRd, geniSeWr, geniDelayUs};
             spiCtx.spi.wrapper = {&qupWrap, geniSeRd, geniSeWr, geniDelayUs};
@@ -432,14 +571,21 @@ void inputWorker(void *, wait_result_t) {
             spiCtx.spi.allow_fifo_disabled = 1;
             spiCtx.spi.poll_limit = 200000u;
 
+            // Read SE info first: SM8975 spi19 has ifdis=1 (FIFO_IF_DISABLE=1) so switch to SE DMA before geni_spi_init!
+            int rinfo = geni_spi_read_info(&spiCtx.spi);
+            bool dmaOk = false;
+            if (rinfo == 0 && spiCtx.spi.info.fifo_disabled) {
+                dmaOk = setupTouchDma(&spiCtx);
+            }
+
             int irc = geni_spi_init(&spiCtx.spi);
             int src = (irc == 0) ? geni_spi_setup(&spiCtx.spi, 0u, 0u) : irc;
             int crc = (src == 0) ? geni_spi_set_clock(&spiCtx.spi, 1000000u, 19200000u, 0u) : src;
 
             char buf[256];
             snprintf(buf, sizeof(buf),
-                     "[nx-touch] geni_spi: init=%d setup=%d clk=%d fw=%08x ifdis=%x st=%08x fifo=%u/%ub irq158=%u->%u\n",
-                     irc, src, crc, spiCtx.spi.info.fw_revision, spiCtx.spi.info.if_disable,
+                     "[nx-touch] geni_spi: init=%d setup=%d clk=%d dma=%d fw=%08x ifdis=%x st=%08x fifo=%u/%ub irq158=%u->%u\n",
+                     irc, src, crc, dmaOk ? 1 : 0, spiCtx.spi.info.fw_revision, spiCtx.spi.info.if_disable,
                      spiCtx.spi.info.geni_status, spiCtx.spi.info.tx_fifo_depth,
                      spiCtx.spi.info.fifo_width_bits, irqPre, irqPost);
             logBoth(buf);

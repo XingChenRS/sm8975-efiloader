@@ -151,16 +151,17 @@ bool updateRcg(const GpuWin &gpucc, uint64_t cmdReg, uint64_t cfgReg, uint32_t c
     return ok;
 }
 
-// Vote SM8975 MX + CX ARC rails via apps_rsc DRV-2 before enabling GPUCC/GMU clocks (788 MHz needs vlvl >= 64 / 0x40).
-int voteGpuCxMxArc(uint32_t *outMxAddr, uint32_t *outCxAddr, uint32_t *outHlvl) {
-    uint32_t mxAddr = 0, cxAddr = 0, mxLen = 0, cxLen = 0;
-    uint8_t mxAux[32] = {}, cxAux[32] = {};
-    if (nx819j_cmddb_find("mx.lvl", &mxAddr, nullptr, mxAux, sizeof(mxAux), &mxLen) != 0 ||
+// Vote ALL THREE SM8975 gpucc@3d90000 supplies (vdd_gmxc, vdd_mx, vdd_cx) via apps_rsc DRV-2:
+// verified from vendor_boot_a.img DTB[0] (/soc/clock-controller@3d90000).
+int voteGpuCxMxArc(uint32_t *outHlvl) {
+    uint32_t gmxcAddr = 0, mxAddr = 0, cxAddr = 0;
+    uint32_t gmxcLen = 0, mxLen = 0, cxLen = 0;
+    uint8_t gmxcAux[32] = {}, mxAux[32] = {}, cxAux[32] = {};
+    if (nx819j_cmddb_find("gmxc.lvl", &gmxcAddr, nullptr, gmxcAux, sizeof(gmxcAux), &gmxcLen) != 0 ||
+        nx819j_cmddb_find("mx.lvl", &mxAddr, nullptr, mxAux, sizeof(mxAux), &mxLen) != 0 ||
         nx819j_cmddb_find("cx.lvl", &cxAddr, nullptr, cxAux, sizeof(cxAux), &cxLen) != 0) {
         return -19;
     }
-    if (outMxAddr) *outMxAddr = mxAddr;
-    if (outCxAddr) *outCxAddr = cxAddr;
     auto findHlvl = [](const uint8_t *aux, uint32_t len, uint16_t minVlvl) -> uint32_t {
         uint32_t last = 1u;
         for (uint32_t i = 0; i + 1u < len && i < 32u; i += 2u) {
@@ -171,15 +172,17 @@ int voteGpuCxMxArc(uint32_t *outMxAddr, uint32_t *outCxAddr, uint32_t *outHlvl) 
         }
         return last;
     };
-    const uint32_t mxHlvl = findHlvl(mxAux, mxLen, 0x80u); // SVS_L1 (128) >= 64
+    const uint32_t gmxcHlvl = findHlvl(gmxcAux, gmxcLen, 0x80u);
+    const uint32_t mxHlvl = findHlvl(mxAux, mxLen, 0x80u);
     const uint32_t cxHlvl = findHlvl(cxAux, cxLen, 0x80u);
-    if (outHlvl) *outHlvl = (mxHlvl << 8) | cxHlvl;
-    const Nx819jRpmhCmd cmds[2] = {
-        {mxAddr, mxHlvl}, // MX leads CX when raising
-        {cxAddr, cxHlvl},
+    if (outHlvl) *outHlvl = (gmxcHlvl << 16) | (mxHlvl << 8) | cxHlvl;
+    const Nx819jRpmhCmd cmds[3] = {
+        {gmxcAddr, gmxcHlvl}, // GMXC (powers gpu_cc_mxg_gdsc & gmu_mx)
+        {mxAddr, mxHlvl},     // MX leads CX when raising
+        {cxAddr, cxHlvl},     // CX (powers gpu_cc_cx_gdsc & gmu_cx)
     };
     Nx819jRpmhResult res = {};
-    return nx819j_rpmh_send_active(cmds, 2u, 0x3u, &res);
+    return nx819j_rpmh_send_active(cmds, 3u, 0x7u, &res);
 }
 
 // Configure & lock GPU_CC_PLL0 (CLK_ALPHA_PLL_TYPE_TAYCAN_EHA_T == TAYCAN_ELU, 788.0 MHz).
@@ -690,13 +693,16 @@ void gpuBringupThread(void *arg, wait_result_t) {
         return;
     }
 
-    // 3. Stage-4A-2b: Vote MX/CX ARC via RPMh + deassert BCRs + CX/MXG GDSC + PLL0 (788 MHz) + RCGs + CBCRs
-    uint32_t mxAddr = 0, cxAddr = 0, arcHlvl = 0;
-    const int arcRc = voteGpuCxMxArc(&mxAddr, &cxAddr, &arcHlvl);
+    // 3. Stage-4A-2b: Vote GMXC+MX+CX ARC via RPMh + deassert BCRs + CX/MXG GDSC + PLL0 (788 MHz) + RCGs + CBCRs
+    uint32_t arcHlvl = 0;
+    const int arcRc = voteGpuCxMxArc(&arcHlvl);
 
-    // Deassert CX, GMU, MXG block resets if any are asserted
+    // Deassert all non-GX GPUCC block resets (XO, CX, GMU, CB, FAST_HUB, MXG)
+    gpucc.clrBits(0x9000u, 1u); // GPU_CC_XO_BCR
     gpucc.clrBits(NX819J_GPUCC_CX_BCR, 1u);
     gpucc.clrBits(NX819J_GPUCC_GMU_BCR, 1u);
+    gpucc.clrBits(0x93a0u, 1u); // GPU_CC_CB_BCR
+    gpucc.clrBits(0x93e4u, 1u); // GPU_CC_FAST_HUB_BCR
     gpucc.clrBits(NX819J_GPUCC_MXG_BCR, 1u);
     IODelay(5);
 
@@ -730,20 +736,24 @@ void gpuBringupThread(void *arg, wait_result_t) {
     bool hubAonOk = enableBranchVoted(gpucc, NX819J_GPUCC_HUB_AON_CLK);
     bool hubCxOk = enableBranchVoted(gpucc, NX819J_GPUCC_HUB_CX_INT_CLK);
     bool memnocOk = enableBranchVoted(gpucc, NX819J_GPUCC_MEMNOC_GFX_CLK);
-    // Clear HW_CTL (bit 1) before enabling CX_GMU so we can verify CLK_OFF clears cleanly
+    // Clear HW_CTL (bit 1) before enabling CX_GMU; also verify if forcing GMU_RCG ROOT_EN unlocks it
     gpucc.clrBits(NX819J_GPUCC_CX_GMU_CLK, 1u << 1);
     bool cxGmuOk = enableBranchVoted(gpucc, NX819J_GPUCC_CX_GMU_CLK);
+    if (!cxGmuOk) {
+        gpucc.setBits(NX819J_GPUCC_GMU_CMD_RCGR, 1u << 1);
+        cxGmuOk = enableBranchVoted(gpucc, NX819J_GPUCC_CX_GMU_CLK);
+    }
 
     snprintf(buf, sizeof(buf),
-             "[nx-gpu] clk-post: arc=%d(%04x) cx=%d(%08x/%08x) mxg=%d(%08x) pll0=%d(%08x) "
-             "hrcg=%d grcg=%d(%08x/%08x) ahb=%d mahb=%d smmu=%d hcx=%d mnoc=%d gmu=%d(%08x)\n",
-             arcRc, arcHlvl, cxGdscOk, gpucc.r32(NX819J_GPUCC_CX_GDSCR), gpucc.r32(NX819J_GPUCC_CX_GDS_HW_CTRL),
-             mxgGdscOk, gpucc.r32(NX819J_GPUCC_MXG_GDSCR), pll0Ok, pll0Mode, hubRcgOk, gmuRcgOk,
-             gpucc.r32(NX819J_GPUCC_GMU_CMD_RCGR), gpucc.r32(NX819J_GPUCC_GMU_CFG_RCGR),
-             ahbOk, mxgAhbOk, gpuSmmuOk, hubCxOk, memnocOk, cxGmuOk,
-             gpucc.r32(NX819J_GPUCC_CX_GMU_CLK));
+             "[nx-gpu] clk-post: arc=%d(%06x) cx=%d(%08x) mxg=%d(%08x/%08x) pll0=%d(%08x/%08x) "
+             "grcg=%d(%08x/%08x) ahb=%d mahb=%d smmu=%d gmu=%d(%08x)\n",
+             arcRc, arcHlvl, cxGdscOk, gpucc.r32(NX819J_GPUCC_CX_GDSCR),
+             mxgGdscOk, gpucc.r32(NX819J_GPUCC_MXG_GDSCR), gpucc.r32(NX819J_GPUCC_MXG_GDSCR + 4u),
+             pll0Ok, pll0Mode, gpucc.r32(NX819J_GPUCC_PLL0_USER_CTL),
+             gmuRcgOk, gpucc.r32(NX819J_GPUCC_GMU_CMD_RCGR), gpucc.r32(NX819J_GPUCC_GMU_CFG_RCGR),
+             ahbOk, mxgAhbOk, gpuSmmuOk, cxGmuOk, gpucc.r32(NX819J_GPUCC_CX_GMU_CLK));
     gpuLog(buf);
-    (void)gemnocOk; (void)gccSmmuOk; (void)hubAonOk;
+    (void)gemnocOk; (void)gccSmmuOk; (void)hubAonOk; (void)hubRcgOk; (void)hubCxOk; (void)memnocOk;
 
     // 4. GPU SMMU v500 read-only inventory
     GpuWin smmu;
