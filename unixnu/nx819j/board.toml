@@ -60,7 +60,7 @@ size_mib = 256
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 loader = "payload"
 title = "UniXNU iOS 27 (SM8975 NX819J)"
-dram_size = "0x100000000"
+dram_size = "0x180000000"
 panic_screen = false
 timeout = 5
 kernel_args = [
@@ -108,7 +108,7 @@ kernel_args = [
 [payload.adt]
 chip_id = "8975"
 unique_chip_id = "required"
-owned_memory_size = "0x80000000"
+owned_memory_size = "0x180000000"
 packed_data_ramdisk = true
 persistent_data = true
 
