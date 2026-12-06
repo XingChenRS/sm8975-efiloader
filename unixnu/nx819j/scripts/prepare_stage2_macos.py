@@ -344,6 +344,19 @@ static bool hostBringUp (const char **why)
     print(f"[stage2] Patched ShengUfs for SM8975 -> {ufs_dir}")
 
 
+def patch_gop_framebuffer_dir(gop_dir: Path) -> None:
+    """Allow NativeLegacyDisplay to publish primary GOP display even when NX819J early text console left v_display=0."""
+    nld = gop_dir / "NativeLegacyDisplay.cpp"
+    if not nld.is_file():
+        return
+    txt = nld.read_text()
+    old = "primary=video.v_display==1;"
+    new = "primary=(video.v_display==1 || video.v_display==0);"
+    if old in txt:
+        nld.write_text(txt.replace(old, new, 1))
+        print(f"[stage2] Patched GopFramebuffer primary display check -> {nld}")
+
+
 def patch_fileset_layout(layout_py: Path) -> None:
     """Allow __DATA_CONST to borrow free 16K pages from __PRELINK_TEXT tail,
     map 8-byte __LASTDATA_CONST to exact 4K pages, and allow __DATA to borrow
@@ -596,6 +609,13 @@ def main() -> int:
     patch_sheng_ufs_dir(ufs_dst)
     for td in ufs_targets:
         patch_sheng_ufs_dir(td)
+
+    for gop_dir in (
+        out_root / "tree/drivers/GopFramebuffer",
+        unixnu_root / "drivers/GopFramebuffer",
+        *sorted((unixnu_root / "out/feeds").glob("GopFramebuffer-*")),
+    ):
+        patch_gop_framebuffer_dir(gop_dir)
 
     for flp in (
         unixnu_root / "kits/XnuPrelink/fileset_layout.py",
