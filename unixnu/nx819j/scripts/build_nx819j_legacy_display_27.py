@@ -94,7 +94,7 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     device_dir = Path(os.environ.get("UNIXNU_DEVICE") or (ROOT / "kits/sheng").resolve().parent)
-    unixnu_checkout = ROOT.parents[3]  # UniXNU/out/nx819j/<os>/<cfg>/tree -> UniXNU
+    unixnu_checkout = next((p for p in ROOT.parents if (p / "out/ipsw/24A446").is_dir()), ROOT.parents[4])
 
     orig_cls_path = device_dir / "profiles/os/ios-27.0.1-24A446/abi/original-classes.json"
     ipad_tmpl_path = Path(__file__).resolve().with_name("legacy-display-24A446-ipad.json")
