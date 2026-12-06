@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -62,6 +63,16 @@ def discriminator(name: str) -> int:
         b |= c << (8 * i)
     v[3] ^= b; rounds(2); v[0] ^= b; v[2] ^= 0xFF; rounds(4)
     return (v[0] ^ v[1] ^ v[2] ^ v[3]) % 0xFFFF + 1
+
+
+def solve_discriminator_name(base_name: str, suffix: str, target_div: int) -> str:
+    """Find a deterministic C++ identifier `<base_name>_<n>` matching the 16-bit arm64e PAC diversity."""
+    for n in range(1, 2_000_000):
+        cand = f"{base_name}_{n}"
+        mangled = f"_ZN25IOMobileFramebufferLegacy{len(cand)}{cand}{suffix}"
+        if discriminator(mangled) == target_div:
+            return cand
+    raise SystemExit(f"[nx819j-legacy-display] ERROR: Could not solve PAC discriminator {target_div:#x} for {base_name}")
 
 
 def macho_sections(raw: bytes) -> dict:
@@ -128,14 +139,23 @@ def main() -> int:
 
     # Extract all 379 (target_va, diversity) entries from iPhone17,2 vtable (+16 past offset/typeinfo)
     slots: list[tuple[int, int]] = []
+    div_diffs: list[tuple[int, int, int]] = []
     for i in range(slot_count):
         site = vt_sym_va + 16 + 8 * i
         fix = phn_fix.get(site)
         require(fix is not None, f"Missing chained fixup at IOMobileFramebufferLegacy vtable slot {i} ({site:#x})")
         target_va, auth, _key, div, _addr_div = fix
-        require(auth and div == int(ipad_abi["slots"][i][1], 16),
-                f"Slot {i} diversity mismatch: iPhone={div:#x} vs iPad={ipad_abi['slots'][i][1]}")
+        ipad_div = int(ipad_abi["slots"][i][1], 16)
+        require(auth, f"Slot {i} missing arm64e PAC authentication bit")
+        if i < base_slots:
+            require(div == ipad_div, f"Inherited IOService slot {i} diversity mismatch: iPhone={div:#x} vs iPad={ipad_div:#x}")
+        elif div != ipad_div:
+            div_diffs.append((i, div, ipad_div))
         slots.append((target_va, div))
+    if div_diffs:
+        print(f"[nx819j-legacy-display] Re-solving {len(div_diffs)} iPhone17,2-specific vtable PAC diversities vs iPad17,3: "
+              + ", ".join(f"slot {i} ({d:#x} != {pd:#x})" for i, d, pd in div_diffs[:16])
+              + (" ..." if len(div_diffs) > 16 else ""), flush=True)
 
     # Pair _native_legacy_surface_create and _native_legacy_surface_allocate inside com.apple.iokit.IOSurface!
     iosurf_pad = Image(pad_raw, pad_cache.entries["com.apple.iokit.IOSurface"][1])
@@ -209,10 +229,18 @@ def main() -> int:
     pure = {i for i, (t, _) in enumerate(slots) if t == pure_target}
 
     renames = []
+    used_names: set[str] = set()
     for base_name, (m_name, suffix) in ipad_abi["names"].items():
-        mangled = f"_ZN25IOMobileFramebufferLegacy{len(m_name)}{m_name}{suffix}"
         slot = ipad_abi["methods"].get(base_name) or int(base_name[len("opaque") :])
-        require(discriminator(mangled) == slots[slot][1], f"Discriminator mismatch at slot {slot}")
+        want_div = slots[slot][1]
+        mangled = f"_ZN25IOMobileFramebufferLegacy{len(m_name)}{m_name}{suffix}"
+        if discriminator(mangled) != want_div or m_name in used_names:
+            m_name = solve_discriminator_name(base_name, suffix, want_div)
+            while m_name in used_names:
+                m_name = solve_discriminator_name(m_name, suffix, want_div)
+        used_names.add(m_name)
+        mangled = f"_ZN25IOMobileFramebufferLegacy{len(m_name)}{m_name}{suffix}"
+        require(discriminator(mangled) == want_div, f"Discriminator mismatch at slot {slot}")
         renames.append(f"#define {base_name} {m_name}\n")
 
     leaves = " ".join(f"LEAF({i})" for i in ipad_abi["leaves"])
