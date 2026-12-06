@@ -163,8 +163,8 @@ def main() -> int:
     fam_seg = next(s for s in iomgf_phn.segments if s["name"] == "__TEXT_EXEC")
     family_range = range(fam_seg["va"], fam_seg["va"] + fam_seg["size"])
 
-    # Collection slide from ios-27.0.1-24A446/profile.toml (-0x1000000)
-    slide = -0x1000000
+    # Segmented emit_prelink rebase_collection uses native.base - cache.base == 0x0 for iPhone17,2!
+    slide = 0
     mask64 = (1 << 64) - 1
     slid = lambda va: (va + slide) & mask64
 

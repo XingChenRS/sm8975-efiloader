@@ -217,6 +217,9 @@ def main() -> int:
     from unixnu.config import Context
     ctx = Context(parsed)
     source = u_ipsw.Ipsw(ctx)
+    sys.path.insert(0, str(scripts_dst))
+    import port_24a446_iphone17
+    port_24a446_iphone17.ensure_ipad_kc(unixnu_root, unixnu_root / "out/ipsw/24A446-ipad17/kernelcache.decompressed")
 
     # 3. RSA-3072 Owner Keypair + VerifiedRoot policies + .vroot block hash tables!
     priv_key = stage2_cache / "owner-vroot-rsa3072.pem"
