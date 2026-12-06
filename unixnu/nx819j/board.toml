@@ -137,3 +137,10 @@ patch_series = [
 chip_id = "8975"
 unique_chip_id = "required"
 owned_memory_size = "0x80000000"
+
+# Planned LUN0 64 GiB iOS partition (tools/plan_lun0_ios_gpt.py -> Slot 12 `ios_userdata`):
+# Uncomment [userdata] below in Stage 2 once Polling UFS / SourceStorage is enabled:
+# [userdata]
+# first_lba = 44247808
+# last_lba  = 61025023
+# lba_bytes = 4096

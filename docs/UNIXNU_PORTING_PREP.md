@@ -1,5 +1,7 @@
 # SM8975 (`NX819J`) UniXNU (Format-2) 静态预研与复用蓝图 (`UNIXNU_PORTING_PREP.md`)
 
+> **最新实机进度与故障台账**：本文档为前期架构对照蓝图，当前 `ios-27.0.1-24A446` (`arm64e`) 实机进度（已进 XNU Kext 初始化后期）与补丁细节请查阅 **[docs/BRINGUP_STATUS.md](BRINGUP_STATUS.md)**。
+>
 > **核心策略：绝不重复造轮子**。充分复用 [UniXNU/UniXNU](https://github.com/UniXNU/UniXNU) Format-2 现有组件，吸收同代高通 Oryon 社区移植（小米 17 SM8850 [UniXNU-pudding](https://github.com/daisukiKaffuChino/UniXNU-pudding) 与一加 13 SM8750 [UniXNU-dodge](https://github.com/Biaogo/UniXNU-dodge)）的实测经验，并直接发挥本仓库 `BootMenu.efi` + 原厂 SM8975 UEFI 的独特红利。
 
 ---

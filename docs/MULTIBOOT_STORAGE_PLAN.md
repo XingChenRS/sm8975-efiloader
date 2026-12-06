@@ -80,9 +80,33 @@
 
 ---
 
-## 4. 二期大容量扩容思路（待一期 Linux/UniXNU 点亮后再考虑）
+## 4. 二期大容量方案（已实现工具化）：LUN0 切分 64 GiB `ios_userdata`
 
-当需要给完整桌面 Arch Linux ARM（含 Mesa/Wayland/Steam/FEX）、完整 iOS `SystemOS`（~6–12 GiB）或 Windows ARM64（~16–32 GiB）提供大容量空间时，按侵入性从低到高排序：
-1. **外接 USB-C 高速 U 盘 / NVMe 硬盘盒（零侵入）**：原厂 UEFI 已自带 `XhciDxe` + `UsbMassStorageDxe`，且 `Volumes & EFI Browser` 支持热插拔扫描外置 USB 盘（`[REF] Rescan`），主线 Linux DWC3 Host 同样原生支持 USB3 根文件系统，完全不碰机身内部存储。
-2. **Linux/UniXNU 镜像文件放进 `userdata`（低侵入，不改 LUN0 分区表）**：利用 Android `userdata` 现有 205 GB 空闲空间存放 `rootfs.img`（由 initramfs 挂载或 loop 挂载，需注意 FBE 加密目录排除或放未加密目录）。
-3. **LUN0 尾部无损收缩 `userdata`（需评估 FBE/fsck 风险并提前备份）**：LUN0 还有 20 个空闲 GPT 槽位，可分出 32–64 GiB 独立分区供桌面 Linux / iOS / WoA 使用（仅在做好完整备份后实施）。
+针对完整 iOS 27 (`iPhone17,2_27.0.1_24A446`, `OS` + `Cryptex1,SystemOS` + 持久 `Data` 需 12–64 GiB 连续空间，采用 UniXNU `SHNGROOT` 单分区窗口布局)，本仓库已提供 `tools/plan_lun0_ios_gpt.py`：
+
+### 4.1 实机 LUN0 (`sda`) 几何与切分方案（4 KiB 物理扇区，CRC32 `0x52081d2f`）
+
+| GPT 槽位 | 分区名 | LBA 范围 (4K) | 容量 | 说明 |
+| :---: | :--- | :---: | :---: | :--- |
+| `0..10` | `ssd` / `persist` / `frp` / `super` / `vbmeta_system_*` / `metadata` / `rawdump` | `7 .. 5466143` | 20.85 GiB | **100% 字节级原样保留**（零改动） |
+| **`11`** | **`userdata`** | `5466144 .. 44247807` | **147.94 GiB** | 保留原厂 `TypeGUID` / `UniqueGUID` / `StartLBA`，仅前移结束扇区供 Android 17 使用 |
+| **`12`** | **`ios_userdata`** | `44247808 .. 61025023` | **64.00 GiB** | 精确 `16,777,216` 扇区，首尾严格 1 MiB 对齐，直接对接 UniXNU `[userdata]` |
+| `13..31` | *(空闲预留)* | — | — | 仍保留 19 个空闲 GPT 槽位可扩展桌面 Linux 分区 |
+
+### 4.2 实机加密注意事项与标准刷写/还原步骤
+
+> [!IMPORTANT]
+> **切勿在不格式化的前提下原地硬缩现存 `userdata`！**
+> 经实机 Android 17 日志 (`sm8975_diag/ramoops.txt`) 核实，原厂 `/dev/block/sda12` (`dm-60`) 采用 **`F2FS` + 高通 UFS ICE 硬件内联元数据加密 (`dm-default-key` / `wrapped_keys=1`)**。修改 `userdata` 结束扇区后，必须擦除 `metadata` 并在原厂 Recovery 执行一次 **Format Data**（或 `fastboot -w`），让 Android 17 按 `147.94 GiB` 自动重建全新的 `F2FS + ICE` 加密文件系统（Android 17 的系统功能、TEE、指纹、基带 100% 不受影响）。
+
+1. **生成并校验 LUN0 分区表与 XML**：
+   ```powershell
+   python tools/plan_lun0_ios_gpt.py
+   ```
+   产出：
+   - `dist/lun0-ios64g/rawprogram0_ios64g_gpt_only.xml`（**推荐**：EDL 仅写头 6 扇区 + 尾 6 扇区 `LBA 61025274..61025279`，0.1 秒完成，不重刷 20GB `super.img`）
+   - `dist/lun0-ios64g/rawprogram0_restore_stock_gpt_only.xml`（一键 100% 字节级恢复原厂 `211.94 GiB` 分区表）
+   - `images/rawprogram0_ios64g.xml`（完整线刷包对应的修改副本）
+2. **初始化新大小的 Android `userdata`**：
+   刷入 `rawprogram0_ios64g_gpt_only.xml` 后，在 `Superfastboot` 擦除 `metadata` 并进入原厂 Recovery 执行一次 **Format Data**，即可双系统无损共存。
+3. **其余零侵入备选方案**：若暂不想清 Android 数据，也可通过外接 Type-C 高速 USB3 SSD 运行 Linux / UniXNU。

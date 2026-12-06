@@ -88,11 +88,12 @@ fastboot oem refresh
 在 `efi_esp` 中使用 `GRUB`（`grubaa64.efi`）或 `systemd-boot` 启动（加载外部 DTB）：
 
 ```text
-linux /EFI/LINUX/Image root=PARTLABEL=alt_os rw rootwait clk_ignore_unused pd_ignore_unused efi=novamap console=tty0 console=ttyMSM0,115200n8 earlycon loglevel=7
+linux /EFI/LINUX/Image root=PARTLABEL=alt_os rw rootwait clk_ignore_unused pd_ignore_unused regulator_ignore_unused efi=novamap console=tty0 console=ttyMSM0,115200n8 earlycon loglevel=7
 devicetree /DTBS/hawi-redmagic-nx819j.dtb
 ```
 
-- **为什么推荐先带 `clk_ignore_unused pd_ignore_unused`**：防止内核在 `late_initcall` 阶段关闭 UEFI 初始化好的 Display/DSI 时钟导致 `simple-framebuffer` 黑屏。
+- **实时适配进度与已知问题台账**：详见 [../docs/BRINGUP_STATUS.md](../docs/BRINGUP_STATUS.md) 第 3 节（当前 `7.4.0-rc5` 已跑通 8 核 SMP + `efifb0` + `ramoops` 至 `10.62s`，正在收敛 `pmic-spmi 1-0d` 与 `qcom-rpmh-regulator` 调压问题）。
+- **为什么必须同时带 `clk_ignore_unused pd_ignore_unused regulator_ignore_unused`**：防止内核在 `late_initcall` 阶段关闭 UEFI 初始化好的 Display/DSI 时钟导致 `simple-framebuffer` 黑屏。
 - **为什么带 `efi=novamap`**：部分高通 UEFI Runtime Services 在 `SetVirtualAddressMap` 后易发异常，早期 bring-up 禁用虚拟映射最稳。
 - **零串口排错**：如果屏幕没亮或卡死，长按电源强制重启并按住音量下进 `BootMenu.efi`，直接进 `[DBG] Hardware & Ramoops Diag` → `Ramoops Crash Log (0xD7D00000)` 屏显查看，或进 `Superfastboot` 执行：
   ```powershell
