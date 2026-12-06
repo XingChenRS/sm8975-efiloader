@@ -708,7 +708,7 @@ public:
         setExternalConnected(true);
         setExternalChargeCapable(true);
         setIsCharging(true);
-        setFullyCharged(true);
+        setFlag("FullyCharged", true);
         setCurrentCapacity(100);
         setMaxCapacity(100);
         setVoltage(4200);
