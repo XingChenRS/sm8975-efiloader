@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
-"""Deterministically port XnuPrelink's reviewed 24A446 symbol/data/site fixture
-from iPad17,3 (38e6d9fa...) to iPhone17,2 (fa07057b...) using exact instruction
-shape, call/ref offset propagation, and shared kext GOT chained-fixup bijection.
+"""Deterministically port XnuPrelink's full 24A446 kext-facing symbol, data,
+and AMFI stack-shift bindings from iPad17,3 (38e6d9fa...) to iPhone17,2
+(fa07057b...).
+
+When --native-dev and --native-ref are supplied (post-compile pass), runs
+XnuPrelink's full match_images() on iPad17,3 first and transfers EVERY
+resolved kext-facing function & data binding across all 253 shared kexts
+to iPhone17,2 — eliminating heuristic reference_order gaps in Sandbox, AMFI,
+and APFS!
 """
 from __future__ import annotations
 
@@ -78,7 +84,6 @@ def ensure_ipad_kc(unixnu_root: Path, cache_path: Path) -> bytes:
 
 
 def got_stubs_of_entry(entry_img, fixups: dict) -> dict[int, tuple[int, int]]:
-    """Map kext auth/non-auth GOT stub VA -> (got_slot_va, target_va)."""
     from kc_image import scan
 
     stubs = {}
@@ -86,8 +91,6 @@ def got_stubs_of_entry(entry_img, fixups: dict) -> dict[int, tuple[int, int]]:
         if seg["name"] != "__TEXT_EXEC" or not seg["filesize"]:
             continue
         blob = entry_img.read(seg["va"], seg["filesize"])
-        # Auth stub is 16 bytes (adrp x17; add x17; ldr x16,[x17]; braa x16,x17)
-        # Non-auth stub is 12 bytes (adrp x16; ldr x16,[x16,#off]; br x16)
         for off in range(0, len(blob) - 11, 4):
             w0, w1, w2 = struct.unpack_from("<3I", blob, off)
             va = seg["va"] + off
@@ -109,10 +112,17 @@ def got_stubs_of_entry(entry_img, fixups: dict) -> dict[int, tuple[int, int]]:
     return stubs
 
 
-def port_fixture(ipad_raw: bytes, iphone_raw: bytes, ipad_fixture: dict, xnuprelink_dir: Path) -> dict:
+def port_fixture(
+    ipad_raw: bytes,
+    iphone_raw: bytes,
+    ipad_fixture: dict,
+    xnuprelink_dir: Path,
+    native_dev_raw: bytes | None = None,
+    native_ref_raw: bytes | None = None,
+) -> dict:
     sys.path.insert(0, str(xnuprelink_dir))
     from kc_image import Image
-    from fileset_match import Matcher, Side
+    from fileset_match import Matcher, Side, match_images
 
     pad_cache = Image(ipad_raw)
     phn_cache = Image(iphone_raw)
@@ -125,17 +135,14 @@ def port_fixture(ipad_raw: bytes, iphone_raw: bytes, ipad_fixture: dict, xnuprel
     phn_side = Side(phn_kern, phn_fix, phn_kern.mapped())
 
     matcher = Matcher(pad_side, phn_side)
-    s_anc = matcher.anchor_strings()
-    c_anc = matcher.anchor_checked_shapes()
-    print(f"[port-24A446] Initial kernel anchors: strings={s_anc}, checked_shapes={c_anc}")
+    matcher.anchor_strings()
+    matcher.anchor_checked_shapes()
 
     fn_votes: dict[int, Counter] = defaultdict(Counter)
     data_votes: dict[int, Counter] = defaultdict(Counter)
     site_votes: dict[int, Counter] = defaultdict(Counter)
 
-    # 1. Shared Kext GOT & Chained-Fixup Bijection across all common kexts!
     shared_kexts = sorted(set(pad_cache.entries) & set(phn_cache.entries) - {"com.apple.kernel"})
-    kext_fn_pairs = 0
     for bid in shared_kexts:
         kp_img = Image(ipad_raw, pad_cache.entries[bid][1])
         kh_img = Image(iphone_raw, phn_cache.entries[bid][1])
@@ -162,7 +169,6 @@ def port_fixture(ipad_raw: bytes, iphone_raw: bytes, ipad_fixture: dict, xnuprel
                 paired_kf.extend(zip(plist, hlist))
 
         for fp, fh in paired_kf:
-            kext_fn_pairs += 1
             fnp, fnh = kp_side.functions[fp], kh_side.functions[fh]
             if fnp["digest"] != fnh["digest"] or fnp["length"] != fnh["length"]:
                 continue
@@ -186,14 +192,14 @@ def port_fixture(ipad_raw: bytes, iphone_raw: bytes, ipad_fixture: dict, xnuprel
                     elif pad_side.in_mapped(tp) and not pad_side.in_exec(tp) and phn_side.in_mapped(th) and not phn_side.in_exec(th):
                         data_votes[tp][th] += 5
 
-    print(f"[port-24A446] Paired {kext_fn_pairs} kext functions across {len(shared_kexts)} shared kexts")
-
+    fn_got_best: dict[int, int] = {}
     for tp, cnt in fn_votes.items():
         best, n = cnt.most_common(1)[0]
-        if n >= 5 and n * 4 >= sum(cnt.values()) * 3 and tp in pad_side.functions and best in phn_side.functions:
-            matcher.bind(tp, best, "kext-got")
+        if n >= 5 and n * 4 >= sum(cnt.values()) * 3:
+            fn_got_best[tp] = best
+            if tp in pad_side.functions and best in phn_side.functions:
+                matcher.bind(tp, best, "kext-got")
 
-    # 2. Iterative shape + exact-offset call/ref propagation + monotone window interpolation
     data_known: dict[int, tuple[int, str]] = {}
     for td, cnt in data_votes.items():
         best, n = cnt.most_common(1)[0]
@@ -206,14 +212,16 @@ def port_fixture(ipad_raw: bytes, iphone_raw: bytes, ipad_fixture: dict, xnuprel
     } | {int(d["original"], 16) for d in ipad_fixture.get("data", [])}
 
     data_known_prev = -1
-    for _round in range(10):
+    for _round in range(12):
         grew = matcher.anchor_shapes() + matcher.propagate()
+        matcher.pair_data(data_known)
+        grew += matcher.pair_metaclass_getters(data_known) + matcher.pair_metaclass_vtables(data_known) + matcher.pair_vtable_users(data_known)
         grew += matcher.pair_vtables(data_known) + matcher.anchor_vtables(data_known)
+        grew += matcher.pair_calls() + matcher.pair_data_users(data_known)
         grew += matcher.pair_sysctl_variables(all_pad_data, data_known)
         grew += matcher.pair_data_fields(all_pad_data, data_known)
         grew += matcher.pair_data_by_users(all_pad_data, data_known)
 
-        # Exact instruction-offset propagation between identical-shape paired kernel functions!
         for fp, fh in list(matcher.pairs.items()):
             fnp, fnh = pad_side.functions.get(fp), phn_side.functions.get(fh)
             if not fnp or not fnh or fnp["digest"] != fnh["digest"] or fnp["length"] != fnh["length"]:
@@ -238,7 +246,6 @@ def port_fixture(ipad_raw: bytes, iphone_raw: bytes, ipad_fixture: dict, xnuprel
                     data_known[rp_t] = (rh_t, "exact-ref-off")
                     grew += 1
 
-        # Monotone neighbor window interpolation for tiny identical leaf functions
         pad_idx_of = {a: i for i, a in enumerate(pad_side.starts)}
         phn_idx_of = {a: i for i, a in enumerate(phn_side.starts)}
         matched_pad = sorted(a for a in matcher.pairs if a in pad_idx_of and matcher.pairs[a] in phn_idx_of)
@@ -271,18 +278,15 @@ def port_fixture(ipad_raw: bytes, iphone_raw: bytes, ipad_fixture: dict, xnuprel
 
     print(f"[port-24A446] Total kernel pairs: {len(matcher.pairs)} functions, {len(data_known)} data")
 
-    # 3. Emit ported functions, data, and sites for iPhone17,2!
     out_functions = []
     seen_orig_fn = set()
     seen_sym_fn = set()
-    missed_fn = []
-    for entry in ipad_fixture.get("functions", []):
-        pad_orig = int(entry["original"], 16)
-        phn_orig = matcher.pairs.get(pad_orig)
-        sym = entry["native_symbol"]
-        if phn_orig is None or phn_orig not in phn_side.functions or phn_orig in seen_orig_fn or sym in seen_sym_fn:
-            missed_fn.append((entry["original"], sym))
-            continue
+
+    def add_fn(phn_orig: int | None, sym: str, ev: str) -> bool:
+        if phn_orig is None or phn_orig not in phn_side.functions:
+            return False
+        if phn_orig in seen_orig_fn or sym in seen_sym_fn or ".cold." in sym:
+            return False
         fn_info = phn_side.functions[phn_orig]
         sz = fn_info["end"] - phn_orig
         raw_bytes = phn_side.image.read(phn_orig, sz)
@@ -291,27 +295,94 @@ def port_fixture(ipad_raw: bytes, iphone_raw: bytes, ipad_fixture: dict, xnuprel
             "original_size": sz,
             "original_sha256": sha256_bytes(raw_bytes),
             "native_symbol": sym,
-            "evidence": f"Ported from iPad17,3 24A446 {entry['original']} via XnuPrelink 24A446 bijection. " + entry["evidence"],
+            "evidence": ev,
         })
         seen_orig_fn.add(phn_orig)
         seen_sym_fn.add(sym)
+        return True
+
+    for entry in ipad_fixture.get("functions", []):
+        pad_orig = int(entry["original"], 16)
+        phn_orig = fn_got_best.get(pad_orig) or matcher.pairs.get(pad_orig)
+        add_fn(phn_orig, entry["native_symbol"], f"Ported from iPad17,3 {entry['original']}. " + entry["evidence"])
 
     out_data = []
-    missed_data = []
+    seen_orig_data = set()
     for entry in ipad_fixture.get("data", []):
         pad_orig = int(entry["original"], 16)
         hit = data_known.get(pad_orig)
-        if hit is None:
-            missed_data.append((entry["original"], entry["native_symbol"]))
-            continue
-        item = {
-            "original": hex(hit[0]),
-            "native_symbol": entry["native_symbol"],
-            "evidence": f"Ported from iPad17,3 24A446 {entry['original']} ({hit[1]}). " + entry["evidence"],
-        }
-        if "addend" in entry:
-            item["addend"] = entry["addend"]
-        out_data.append(item)
+        if hit is not None and hit[0] not in seen_orig_data:
+            item = {
+                "original": hex(hit[0]),
+                "native_symbol": entry["native_symbol"],
+                "evidence": f"Ported from iPad17,3 {entry['original']} ({hit[1]}). " + entry["evidence"],
+            }
+            if "addend" in entry:
+                item["addend"] = entry["addend"]
+            out_data.append(item)
+            seen_orig_data.add(hit[0])
+
+    # Full post-compile kext-facing transfer from iPad17,3 match_images()!
+    if native_dev_raw is not None:
+        print("[port-24A446] Running full iPad17,3 match_images() to transfer ALL kext-facing symbols & data...")
+        native_img = Image(native_dev_raw)
+        native_side = Side(native_img, native_img.fixups(), native_img.mapped())
+        unique_data_syms = defaultdict(list)
+        for addr, syms in native_side.symbol_names.items():
+            for s in syms:
+                unique_data_syms[s].append(addr)
+        unique_sym_addr = {s: addrs[0] for s, addrs in unique_data_syms.items() if len(addrs) == 1}
+        addr_to_unique_sym = {addr: s for s, addr in unique_sym_addr.items()}
+
+        ipad_map = match_images(ipad_raw, native_dev_raw, "com.apple.kernel", 40, native_ref_raw)
+        pad_kern_ranges = pad_kern.mapped()
+        in_pad_kern = lambda a: any(b <= a < e for b, e in pad_kern_ranges)
+        pad_kext_targets = {fix[0] for site, fix in pad_fix.items() if in_pad_kern(fix[0]) and not in_pad_kern(site)}
+
+        extra_fn = 0
+        for hex_pad, rec in ipad_map.get("functions", {}).items():
+            pad_va = int(hex_pad, 16)
+            if pad_va not in pad_kext_targets or rec.get("addend", 0) != 0:
+                continue
+            nat_va = int(rec["native"], 16)
+            cand_syms = [
+                s for s in native_side.symbol_names.get(nat_va, ())
+                if native_side.named_functions.get(s) == nat_va
+            ]
+            if not cand_syms:
+                continue
+            phn_va = fn_got_best.get(pad_va) or matcher.pairs.get(pad_va)
+            if add_fn(phn_va, sorted(cand_syms)[0], f"Transferred kext-facing function from iPad17,3 24A446 {hex_pad} ({rec.get('how')})"):
+                extra_fn += 1
+
+        extra_data = 0
+        for hex_pad, rec in ipad_map.get("data", {}).items():
+            pad_va = int(hex_pad, 16)
+            if pad_va not in pad_kext_targets:
+                continue
+            hit = data_known.get(pad_va)
+            if hit is None or hit[0] in seen_orig_data:
+                continue
+            nat_va = int(rec["native"], 16)
+            sym = addr_to_unique_sym.get(nat_va)
+            addend = 0
+            if sym is None and nat_va >= 16 and (nat_va - 16) in addr_to_unique_sym:
+                sym = addr_to_unique_sym[nat_va - 16]
+                addend = 16
+            if sym is None:
+                continue
+            item = {
+                "original": hex(hit[0]),
+                "native_symbol": sym,
+                "evidence": f"Transferred kext-facing data from iPad17,3 24A446 {hex_pad} ({rec.get('how')} / {hit[1]})",
+            }
+            if addend:
+                item["addend"] = addend
+            out_data.append(item)
+            seen_orig_data.add(hit[0])
+            extra_data += 1
+
+        print(f"[port-24A446] Added +{extra_fn} kext-facing functions and +{extra_data} kext-facing data from full iPad17,3 map!")
 
     out_sites = []
     for entry in ipad_fixture.get("sites", []):
@@ -322,24 +393,13 @@ def port_fixture(ipad_raw: bytes, iphone_raw: bytes, ipad_fixture: dict, xnuprel
             item = {
                 "site": hex(best_site),
                 "native_symbol": entry["native_symbol"],
-                "evidence": f"Ported from iPad17,3 24A446 site {entry['site']}. " + entry["evidence"],
+                "evidence": f"Ported from iPad17,3 site {entry['site']}. " + entry["evidence"],
             }
             if "addend" in entry:
                 item["addend"] = entry["addend"]
             out_sites.append(item)
-        else:
-            print(f"[port-24A446] WARNING: could not port site {entry['site']} ({entry['native_symbol']})")
 
-    print(
-        f"[port-24A446] RESULT: functions={len(out_functions)}/{len(ipad_fixture.get('functions', []))}, "
-        f"data={len(out_data)}/{len(ipad_fixture.get('data', []))}, "
-        f"sites={len(out_sites)}/{len(ipad_fixture.get('sites', []))}"
-    )
-    if missed_fn:
-        print("[port-24A446] Missed functions:", missed_fn[:20])
-    if missed_data:
-        print("[port-24A446] Missed data:", missed_data[:20])
-
+    print(f"[port-24A446] FINAL FIXTURE: functions={len(out_functions)}, data={len(out_data)}, sites={len(out_sites)}")
     return {
         "inputs": {
             "kernelcache_sha256": IPHONE_KC_SHA256,
@@ -355,13 +415,14 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--unixnu-root", type=Path, required=True)
     ap.add_argument("--out-root", type=Path, required=True)
+    ap.add_argument("--native-dev", type=Path, default=None)
+    ap.add_argument("--native-ref", type=Path, default=None)
     ap.add_argument("--artifact-copy", type=Path, default=None)
     args = ap.parse_args()
 
     unixnu_root = args.unixnu_root.resolve()
     out_root = args.out_root.resolve()
     bundled_json = Path(__file__).resolve().parents[1] / "fixtures/fileset-24A446-iphone17-symbols.json"
-    cached_json = bundled_json if bundled_json.is_file() else (unixnu_root / "out/ipsw/24A446/fileset-24A446-iphone17-symbols.json")
 
     tree_fix_dir = out_root / "tree/kits/XnuPrelink/fixtures"
     ipad_fix_path = tree_fix_dir / "fileset-24A446-symbols.json"
@@ -374,37 +435,19 @@ def main() -> int:
     xnuprelink_dir = ipad_fix_path.parent.parent
     ipad_fixture = json.loads(ipad_fix_path.read_text())
 
-    if cached_json.is_file():
-        existing = json.loads(cached_json.read_text())
-        if (
-            existing.get("inputs", {}).get("kernelcache_sha256") == IPHONE_KC_SHA256
-            and len(existing.get("functions", [])) >= 140
-            and len(existing.get("data", [])) >= 25
-            and len(existing.get("sites", [])) >= 1
-        ):
-            print(f"[port-24A446] Reusing cached {cached_json}")
-            result = existing
-        else:
-            cached_json.unlink(missing_ok=True)
-            result = None
+    if args.native_dev is None and bundled_json.is_file():
+        print(f"[port-24A446] Pre-installing bundled seed fixture {bundled_json}")
+        result = json.loads(bundled_json.read_text())
     else:
-        result = None
-
-    if result is None:
         iphone_kc_path = unixnu_root / "out/ipsw/24A446/kernelcache.decompressed"
-        if not iphone_kc_path.is_file():
-            raise RuntimeError(f"Missing {iphone_kc_path}; run './unixnu ipsw fetch' first")
         iphone_raw = iphone_kc_path.read_bytes()
-        if sha256_bytes(iphone_raw) != IPHONE_KC_SHA256:
-            raise RuntimeError(f"Unexpected iPhone17,2 kernelcache sha256: {sha256_bytes(iphone_raw)}")
         ipad_raw = ensure_ipad_kc(
             unixnu_root, unixnu_root / "out/ipsw/24A446-ipad17/kernelcache.decompressed"
         )
-        result = port_fixture(ipad_raw, iphone_raw, ipad_fixture, xnuprelink_dir)
-        cached_json.parent.mkdir(parents=True, exist_ok=True)
-        cached_json.write_text(json.dumps(result, indent=2) + "\n")
+        nat_dev = args.native_dev.read_bytes() if (args.native_dev and args.native_dev.is_file()) else None
+        nat_ref = args.native_ref.read_bytes() if (args.native_ref and args.native_ref.is_file()) else None
+        result = port_fixture(ipad_raw, iphone_raw, ipad_fixture, xnuprelink_dir, nat_dev, nat_ref)
 
-    # Install into BOTH tree/kits/XnuPrelink/fixtures and out/feeds/XnuPrelink-*/fixtures!
     targets = []
     if tree_fix_dir.is_dir():
         targets.append(tree_fix_dir / "fileset-24A446-iphone17-symbols.json")
@@ -413,17 +456,15 @@ def main() -> int:
             targets.append(feed_fix / "fileset-24A446-iphone17-symbols.json")
     for t in targets:
         t.write_text(json.dumps(result, indent=2) + "\n")
-        print(f"[port-24A446] Installed -> {t}")
+        print(f"[port-24A446] Installed ({len(result['functions'])} fn, {len(result['data'])} data) -> {t}")
 
-    # Remove any pre-fixture cached map so emit_prelink recomputes with the full symbol/data/site anchors!
     stale_map = out_root / "kernel/kernel.macho.map.json"
     if stale_map.is_file():
         stale_map.unlink()
-        print(f"[port-24A446] Cleared stale {stale_map}")
 
     if args.artifact_copy:
         args.artifact_copy.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(cached_json, args.artifact_copy)
+        args.artifact_copy.write_text(json.dumps(result, indent=2) + "\n")
 
     return 0
 

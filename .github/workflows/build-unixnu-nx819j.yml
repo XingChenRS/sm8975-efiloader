@@ -225,6 +225,19 @@ jobs:
             done
             exit 1
           fi
+          if [ "${{ inputs.os_profile }}" = "ios-27.0.1-24A446" ]; then
+            echo "=== Enriching iPhone17,2 fixture with full iPad17,3 kext-facing symbol/data map ==="
+            NATIVE_DEV="$OUT_ROOT/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf"
+            NATIVE_REF=$(ls "$OUT_ROOT"/tree/build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf "$OUT_ROOT"/tree/build/xnu/fileset-reference/*/lto-obj/RELEASE_ARM64_BCM2837/mach.release.bcm2837.unstripped.noctf 2>/dev/null | head -n 1 || true)
+            python3 ../device-repo/unixnu/nx819j/scripts/port_24a446_iphone17.py \
+              --unixnu-root "$PWD" \
+              --out-root "$OUT_ROOT" \
+              --native-dev "$NATIVE_DEV" \
+              ${NATIVE_REF:+--native-ref "$NATIVE_REF"} \
+              --artifact-copy ../kernel-out/logs/fileset-24A446-iphone17-symbols.json \
+              2>&1 | tee -a ../kernel-out/logs/port-24a446-symbols.log
+            ./unixnu build kernel --os "${{ inputs.os_profile }}" 2>&1 | tee ../kernel-out/logs/build-kernel-reprelink.log
+          fi
           if [ -f "$OUT_ROOT/kernel/kernel.macho" ]; then
             cp -v "$OUT_ROOT/kernel/kernel.macho" ../kernel-out/
             cp -f "$OUT_ROOT/kernel/kernel.macho.json" ../kernel-out/logs/ 2>/dev/null || true
