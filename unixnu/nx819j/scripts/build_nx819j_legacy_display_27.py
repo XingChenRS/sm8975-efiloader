@@ -93,7 +93,7 @@ def main() -> int:
     out_dir = ROOT / "build/native-legacy-display"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    device_dir = Path(os.environ.get("UNIXNU_DEVICE") or (ROOT / "kits/nx819j").resolve().parent)
+    device_dir = Path(os.environ.get("UNIXNU_DEVICE") or (ROOT / "kits/sheng").resolve().parent)
     unixnu_checkout = ROOT.parents[3]  # UniXNU/out/nx819j/<os>/<cfg>/tree -> UniXNU
 
     orig_cls_path = device_dir / "profiles/os/ios-27.0.1-24A446/abi/original-classes.json"
@@ -396,7 +396,7 @@ public:
         ]
         run(cmd, cwd=r["directory"])
 
-    probe_src = ROOT / "kits/nx819j/LegacyDisplayProbe.cpp"
+    probe_src = ROOT / "kits/sheng/LegacyDisplayProbe.cpp"
     compile_cpp(probe_src, out_dir / "LegacyDisplayProbe.o")
 
     # Support + clean no-op stubs for board peripherals not yet linked in Stage 2 (Adreno/Touch/Audio/WiFi/BT)
@@ -472,7 +472,7 @@ __attribute__((weak)) void native_iogpu_load_probe(void) {}
 """)
     compile_cpp(support, out_dir / "LegacyDisplaySupport27.o")
 
-    ks_src = ROOT / "kits/nx819j/KeyStoreProbe.cpp"
+    ks_src = ROOT / "kits/sheng/KeyStoreProbe.cpp"
     compile_cpp(ks_src, out_dir / "KeyStoreProbe.o")
 
     print(run(["python3", ROOT / "scripts/build-arm-driver.py", "NativeKeyStoreEvents"], text=True), end="")
@@ -500,6 +500,7 @@ __attribute__((weak)) void native_iogpu_load_probe(void) {}
         out_dir / "KeyStoreProbe.o",
         keyevents_late,
     ])
+    (out_dir / "build-report.json").write_text(json.dumps({"archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(), "source_sha256": {"drivers/GopFramebuffer/NativeLegacyDisplay.cpp": hashlib.sha256((ROOT / "drivers/GopFramebuffer/NativeLegacyDisplay.cpp").read_bytes()).hexdigest()}}, indent=2) + "\n")
     print(f"[nx819j-legacy-display] Built {archive} ({archive.stat().st_size} B, {len(bindings)} original bindings)")
     return 0
 
