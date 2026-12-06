@@ -31,3 +31,10 @@ vmwait-dyld-pager-source-release.patch
 # 8. Plan C precision auto-reboot (panic_spin_forever -> PSCI warm reset via nx-panic-reboot=<sec>) and
 #    zero-false-positive activity-aware milestone watchdog (nx-wdog=<stall_sec>, nx-wdog-max=<cap>, nx-wdog-goal=<1|2|3>).
 nx819j-autoloop-watchdog.patch
+
+# 9. Align 4 KiB guarded kernel stacks (kernel_stack_size + 3 guard pages -> 32 KiB) and export unixnu_kernel_stack_shift
+#    from osfmk/kern/stack.c (fixes AMFI OSEntitlements.cpp:863 OSDictionary copy error 14).
+nx819j-kernel-stack-alignment.patch
+
+# 10. Avoid 19.2 MHz arch timer truncation in absolutetime_to_microtime (prevents microtime drift / APFS negative tx_flush).
+nx819j-oryon-19m2-rtclock.patch
