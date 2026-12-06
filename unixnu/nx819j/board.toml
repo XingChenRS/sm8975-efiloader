@@ -56,10 +56,40 @@ kernel_args = [
   "-enable_kprintf_spam",
   "enable_sme=0",
   "debug=0x14e",
+  "kt_fixed_zones=120",
   "-no_slto_panic",
   "use_contiguous_hint=0",
+  "ml-timeout-lock-panic-scale=40",
   "smp=1",
+  "armcpu-spi-ipi=1",
+  "armcpu-self-ipi=1",
+  "aks=1",
+  "aks-sls=3",
 ]
+
+[adt.product.string]
+artwork-display-gamut = "sRGB"
+
+[adt.defaults.u32]
+# Report a virtualized platform so AMFI does not block forever waiting for ApplePMGRNub/SEP.
+vmm-present = 1
+sleep-disabled = 1
+"kern.maxvnodes" = 32768
+
+[adt.chosen.u32]
+"board-id" = 14
+"security-domain" = 1
+"kernel-ctrr-to-be-enabled" = 0
+
+[adt.buttons.string]
+compatible = "buttons"
+device_type = "buttons"
+
+[adt.buttons.strings]
+button-names = ["hold", "voldown", "volup"]
+
+[adt.buttons.u32]
+home-button-type = 2
 
 [package]
 unixnu = "../UniXNU"
@@ -106,9 +136,4 @@ patch_series = [
 [payload.adt]
 chip_id = "8975"
 unique_chip_id = "required"
-# DarwinBoot takes the first EfiConventionalMemory run that can hold this
-# window. The default 256 MiB fits the 761 MiB bank at 0x880000000, which is
-# outside the DTS memory node (0x8C0000000, 4 GiB), so the handoff dies with
-# no kernel console. 2 GiB fits only the 7664 MiB bank, and stays under the
-# 6 GiB limit of the 4 KiB bootstrap page tables.
 owned_memory_size = "0x80000000"
