@@ -16,3 +16,14 @@ nx819j-darwin27-userspace-abi.patch
 
 # 4. Provide non-weak arm64_platform_sleep_hook symbol referenced by ArmCpu.cpp on arm64e builds.
 nx819j-platform-sleep.patch
+
+# 5. Invoke native_source_storage_start() right after vfsinit() in bsd_init() so ShengUfs/SourceStorage/RamBlock attach.
+source-storage-runtime.patch
+
+# 6. iOS 27 (24A446) arm64e 4K-kernel bring-up: 47-bit T0SZ_USER 4-level user pmaps, 16-bit ASIDs,
+#    4K->16K vm_dyld_pager fixup assembly, IOUserClient2022 probe guard, bindfs_vget, owner-dataprotect,
+#    SIGPdisabled recovery, and launchd user-exception register/frame trace dump.
+nx819j-ios27-stage2-bringup.patch
+
+# 7. Release dyld pager source page before peeking remaining 4K sub-pages of a 16K fixup block (prevents APFS UPL deadlock).
+vmwait-dyld-pager-source-release.patch
