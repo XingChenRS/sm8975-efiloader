@@ -96,13 +96,19 @@ index ec136cc..9dac57b 100644
  /*
   *		Routine:		arm_init
   *		Function:		Runs on the boot CPU, once, on entry from iBoot.
-@@ -357,7 +444,12 @@ arm_init(
+@@ -357,7 +444,18 @@ arm_init(
  	DTEntry chosen = NULL;
  	unsigned int dt_entry_size = 0;
  
 +	/* NX819J: record bootstrap TTBR1 before rebase/sign & emit S7.0 inline */
 +	g_nx819j_boot_ttbr1 = ({ uint64_t _tt; __asm__ volatile("mrs %0, TTBR1_EL1" : "=r"(_tt)); _tt; }) & 0x0000fffffffffffeULL;
 +	nx819j_paint_gop_band(3U, 0x0000FF00U); /* Green band = inside C arm_init() */
++
++#if T0SZ_USER != T0SZ_BOOT
++	/* Final TTBR0 size before the first pointer is signed (see TCR_EL1_KVA_ENTRY). */
++	set_tcr(TCR_EL1_KVA_ENTRY);
++	flush_core_tlb();
++#endif /* T0SZ_USER != T0SZ_BOOT */
 +
  	arm_slide_rebase_and_sign_image();
 +	nx819j_ramoops_puts("[S7.1] arm_init: rebase_and_sign_image OK\n");

@@ -257,8 +257,12 @@ def main() -> int:
         "vsync_clients": int(fb_cls["field"]["vsync_clients"], 16),
         "width": int(fb_cls["field"]["display_width"], 16),
         "height": int(fb_cls["field"]["display_height"], 16),
-        "default_surface": ipad_abi["display"]["default_surface"],
-        "surface_root": ipad_abi["display"]["surface_root"],
+        # Verified directly from iPhone17,2 (24A446) IOMobileFramebufferLegacy slot 316
+        # create_default_fb_surface @ 0xfffffff00a191618:
+        #   +0xe8: LDR x0, [x19, #0x1b40] (surface_root = 6976)
+        #   +0x1dc: STR x22, [x19, #0x1b60] (default_surface = 7008, +8 bytes vs iPad17,3 7000!)
+        "default_surface": 0x1B60,
+        "surface_root": 0x1B40,
     }
     R = {
         "rect0": int(swap_cls["source_rects"], 16),
@@ -616,10 +620,6 @@ void *native_cpufreq_ring = nullptr;
 volatile uint32_t native_touch_report_count = 0;
 volatile uint64_t *native_touch_report_ring = nullptr;
 volatile uint32_t native_vmm_hide_hits = 0;
-volatile uint32_t sheng_idle_disallowed = 0;
-volatile uint32_t sheng_idle_enter = 0;
-volatile uint32_t sheng_idle_sigp_cleared = 0;
-volatile uint32_t sheng_idle_sigp_refused = 0;
 void (*sheng_pmu_fixup)(void) = nullptr;
 void (*sheng_sb_wait_hook)(unsigned, uint64_t, unsigned, int, uint32_t) = nullptr;
 uint64_t sheng_sb_wait_tid = 0;
