@@ -18494,6 +18494,42 @@
       "original": "0xfffffff00b794b28",
       "native_symbol": "__NSConcreteGlobalBlock",
       "evidence": "Transferred kext-facing data from iPad17,3 24A446 0xfffffe000b92bb68 (reference-data / kext-got)"
+    },
+    {
+      "original": "0xfffffff00b70cff0",
+      "native_symbol": "_vnop_kqfilt_add_desc",
+      "evidence": "Ported from iPad17,3 0xfffffe000b890ff0 (-0x184000 contiguous vnode_if.c descriptor block; verified against APFS vnodeopv_entry_desc @ 0xfffffff0083cc570..083cc590).",
+      "addend": 0
+    },
+    {
+      "original": "0xfffffff00b70d030",
+      "native_symbol": "_vnop_kqfilt_remove_desc",
+      "evidence": "Ported from iPad17,3 0xfffffe000b891030 (-0x184000 contiguous vnode_if.c descriptor block; verified against APFS vnodeopv_entry_desc @ 0xfffffff0083cc570..083cc590).",
+      "addend": 0
+    },
+    {
+      "original": "0xfffffff00b70d0b0",
+      "native_symbol": "_vnop_getnamedstream_desc",
+      "evidence": "Ported from iPad17,3 0xfffffe000b8910b0 (-0x184000 contiguous vnode_if.c descriptor block; verified against APFS vnodeopv_entry_desc @ 0xfffffff0083cc570..083cc590).",
+      "addend": 0
+    },
+    {
+      "original": "0xfffffff00b70d0f0",
+      "native_symbol": "_vnop_makenamedstream_desc",
+      "evidence": "Ported from iPad17,3 0xfffffe000b8910f0 (-0x184000 contiguous vnode_if.c descriptor block; verified against APFS vnodeopv_entry_desc @ 0xfffffff0083cc570..083cc590).",
+      "addend": 0
+    },
+    {
+      "original": "0xfffffff00b70d130",
+      "native_symbol": "_vnop_removenamedstream_desc",
+      "evidence": "Ported from iPad17,3 0xfffffe000b891130 (-0x184000 contiguous vnode_if.c descriptor block; verified against APFS vnodeopv_entry_desc @ 0xfffffff0083cc570..083cc590).",
+      "addend": 0
+    },
+    {
+      "original": "0xfffffff00b70d7a8",
+      "native_symbol": "_vnop_setlabel_desc",
+      "evidence": "Ported from iPad17,3 0xfffffe000b8917a8 (-0x184000 contiguous vnode_if.c descriptor block; verified against APFS vnodeopv_entry_desc @ 0xfffffff0083cc570..083cc590).",
+      "addend": 0
     }
   ],
   "sites": [
