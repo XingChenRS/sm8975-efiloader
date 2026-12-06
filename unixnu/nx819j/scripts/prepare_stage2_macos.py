@@ -171,15 +171,125 @@ def patch_sheng_ufs_dir(ufs_dir: Path) -> None:
             )
         )
 
-    # 4. NativeUfs.cpp: apps_smmu @ 0x02e00000 (size 0x100000) & pure polling mode (skip SPI 265 attach on ESPI 329)
+    # 4. NativeUfs.cpp:
+    #    (a) apps_smmu @ 0x02e00000 (size 0x100000) & pure polling mode (skip SPI 265 attach on ESPI 329)
+    #    (b) SM8975 UFSHCI 5.0 bring-up diagnostics + auto-clear REG_UFS_CONFIG.MCQE + DME_HIBERNATE_EXIT
     nufs_cpp = ufs_dir / "NativeUfs.cpp"
     if nufs_cpp.is_file():
         txt = nufs_cpp.read_text()
         txt = txt.replace("0x15000000ULL", "0x02e00000ULL").replace("0xd0000", "0x100000")
-        txt = txt.replace(
-            "static void hostEnableInterrupt (void)\n{",
-            "static void hostEnableInterrupt (void)\n{\n  /* SM8975 uses GICv3.1 ESPI 329; keep UFSHCI in pure polling mode! */\n  return;",
-        )
+        if "ESPI 329" not in txt:
+            txt = txt.replace(
+                "static void hostEnableInterrupt (void)\n{",
+                "static void hostEnableInterrupt (void)\n{\n  /* SM8975 uses GICv3.1 ESPI 329; keep UFSHCI in pure polling mode! */\n  return;",
+            )
+        if "nx819jUfsLogPreTakeover" not in txt:
+            helper_anchor = "static bool hostBringUp (const char **why)\n{"
+            helper_code = """extern "C" void nx819j_ramoops_puts (const char *s) __attribute__((weak_import));
+static void nx819jUfsLog (const char *s)
+{
+  if (&nx819j_ramoops_puts != nullptr) nx819j_ramoops_puts (s);
+}
+static uint32_t nx819jUicCmd (uintptr_t hc, uint32_t cmd, uint32_t arg1, uint32_t *outArg2, uint32_t *outArg3, uint32_t *outIs)
+{
+  if (!(read32 (hc, 0x30) & 0x8U)) return 0xffffffffU;
+  write32 (hc, 0x20, 0x460U); /* clear UCCS | UHES | UHXS */
+  __asm__ volatile ("dsb sy" ::: "memory");
+  write32 (hc, 0x94, arg1);
+  write32 (hc, 0x98, 0);
+  write32 (hc, 0x9c, 0);
+  write32 (hc, 0x90, cmd);
+  __asm__ volatile ("dsb sy" ::: "memory");
+  uint32_t isv = 0;
+  for (unsigned i = 0; i < 5000; ++i) {
+    isv = read32 (hc, 0x20);
+    if (isv & 0x400U) break;
+    IODelay (10);
+  }
+  uint32_t a2 = read32 (hc, 0x98);
+  uint32_t a3 = read32 (hc, 0x9c);
+  if (outArg2) *outArg2 = a2;
+  if (outArg3) *outArg3 = a3;
+  if (outIs) *outIs = isv;
+  write32 (hc, 0x20, isv & 0x460U);
+  return (isv & 0x400U) ? (a2 & 0xffU) : 0xfffffffeU;
+}
+static void nx819jUfsLogPreTakeover (uintptr_t hc)
+{
+  char buf[256];
+  snprintf (buf, sizeof (buf),
+    "[nx-ufs] pre: cap=%08x ver=%08x hcs=%08x hce=%08x is=%08x ie=%08x rsr=%08x db=%08x\\n",
+    read32 (hc, 0x00), read32 (hc, 0x08), read32 (hc, 0x30), read32 (hc, 0x34),
+    read32 (hc, 0x20), read32 (hc, 0x24), read32 (hc, 0x60), read32 (hc, 0x58));
+  nx819jUfsLog (buf);
+  snprintf (buf, sizeof (buf),
+    "[nx-ufs] pre2: cfg300=%08x mcq380=%08x cfg1_dc=%08x sys1_c0=%08x utrl=%08x_%08x ahit=%08x\\n",
+    read32 (hc, 0x300), read32 (hc, 0x380), read32 (hc, 0xdc), read32 (hc, 0xc0),
+    read32 (hc, 0x54), read32 (hc, 0x50), read32 (hc, 0x18));
+  nx819jUfsLog (buf);
+  OSSharedPtr<IOMemoryMap> smMap, gMap;
+  uintptr_t sm = mapPhys (0x02e00000ULL, 0x100000, smMap);
+  if (sm) {
+    uint32_t id1 = read32 (sm, 0x24);
+    unsigned pages = 1U << (((id1 >> 28) & 7U) + 1U);
+    uint32_t smr2 = read32 (sm, 0x808), s2cr2 = read32 (sm, 0xc08);
+    unsigned b = s2cr2 & 255U;
+    uintptr_t cb = sm + (pages + b) * 4096ULL;
+    snprintf (buf, sizeof (buf),
+      "[nx-ufs] smmu-pre: scr0=%08x smr2=%08x s2cr2=%08x b=%u cbar=%08x cba2r=%08x sctlr=%08x ttbr0=%08x_%08x\\n",
+      read32 (sm, 0x00), smr2, s2cr2, b, read32 (sm, 0x1000 + 4 * b), read32 (sm, 0x1800 + 4 * b),
+      read32 (cb, 0x00), read32 (cb, 0x24), read32 (cb, 0x20));
+    nx819jUfsLog (buf);
+  }
+  uintptr_t g = mapPhys (GCC_BASE + 0x77000ULL, 0x1000, gMap);
+  if (g) {
+    snprintf (buf, sizeof (buf),
+      "[nx-ufs] gcc: gdsc=%08x axi=%08x ahb=%08x uni=%08x ice=%08x aux=%08x tx0=%08x rx0=%08x agg=%08x\\n",
+      read32 (g, GCC_UFS_PHY_GDSCR - 0x77000), read32 (g, GCC_UFS_PHY_AXI_ENABLE - 0x77000),
+      read32 (g, GCC_UFS_PHY_AHB_ENABLE - 0x77000), read32 (g, GCC_UFS_PHY_UNIPRO_CORE_ENABLE - 0x77000),
+      read32 (g, GCC_UFS_PHY_ICE_CORE_ENABLE - 0x77000), read32 (g, GCC_UFS_PHY_PHY_AUX_ENABLE - 0x77000),
+      read32 (g, GCC_UFS_PHY_TX_SYMBOL0_ENABLE - 0x77000), read32 (g, GCC_UFS_PHY_RX_SYMBOL0_ENABLE - 0x77000),
+      read32 (g, GCC_AGGRE_UFS_PHY_AXI_ENABLE - 0x77000));
+    nx819jUfsLog (buf);
+  }
+}
+static void nx819jUfsPrepareLegacyAndWake (uintptr_t hc)
+{
+  char buf[256];
+  uint32_t cfg = read32 (hc, 0x300);
+  if (cfg & 1U) {
+    write32 (hc, 0x300, cfg & ~1U);
+    __asm__ volatile ("dsb sy" ::: "memory");
+    snprintf (buf, sizeof (buf), "[nx-ufs] MCQE cleared: 0x300 %08x -> %08x\\n", cfg, read32 (hc, 0x300));
+    nx819jUfsLog (buf);
+  }
+  uint32_t a2 = 0, a3 = 0, isv = 0;
+  uint32_t hrc = nx819jUicCmd (hc, 0x17U, 0U, &a2, &a3, &isv); /* DME_HIBERNATE_EXIT */
+  uint32_t pwr = 0, txl = 0, pa2 = 0, ta2 = 0;
+  uint32_t prc = nx819jUicCmd (hc, 0x01U, 0x15710000U, &pa2, &pwr, nullptr); /* DME_GET PA_PWRMODE */
+  uint32_t trc = nx819jUicCmd (hc, 0x01U, 0x15600000U, &ta2, &txl, nullptr); /* DME_GET PA_ACTIVETXDATALANES */
+  snprintf (buf, sizeof (buf),
+    "[nx-ufs] wake: hib8_rc=%x is=%08x a2=%08x hcs=%08x pwr_rc=%x pwr=%08x txl_rc=%x txl=%08x\\n",
+    hrc, isv, a2, read32 (hc, 0x30), prc, pwr, trc, txl);
+  nx819jUfsLog (buf);
+}
+static bool hostBringUp (const char **why)
+{"""
+            if helper_anchor not in txt:
+                raise RuntimeError(f"Could not find hostBringUp in {nufs_cpp}")
+            txt = txt.replace(helper_anchor, helper_code, 1)
+
+            pre_anchor = '  if (gRootDiagnosticEnabled) {\n    gRootDiagnostic.cap = read32 (gHost.hc, 0x00);'
+            pre_new = '  nx819jUfsLogPreTakeover (gHost.hc);\n  if (gRootDiagnosticEnabled) {\n    gRootDiagnostic.cap = read32 (gHost.hc, 0x00);'
+            if pre_anchor not in txt:
+                raise RuntimeError(f"Could not find gRootDiagnostic.cap in {nufs_cpp}")
+            txt = txt.replace(pre_anchor, pre_new, 1)
+
+            wake_anchor = '  hostSlotsUpgrade (regionSlots, entries, wide);\n  if (!hostStartQueue (why)) return false;'
+            wake_new = '  nx819jUfsPrepareLegacyAndWake (gHost.hc);\n  hostSlotsUpgrade (regionSlots, entries, wide);\n  if (!hostStartQueue (why)) return false;'
+            if wake_anchor not in txt:
+                raise RuntimeError(f"Could not find hostStartQueue in {nufs_cpp}")
+            txt = txt.replace(wake_anchor, wake_new, 1)
         nufs_cpp.write_text(txt)
     print(f"[stage2] Patched ShengUfs for SM8975 -> {ufs_dir}")
 

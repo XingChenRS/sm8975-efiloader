@@ -201,9 +201,16 @@ jobs:
           echo "$XCODE_APP/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin" >> "$GITHUB_PATH"
           "$XCODE_APP/Contents/Developer/usr/bin/xcodebuild" -version || true
 
-      - name: Install mtools, dtc, llvm, lld & ipsw on macOS for Stage-2 root/display build
+      - name: Install mtools, dtc, llvm, lld (& ipsw if Stage-2 cache cold) on macOS
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
-          brew install mtools dtc llvm lld blacktop/tap/ipsw
+          PKGS=(mtools dtc llvm lld)
+          if [ ! -f UniXNU/out/nx819j-stage2/owner-trust.bundle ]; then
+            PKGS+=(blacktop/tap/ipsw)
+          fi
+          brew install --quiet "${PKGS[@]}"
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
 
@@ -259,17 +266,26 @@ jobs:
             exit 1
           fi
           if [ "${{ inputs.os_profile }}" = "ios-27.0.1-24A446" ]; then
-            echo "=== Enriching iPhone17,2 fixture with full iPad17,3 kext-facing symbol/data map ==="
-            NATIVE_DEV="$OUT_ROOT/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf"
-            NATIVE_REF=$(ls "$OUT_ROOT"/tree/build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf "$OUT_ROOT"/tree/build/xnu/fileset-reference/*/lto-obj/RELEASE_ARM64_BCM2837/mach.release.bcm2837.unstripped.noctf 2>/dev/null | head -n 1 || true)
-            python3 ../device-repo/unixnu/nx819j/scripts/port_24a446_iphone17.py \
-              --unixnu-root "$PWD" \
-              --out-root "$OUT_ROOT" \
-              --native-dev "$NATIVE_DEV" \
-              ${NATIVE_REF:+--native-ref "$NATIVE_REF"} \
-              --artifact-copy ../kernel-out/logs/fileset-24A446-iphone17-symbols.json \
-              2>&1 | tee -a ../kernel-out/logs/port-24a446-symbols.log
-            ./unixnu build kernel --os "${{ inputs.os_profile }}" 2>&1 | tee ../kernel-out/logs/build-kernel-reprelink.log
+            BUNDLED_JSON="../device-repo/unixnu/nx819j/fixtures/fileset-24A446-iphone17-symbols.json"
+            if [ -f "$BUNDLED_JSON" ] && [ "$(wc -c < "$BUNDLED_JSON")" -gt 50000 ]; then
+              echo "=== Bundled iPhone17,2 symbol map already complete -> skipping redundant post-build reprelink (-4.5m) ==="
+            else
+              echo "=== Enriching iPhone17,2 fixture with full iPad17,3 kext-facing symbol/data map ==="
+              NATIVE_DEV="$OUT_ROOT/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf"
+              NATIVE_REF=$(ls "$OUT_ROOT"/tree/build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf "$OUT_ROOT"/tree/build/xnu/fileset-reference/*/lto-obj/RELEASE_ARM64_BCM2837/mach.release.bcm2837.unstripped.noctf 2>/dev/null | head -n 1 || true)
+              PRE_SHA="$(shasum -a 256 "$OUT_ROOT/tree/kits/XnuPrelink/fixtures/fileset-24A446-iphone17-symbols.json" 2>/dev/null | awk '{print $1}' || true)"
+              python3 ../device-repo/unixnu/nx819j/scripts/port_24a446_iphone17.py \
+                --unixnu-root "$PWD" \
+                --out-root "$OUT_ROOT" \
+                --native-dev "$NATIVE_DEV" \
+                ${NATIVE_REF:+--native-ref "$NATIVE_REF"} \
+                --artifact-copy ../kernel-out/logs/fileset-24A446-iphone17-symbols.json \
+                2>&1 | tee -a ../kernel-out/logs/port-24a446-symbols.log
+              POST_SHA="$(shasum -a 256 "$OUT_ROOT/tree/kits/XnuPrelink/fixtures/fileset-24A446-iphone17-symbols.json" 2>/dev/null | awk '{print $1}' || true)"
+              if [ "$PRE_SHA" != "$POST_SHA" ]; then
+                ./unixnu build kernel --os "${{ inputs.os_profile }}" 2>&1 | tee ../kernel-out/logs/build-kernel-reprelink.log
+              fi
+            fi
           fi
           if [ -f "$OUT_ROOT/kernel/kernel.macho" ]; then
             cp -v "$OUT_ROOT/kernel/kernel.macho" ../kernel-out/
