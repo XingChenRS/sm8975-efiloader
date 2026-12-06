@@ -1,7 +1,20 @@
 # SM8975 (`NX819J`) Linux & UniXNU 适配进度总账、故障复盘与接力手册 (`BRINGUP_STATUS.md`)
 
-> **最后更新**：2026-12-07（分支 `multiboot-dev`）  
-> **维护目的**：集中记录 **主线 Linux 7.4+** 与 **UniXNU (iOS 27 `24A446`, `iPhone17,2`, `arm64e`)** 双线适配的当前实测状态、已修复/未修复问题、底层根因分析、硬核避坑经验与提交台账，便于跨会话查账与无缝接力。
+> **最后更新**：2026-12-07（分支 `multiboot-dev`，R14-A 实机实证 → R15）  
+> **维护目的**：集中记录 **UniXNU (iOS 27 `24A446`, `iPhone17,2`, `arm64e`)** 主线（及暂缓的 Linux 7.4+ 副线）的实测基线、故障复盘、避坑准则与接力路线。
+
+---
+
+## 0. 核心工程与文档纪律（长任务防跑偏准则）
+
+1. **绝不一条路走到黑（Anti-Tunnel-Vision）**：
+   - 凡是简单排查无法一击解决的卡点，**立即停手跳出死胡同**，优先做上游/社区调研（`UniXNU/UniXNU`、`Shad0w23333/Adreno830`、`IssacL04/UniXNU-Pagani-Drivers`、`ShueiTsuki/data-a-live`、`lenzhang/UniXNU-xiaomipad8pro`、`5aaee9/tb322fc-unixnu-macos`、主线 Linux 7.4+），交叉核对本机原厂镜像（`vendor_boot_a.img` / `dtbo_a.img` / `super.img`）与实机 `ramoops` 证据，找出**置信度最高**的根因再动手。
+   - **例证（R14-A → R15）**：R14-A 实测触控 `raw=0`、SPMI PON `NOT found`、GPU `gmu=0(88002001)` 后，未盲猜重试，而是 3 分钟内横向对照 `PaganiInput.cpp`、`Sm8750GpuPower.c`、`gpucc-hawi.c` 与 `dtbo_a.img #19`，一次性定位全部 3 个精确根因（MOSI 未发 `0xFF`、`PON_GEN3` 为 `type=01/sub=09`、缺 `MX/CX` ARC 投票 + `BCR` 解复位 + `MXG GDSC` + 共享 RCG 时序）。
+2. **文档实时维护、持续精炼核心化**：
+   - 文档与索引是长任务的唯一真相源（Single Source of Truth）：每完成一轮实机验证或路线调整，**实时更新实测数据、纠正过时判断、清理过渡期冗余**；只增精不堆砌，保证越改越清晰。
+3. **当前作战聚焦**：
+   - **全力打通 iOS 27 (`UniXNU`)**（人机交互闭环 → Adreno 850v2 原生 Metal 点亮完整锁屏与桌面）；主线 Linux 暂缓，待 iOS 达大里程碑后再收尾。
+   - **迭代底座精简**：日常启动停用 Plan C Watchdog / 异常自动复位（已从 `board.toml` 移除 `nx-wdog`/`nx-exc-reboot`，防误杀，由操作员判断运行状态并手动重启）；设 `UniXNU.efi` **`timeout = 0`** 彻底杜绝卡菜单；仅保留真 Panic 热复位（`nx-panic-reboot=2`）与按需临时采日志的 `sfb_autoloop.py soak-boot`。
 
 ---
 
@@ -9,10 +22,12 @@
 
 | 子系统 / 路线 | 当前阶段 | 实机验证里程碑 | 当前阻塞点 / 下一动作 |
 | :--- | :---: | :--- | :--- |
-| **UEFI 引导与全自动迭代底座**<br>(`BootMenu.efi` + `sfb_fetch.py` + **`sfb_autoloop.py`**) | **Plan B + Plan C v2 全面升级** | • 4K UFS 6-LUN 读写、USB MSC 热刷新、`SfbMemFixupLib` (8.7 GiB TZ DDR 合并 + `MemoryAttribute`)、`hwdiag`、`ramoops@0xD7D00000` 25 MiB/s 秒抓<br>• **Plan B v2 (`tools/sfb_autoloop.py`)**：2s 按键取消保护窗 + `oem esp-write` + `oem boot-efi` + **`soak-boot` 无损 PSCI 热复位采日志**（根除长按电源掉刷新导致的 DRAM 位翻转）+ **`analyze` 自动汇总解析器**<br>• **Plan C v2 (`nx819j-autoloop-watchdog.patch`)**：2 MiB 全区 `ramoops`（前 1.75 MiB 主日志 + 尾部 256 KiB 持久 **Tail Ledger** `@0x1c0000`）+ `nx-panic-reboot=2` + 活动感知里程碑看门狗 + **Post-SpringBoard 关键进程滑动窗口异常预算自动复位 (`nx-exc-reboot=6 nx-exc-window=90`)**，严格过滤正常退出/`SIGTERM`/Jetsam/普通后台守护进程，零误杀 | 持续作为双系统免拆机自动迭代底座；可随时单文件热调 `unixnu.toml`（0.8 秒）或 `soak-boot` 采无损日志 |
-| **无损分区与大容量存储**<br>(`LUN4` + `LUN0`) | **已实机落盘并在线读写** | • **LUN4 尾区 (`plan_multiboot_gpt.py`)**：`efi_esp` (512 MiB) + `alt_os` (1981 MiB)<br>• **LUN0 扩容 (`plan_lun0_ios_gpt.py`)**：`userdata` (147.94 GiB) + `ios_userdata` **`64.00 GiB`** (`LBA 44247808..61025023`)<br>• **`SHNGROOT v2` + 42 GiB 持久 `Data` APFS**：实机已挂载并初始化 `OS` + `SystemCryptex` + `42 GiB Data` 全部 3 个 APFS 卷，持久化写入通过 | 无需再带 `data-reset=1`，42 GiB `Data` 卷已持久化保留 |
-| **主线 Linux 适配**<br>(`7.4.0-rc5`, `hawi-redmagic-nx819j.dts`) | **已进内核 (`10.62s`)** | EFI Stub 启动、`efifb0` earlycon、`pstore/ramoops`、PSCI v1.1、GICv3.1 (`988` SPI + `1024` ESPI)、8 核 Oryon SMP、19.2MHz Arch/MMIO Timer、SMEM 全部就绪 | 收敛 `10.62s` 处 `pmic-spmi 1-0d` 与 `qcom-rpmh-regulator` 超时调压掉电；调通 initramfs RNDIS/屏显 shell |
-| **UniXNU 适配**<br>(`ios-27.0.1-24A446`, `iPhone17,2`, `arm64e`, `xnu-12377`) | **已进 iOS 27 实机锁屏！Stage-3 Batch 1 实机通关，Batch 2 + Stage-4A GPU 并行合入** | • **R10b 里程碑**：实机跑穿跑码 → Apple Logo → **稳定驻留 iOS 27 锁屏**（零 Panic）<br>• **Stage-3 Batch 1 (R11d 实机验证)**：**6.00 GiB RAM** (`1,524,940` 空闲页)、**Write-Combine GOP 提速 384×** (`356 ms → 928 us`, `14.1 GB/s`)、**`AppleSmartBattery` 上线**、`[nx-hw]` 实测 `GCC wrap4` 5 路时钟开启成功并定位 `spi19 fw=0` 与 `cmd-db` 偏移<br>• **Stage-3 Batch 2 (R12b CI)**：Plan B/C v2 + 运行时接管 `IOHIDDevice`（207 槽 `24A446` PAC 实证）+ 物理侧键 (`TLMM 101` Vol+ / `TLMM 188` Home) + Synaptics TCM SPI19 触控（内嵌实机 `qupfw_a.img` SPI 微码加载器 + 修复 `cmd-db`）+ **`ArmCpu` GICv3.1 `ESPI` (`INTID 4096..5119`)**<br>• **Stage-4A GPU (R13 CI)**：已从 `images/super.img:/vendor_a/firmware/` 无损提取并 SHA-256 固化全部 4 份实机 **`gen81100_*`** 固件，合入 **`Nx819jGpu`**（SM8975 Adreno 850v2 `0x44051401` 时钟/CX GDSC/SMMU v500/GMU/ESPI 分级拉起） | 实机验证 R12b（触控/侧键/Plan C v2）与 R13（Adreno 850v2 Stage-4A-2 时钟+CX+SMMU+GMU+ESPI），随后合入 Stage-4A-3 GMU 冷启 + HFI + SQE/CP + `AdrenoMetal` |
+| **UEFI 引导与本地热迭代底座**<br>(`BootMenu.efi` + `sfb_autoloop.py` + `inject_gpu_fw.py`) | **成熟稳固** | • 4K UFS 6-LUN 读写、`SfbMemFixupLib` (8.7 GiB TZ DDR 合并)、`ramoops@0xD7D00000` 25 MiB/s 秒抓<br>• **`sfb_autoloop.py`**：2s 按键取消保护窗 + `oem esp-write` (9s 推全包 / 0.8s 改配置) + `soak-boot` 无损 PSCI 采日志（强制 LF + `timeout = 0`）<br>• **`tools/inject_gpu_fw.py`**：本地 4s 将 4 份实机签名 `gen81100_*` 固件经 SHA-256 校验注入 `kernel.macho` 384 KiB 槽位，**零闭源固件入库、零重编试固件**<br>• **日常零误杀**：已移除 `nx-wdog`/`nx-exc-reboot`，设 `timeout = 0` 直启 `xnu` | 持续作为免拆机迭代底座 |
+| **无损分区与 42 GiB 持久存储**<br>(`LUN4` + `LUN0`) | **已通关** | • `efi_esp` (512 MiB) + `ios_userdata` **`64.00 GiB`** (`LBA 44247808..61025023`)<br>• `OS` + `SystemCryptex` + `42 GiB Data` 3 卷 APFS 持久化正常挂载（无需 `data-reset=1`） | 稳定复用 |
+| **UniXNU iOS 27 核心底座**<br>(`24A446`, `iPhone17,2`, `arm64e`, `xnu-12377`) | **已进实机锁屏 (零 Panic)** | • 8 核 Oryon SMP、**6.00 GiB RAM**、**GOP Write-Combine 提速 384×** (`928 us`)、GICv3.1 **`ESPI (4096..5119)`** 实机验证 (`4464/4465 rc=0 rb=a003`)、`AppleSmartBattery` 上线、稳定驻留 iOS 27 锁屏 | 锁屏黑屏缺壁纸/大时钟是 iOS 27 Liquid Glass 强依赖 Metal GPU 合成导致，需 Stage-4 GPU 点亮 |
+| **Stage-3 人机交互**<br>(`Nx819jInput` + `Nx819jRpmh` + `Nx819jHidDevice`) | **R14-A 破局 → R15 临门一脚** | • 运行时接管 `IOHIDDevice`（207 槽 `24A446` PAC 实证）成功发布 HID 设备<br>• **RPMh DRV-2 (`apps_rsc@0x18920000`, RSC v4.5)** 一次跑通：**`L4B_E0 (1.8V)` & `L14B_E0 (3.2V)` 均返回 `rc=0 cs=10101/10101/10101`**<br>• **SPMI v8 PON (`ver=80050000`)** 精准命中 `pon_hlos` (`apid=497, raw=80000013, type=01, sub=09, rt=10`)<br>• **R15 修复**：SPMI PON 放行 `type=01/sub=09`（点亮 Home 锁屏键 + Vol- + Vol+）；Synaptics SPI 读改为全双工发送 **`0xFF`**（对齐 `PaganiInput.cpp:118`） | 实机验收 R15 触控与 Home/Vol+/Vol- 按键；随后按需微调 HID 报告/坐标与 ESPI 中断 |
+| **Stage-4A 原生 GPU**<br>(`Adreno 850v2`, `0x44051401`, `ubwc=6`) | **R14-A PLL0 锁定 → R15 冲刺 GMU 冷启** | • R14-A 实机确认：`speedbin=0x150`、完整 `cmd-db` ARC (`gfx/gmxc/cx/mx.lvl`) 与 BCM (`SH0/MC0/ACV/CN0`)、**`GPU_CC_PLL0` (Taycan EHA-T `788 MHz`) 一次锁定 (`d0000005`)**、`CX=1`、`HUB/GMU RCG=1`、`AHB/SMMU/HCX/MNOC=1`、SMMU-v500 (`24 smrg, 21 cb`)、`ESPI 4464/4465` 挂接成功<br>• **R15 修复**：补齐 RPMh `MX/CX` ARC 投票 + `CX/GMU/MXG BCR` 解复位 + SM8975 专属 **`gpu_cc_mxg_gdsc (0x961c)` & `gpu_cc_mxg_ahb_clk (0x9744)`** + 共享 RCG 标准时序，解锁 `gmu=1` | R15 实机验收 `gmu=1` → 当场本地注入 `gen81100_gmu.bin` 跑 **`nx-gpu=3` GMU CM3 冷启 + `HFI_CTRL_INIT`** → 进入 Stage-4A-4 HFI/GX/SQE/CP + `AGXAccelerator` / `Turnip a8xx` |
+| **主线 Linux 7.4+**<br>(`hawi-redmagic-nx819j.dts`) | **暂缓 (已进内核 `10.62s`)** | 8 核 SMP、GICv3.1 ESPI、SMEM、`efifb0`、`ramoops` 就绪；卡 `10.62s` regulator 调压 | 暂缓，全力聚焦 iOS 27；恢复时先补 `regulator_ignore_unused` |
 
 ---
 
@@ -57,7 +72,9 @@
 | **U16** | **R8**：`nx819j watchdog launch policy failed: 16 @kern_exec.c:9184` (`NativeRamBlock: the persistent store holds no Data of this seed`) | 首次启用 `ios_userdata` 尾部 42 GiB 持久 `Data` 卷必须执行**一次性 `data-reset=1`** 将种子写入持久区 | 用 `sfb_autoloop.py push-file` 0.8 秒热推带 `data-reset=1` 的 `unixnu.toml`（零 CI），一次引导即完成 42 GiB `Data` 初始化并拉起 `/sbin/launchd`；之后恢复干净配置无需再设 | *(热配置实机验证)* |
 | **U17** | **R8 (`data-reset=1`)**：进入 `/sbin/launchd` 后报 `Sandbox` `called an unmapped kernel function from 0xfffffff00a903124` | 审计全部 253 个 kext 的 GOT 发现全内核仅剩 21 处未映射 GOT，其中 `Sandbox` (`0x83c23c0`) 与 `APFS` (`0x83d63f8`) 唯一缺口指向同一内核函数 **`_thread_tid`**（顺带同步覆盖 `AppleM2ScalerCSCDriver`/`IOAVFamily`/`IOHDCPFamily` 共 5 个 kext） | 在 `port_24a446_iphone17.py` 新增 `augment_iphone_got_anchors()` 从 `kernelcache.decompressed` 交叉核验并注入 `_thread_tid`（含 `original_size`/`original_sha256`）；R9b 实机一口气跑穿 20+ 用户态守护进程与 `FIPSPOST_USER` 24/24 | `fb445c9`<br>`dc0122a` |
 | **U18** | **R9b**：跑完 `launchd_cache_loader` 后启动 `init_exclavekit` 报 `"AMFI: failed to create OSDictionary copy: 14" @OSEntitlements.cpp:863` | 反汇编 `0xfffffff00921d300` 实锤 CoreEntitlements DER 迭代器检查 `sp & ((1 << unixnu_kernel_stack_shift) - 1) < 0x80`；此前仅在 `arm_init.c` 导出了静态值 `15`，却未同步修改 `osfmk/kern/stack.c` 的 `stack_addr_mask`（仍为 16 KiB 对齐），导致跨 `0x8000` 边界的 4K 内核栈误报栈溢出 | 合入 `nx819j-kernel-stack-alignment.patch`（`UniXNU-sheng` 正式 `stack.c` 32 KiB 含 3 护卫页对齐 + `SECURITY_READ_ONLY_LATE(uint32_t) unixnu_kernel_stack_shift`）及 `nx819j-oryon-19m2-rtclock.patch`；R10 实机直接跑穿 `Early boot complete` 并拉起 105+ 系统守护进程 | `c514532` |
-| **U19** | **R10**：`backboardd` 调用 `IOMobileFramebufferUserClient::s_map_display_type` 后报 `PAC failure from kernel with IA key while branching to x9 at pc 0xfffffff00a181c3c` | `IOMobileGraphicsFamily` 通过基类 `IOMobileFramebuffer*` 调用 slot `216 (+0x6c0)` 时传入基类 PAC diversity `0xbd70`；而 `IOMobileFramebufferLegacy` 虚表中 4 个 `__cxa_pure_virtual` 槽位（`214/216/257/258`）在原厂镜像中带的是占位 diversity (`0xd5cf/0x7dc3/0xf329/0xcd03`)，`build_nx819j_legacy_display_27.py` 直接沿用了它们 | 1. 4 秒本地热修 R10 `kernel.macho` `__ZTV19NativeLegacyDisplay` 这 4 个 16-bit PAC diversity (`214->0xb486, 216->0xbd70, 257->0x358b, 258->0xe1af`) 推入 **R10b**，实机越过该调用且 **60s+ 零 Panic 存活**；<br>2. 同步固化至 `build_nx819j_legacy_display_27.py`（凡 `target_va not in family_range` 的纯虚槽强制继承基类 `IOMobileFramebuffer` diversity） | *(本次提交)* |
+| **U19** | **R10**：`backboardd` 调用 `IOMobileFramebufferUserClient::s_map_display_type` 后报 `PAC failure` (`0xfffffff00a181c3c`) | `IOMobileFramebufferLegacy` 虚表 4 个纯虚槽（`214/216/257/258`）原厂为占位 diversity，通过基类指针调用时必检基类 diversity | 固化进 `build_nx819j_legacy_display_27.py`（纯虚槽继承基类 diversity）；实机零 Panic 进锁屏 | `631e027` 前已固化 |
+| **U20** | **R14-A**：卡 UniXNU 菜单无法继续引导 | `unixnu.toml` `timeout=5` 期间读到残留按键即永久取消倒计时，而红魔 UEFI 电源键不发 `CR`/`SCAN_SUSPEND`；且 Windows `sfb_autoloop.py` 写了 CRLF | `board.toml` 设 `timeout = 0`（`Menu.c:152` 零延迟直启 `xnu`）；`sfb_autoloop.py` 强制 LF + `timeout = 0` | *(R15)* |
+| **U21** | **R14-A**：SPMI v8 PON 漏识 `pon_hlos`、Synaptics SPI19 读回全 0、Adreno 850v2 `gmu=0(88002001)` | 1. SM8975 PMK8850 `pon_hlos@1300` (`apid=497`) 为 `PON_GEN3` (`type=01/sub=09`) 而非 `08`；<br>2. Synaptics TCM SPI 读必须全双工在 MOSI 发送 **`0xFF`**（`PaganiInput.cpp:118`），`RX_ONLY` 发 `0x00` 致芯片静默；<br>3. GPU 缺 RPMh `MX/CX` ARC 投票、`BCR` 解复位、SM8975 专属 `gpu_cc_mxg_gdsc (0x961c)` + `gpu_cc_mxg_ahb_clk (0x9744)` 及共享 RCG 时序 | 1. `Nx819jInput.cpp` 放行 `01/09`（点亮 Home + Vol-）并改 `s3910SpiRead` 为全双工 `0xFF`；<br>2. `Nx819jGpu.cpp` 补齐 RPMh `MX/CX` 投票 + `BCR` + `MXG GDSC/AHB` + `clk_rcg2_shared_ops` 时序 | *(R15)* |
 
 ---
 
@@ -77,21 +94,18 @@
 
 ---
 
-### 2.4 UniXNU 后续接力路线图（Stage-2 收官 → Stage-3 → Stage-4）
+### 2.4 UniXNU 后续接力路线图（Stage-3 收官 → Stage-4A 原生 Metal GPU）
 
-> **深度实证避坑与 GPU 跨代架构调研**：完整故障树与 SM8850/SM8750/SM8975 原生 Metal GPU 路线见 **[docs/UNIXNU_STAGE2_TO_GPU_KB.md](UNIXNU_STAGE2_TO_GPU_KB.md)**。
+> **深度实证避坑与 GPU 跨代架构调研**：完整实证细节与 SM8975 `Adreno 850v2` 寄存器/OPP/固件表见 **[docs/UNIXNU_STAGE2_TO_GPU_KB.md](UNIXNU_STAGE2_TO_GPU_KB.md)**。
 
-1. **【Stage 2 — R10b 实机突破，收官验证】**：
-   - 确认 R10b 在红魔 12 OLED 上的最终图形画面（Apple Logo / SpringBoard）；如需验证首帧退休计数，可 0.8 秒热推 `unixnu.toml` 切 `nx-wdog-goal=3`；
-   - 顺次触发一轮干净 CI 验证已固化进 `build_nx819j_legacy_display_27.py` 的 4 槽 PAC diversity 修复（此后无需手工热修）。
-2. **【Stage 3 — 中断底座与人机交互】**：
-   - **首要底座**：为 `ArmCpu` 补齐 **GICv3.1 ESPI (`INTID = 4096 + N`)** 支持——一举解锁 UFS (`ESPI 329`)、触控 (`ESPI 920`)、UART7 (`ESPI 899`) 及后续 GPU/GMU 全部 4 路中断 (`ESPI 364/144/368/369`)；
-   - **触控与按键**：复用 `QcomGeniSpi` (`spi19 @ 0x01a80000`, 19.2MHz) + Synaptics TCM SPI（`IRQ = TLMM 158`, `RST = TLMM 66`, `vdd = L4B 1.8V`, `avdd = L14B 3.2V`，`TLMM = 0x0f100000`）+ GPIO 按键（`vol_up = TLMM 101`, 竞技键 `TLMM 188`）；
-   - **大内存与 Oryon 优化**：参考 `5aaee9/tb322fc-unixnu-macos` 与 `yzddmr6/onepluspad-2pro-macos`，引入 `adt-memory-banks.patch` 扩展至 12–14.8 GiB RAM 及 `0003-oryon-wfi` 消除 WFI set/way L1D 刷缓存风暴。
-3. **【Stage 4 — 原生 Metal GPU 驱动 (`Adreno 850v2`, `chipid=0x44051401`)】**：
-   - 已从 `images/vendor_boot_a.img` 实锤 SM8975 GPU 为 **`Adreno850v2` (`qcom,adreno-gpu-gen8-11-1`, `0x44051401`, `ubwc-mode=6`, 3-slice)**，与 SM8850 Adreno 840 (`0x44050a31`) / SM8750 Adreno 830 (`0x44050001`) 同属 Gen8 (`a8xx`) 家族；
-   - **Stage-4A**：参考 `ShueiTsuki/data-a-live` (SM8850)、`lenzhang/UniXNU-xiaomipad8pro` (SM8750) 与 `5aaee9/tb322fc-unixnu-macos` (SM8750P + `DramStage1.h` 36-bit Stage-1 SMMU)，先走 `NativeAdrenoABI v2` + `AdrenoMetal` + `metal2vulkan` + Mesa `Turnip a8xx`（离线用 `drm-shim` 校验全部 iOS 27 `QuartzCore` 着色器）；
-   - **Stage-4B**：稳定后再将 `UniXNU/NativeMetal` (`pm4-a740`) 扩展为 `pm4-a850`，切换零 Vulkan/Turnip 纯原生 Metal 管线。
+1. **【Stage 3 收官 — R15 实机验收人机交互】**：
+   - 验收 Synaptics TCM SPI19 触控（全双工 `0xFF` TX + `L4B_E0 1.8V` / `L14B_E0 3.2V` RPMh 上电）与物理按键（Home 锁屏键 + Vol- 经 SPMI v8 PON `apid=497` `type=01/sub=09`，Vol+ 经 `TLMM 101`）；
+   - 如触控成功识别但划不动，再按 `PaganiInput/S3910` 核对 `Touch Valid (0x47)` / `Contact Count` / HBP→LBP 切换；
+   - 后续切换 ESPI 中断驱动 + `0003-oryon-wfi` 降发热，并接 ADSP GLINK `qcom_battmgr` 替换静态假电池。
+2. **【Stage 4A — Adreno 850v2 (`0x44051401`) 原生 Metal 攻坚】**：
+   - **Stage-4A-2b/3 (R15 实机)**：验收 `gmu=1` → 用 `tools/inject_gpu_fw.py` 4 秒本地注入 `gen81100_gmu.bin` 实测 `nx-gpu=3`（SMMU CB2 + GMU CM3 冷启动 + `HFI_CTRL_INIT`）；
+   - **Stage-4A-4 (内核 GPU 通关)**：使用 R14-A 实机采回的完整 `cmd-db` ARC/BCM 表 + `vendor_boot` GPU OPP/BW 表，发齐 Gen8 HFI（`MSG_TABLE id 15` / `BW_TABLE id 3` / `CORE_FW_START id 14` / `START id 10`）+ `qcom_scm_gpu_init_regs (0x9)` → `OOB_GPU` 拉起 GX → `ZAP` + `SQE/AQE` → `CP` Ring 首条 Fence，并无缝对接社区 **`NativeAdrenoABI v2` + `AGXAccelerator`**；
+   - **Stage-4A-5 (用户态 Metal 点亮)**：走路线 A（`NativeAdrenoMetal.bundle` + `metal2vulkan` + Mesa `Turnip a8xx` 注册 `0x44051401`，先在 Linux 用 `drm-shim` 离线验着色器，解决系统/Cryptex 注入与沙盒/AMFI），点亮 iOS 27 完整锁屏壁纸、大时钟与 60/120fps 桌面！
 
 ---
 
@@ -156,7 +170,12 @@
 10. **ARM64e C++ 虚表 PAC 陷阱 — 纯虚函数槽位必须继承声明基类 Diversity（R10 血泪教训）**：
    - 在 Apple `IOMobileGraphicsFamily` 中，`IOMobileFramebufferLegacy` 的 4 个 `__cxa_pure_virtual` 槽位（`214/216/257/258`）在虚表里填的是占位 diversity（如 `0x7dc3`），但 `IOMobileFramebufferUserClient` 通过基类 `IOMobileFramebuffer*` 调用时固定校验声明基类 `IOMobileFramebuffer` 的 diversity（`0xbd70`）。子类合成虚表（`NativeLegacyDisplay`）对所有纯虚槽必须取基类 diversity，切勿照抄子类占位值！
 11. **善用本地 4 秒二进制热修与 0.8 秒配置热推，把 CI 留给结构性代码改动**：
-   - `kernel.macho` 在 `efi_esp` 上不校验签名（只由 `vroot` 校验 `SystemOS`），验证单个 PAC diversity / GOT 绑定改动时可直接本地改写 `kernel.macho` 4 秒推上真机验证，确认生效后再固化进源码跑干净 CI，开发效率提升 100×！
+   - `kernel.macho` 在 `efi_esp` 上不校验签名（只由 `vroot` 校验 `SystemOS`），验证单个 PAC diversity / GOT / GPU 固件注入时可直接本地改写 `kernel.macho` 4 秒推上真机验证。
+12. **绝不盲猜硬撞：3 分钟查实证胜过 3 轮盲编（R14-A 实证）**：
+   - `UniXNU.efi` `timeout=0` 可彻底规避 UEFI 按键误触卡菜单；
+   - SM8975 PMK8850 SPMI v8 PON (`apid=497`, `PPID=0x013`) 的 `PERPH_TYPE=0x01 / SUBTYPE=0x09`（不是老代 `0x08`）；
+   - Synaptics TCM SPI 读操作必须全双工在 MOSI 发送 `0xFF`，`RX_ONLY` 发 `0x00` 会直接让控制器静默；
+   - SM8975 GPUCC 除 `CX_GDSC (0x9080)` 外独有 `MXG_GDSC (0x961c)` + `MXG_AHB (0x9744)`，且启用 `788 MHz` GMU 前必须经 RPMh 对 `mx.lvl`/`cx.lvl` 投档并解复位 `CX/GMU/MXG BCR`。
 
 ---
 
