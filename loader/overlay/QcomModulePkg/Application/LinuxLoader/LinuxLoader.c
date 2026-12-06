@@ -47,6 +47,7 @@
 
 #if !defined(SFB_MINIMAL_BUILD) || (SFB_MINIMAL_BUILD == 0)
 #include "SfbDiagUi.h"
+#include "SfbAutoLoop.h"
 #include "SfbLogFs.h"
 #include "SuperFbMenu.h"
 #include <Library/SfbHwDiag.h>
@@ -204,21 +205,46 @@ RunSuperfastbootSession (
   Lines[1] = L"Cmds: getvar / flash / erase / fetch / boot / reboot";
   Lines[2] = L"Exit on-device: Power (Return to Boot Menu)";
 #else
-  Lines[1] = L"Fetch: <part> | lun0..5 | gpt0..5 | ramoops | hwdiag | readbuf";
-  Lines[2] = L"OEM: help | hwdiag | parts | read | dump | refresh | edl | exit";
+  Lines[1] = L"Fetch: <part>|lun0..5|gpt0..5|ramoops|hwdiag | Push: oem esp-write";
+  Lines[2] = L"OEM: boot-efi | esp-write | esp-rm | auto-sfb | refresh | edl | exit";
 #endif
   Lines[3] = L"Exit: Power (Return to Menu)  |  Host: fastboot oem exit";
 
-  UiDrawStatusScreen (UiAccentGreen, L"SUPERFASTBOOT MODE",
-                      L"WAITING FOR FASTBOOT HOST",
-                      Lines, 4,
-                      L"POWER: RETURN TO MENU   |   HOST: fastboot oem exit");
+  while (TRUE) {
+    UiDrawStatusScreen (UiAccentGreen, L"SUPERFASTBOOT MODE",
+                        L"WAITING FOR FASTBOOT HOST",
+                        Lines, 4,
+                        L"POWER: RETURN TO MENU   |   HOST: fastboot oem exit");
 
-  Status = FastbootInitialize ();
-  UiSettleAndDrainKeys (200);
-  if (EFI_ERROR (Status)) {
-    UiShowNotice (L"SUPERFASTBOOT FAILED",
-                  L"FastbootInitialize returned an error.", Status, TRUE);
+#if !defined(SFB_MINIMAL_BUILD) || (SFB_MINIMAL_BUILD == 0)
+    SfbRegisterAutoLoopFastbootCmds ();
+#endif
+    Status = FastbootInitialize ();
+    UiSettleAndDrainKeys (200);
+    if (EFI_ERROR (Status)) {
+      UiShowNotice (L"SUPERFASTBOOT FAILED",
+                    L"FastbootInitialize returned an error.", Status, TRUE);
+      break;
+    }
+
+#if !defined(SFB_MINIMAL_BUILD) || (SFB_MINIMAL_BUILD == 0)
+    {
+      CHAR16      BootPath[SFB_PATH_CHARS];
+      EFI_HANDLE  EspVol = NULL;
+
+      if (SfbConsumePendingBootPath (BootPath, ARRAY_SIZE (BootPath))) {
+        Status = SfbLocateEspVolume (&EspVol);
+        if (!EFI_ERROR (Status)) {
+          Status = SfbLaunchEfiFile (EspVol, BootPath, L"PC Remote EFI Boot");
+        }
+        UiShowNotice (L"REMOTE EFI RETURNED",
+                      BootPath, Status, FALSE);
+        gBS->Stall (1500 * 1000);
+        continue;
+      }
+    }
+#endif
+    break;
   }
 }
 
@@ -320,6 +346,10 @@ RunUnifiedRescueMenu (
 
   UnicodeSPrint (Subtitle, sizeof (Subtitle),
                  L"PRODUCT: %a   [FULL MULTIBOOT-DEV]", PRODUCT_NAME);
+
+  if (SfbCheckAutoSuperfastboot ()) {
+    RunSuperfastbootSession ();
+  }
 
   while (TRUE) {
     INTN  Chosen = UiRunChoiceMenu (L"SM8975 EFI LOADER", Subtitle,
