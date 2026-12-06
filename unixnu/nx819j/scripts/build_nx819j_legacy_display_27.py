@@ -514,6 +514,7 @@ public:
         skip_exact = {
             "-fno-rtti", "-fno-exceptions", "-fapple-kext", "-fno-use-cxa-atexit",
             "-fvisibility-inlines-hidden", "-nostdinc++", "-fcxx-exceptions", "-fno-cxx-exceptions",
+            "-xc++", "--driver-mode=g++", "-fsized-deallocation", "-fc++-static-destructors=none",
         }
         while idx < len(args):
             val = args[idx]
@@ -531,7 +532,7 @@ public:
                 idx += 1
             elif val.startswith("-std="):
                 cmd.append("-std=gnu11")
-            elif val in skip_exact or val.startswith(("-W", "-stdlib=", "-fstrict-vtable", "-fobjc")):
+            elif val in skip_exact or val.startswith(("-W", "-stdlib=", "-fstrict-vtable", "-fobjc", "-fc++")):
                 pass
             else:
                 cmd.append(val)
