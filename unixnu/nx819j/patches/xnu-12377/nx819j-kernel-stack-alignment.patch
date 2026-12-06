@@ -1,0 +1,53 @@
+Subject: [PATCH] nx819j: align 4 KiB guarded kernel stacks and export unixnu_kernel_stack_shift from stack.c
+
+Taken from UniXNU-sheng (osfmk/kern/stack.c): aligns the entire guarded kernel stack
+allocation (kernel_stack_size + 3 guard pages) to a power-of-two boundary (32 KiB) so
+sp & ((1 << unixnu_kernel_stack_shift) - 1) never drops below 0x80 inside a valid stack.
+Fixes "AMFI: failed to create OSDictionary copy: 14" @OSEntitlements.cpp:863 during
+launchd early boot. Removes the temporary arm_init.c stub definition.
+
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -355,8 +355,6 @@ static uint64_t g_nx819j_boot_ttbr1;
+ static volatile uint32_t g_nx819j_ramoops_pos;
+ static volatile uint32_t g_nx819j_ramoops_ready;
+ static volatile uint32_t g_nx819j_panic_reboot;
+-__attribute__((used)) const unsigned int unixnu_kernel_stack_shift = 15;
+-static const void *const __attribute__((used)) g_nx819j_keep_stack_shift = &unixnu_kernel_stack_shift;
+ 
+ void nx819j_ramoops_putc(char c);
+ void nx819j_ramoops_puts(const char *s);
+diff --git a/osfmk/kern/stack.c b/osfmk/kern/stack.c
+--- a/osfmk/kern/stack.c
++++ b/osfmk/kern/stack.c
+@@ -154,6 +154,13 @@ roundup_pow2(vm_offset_t size)
+ static vm_offset_t stack_alloc_internal(void);
+ static void stack_free_stack(vm_offset_t);
+ 
++/*
++ * log2 of the stack allocation alignment (stack_addr_mask + 1). Original components measure the stack room left as
++ * sp & ((1 << shift) - 1) and read PAGE_SHIFT_CONST for the shift, which is right only where the lower guard pages
++ * keep the stack base aligned (16 KiB pages). XnuPrelink binds those reads here (reviewed sites in its fixtures).
++ */
++__attribute__((used)) SECURITY_READ_ONLY_LATE(uint32_t) unixnu_kernel_stack_shift;
++
+ static void
+ stack_init(void)
+ {
+@@ -173,8 +180,14 @@ stack_init(void)
+ 		    (void *) kernel_stack_size, PAGE_SIZE);
+ 	}
+ 
+-	stack_addr_mask = roundup_pow2(kernel_stack_size) - 1;
++	/*
++	 * Align the whole allocation (two guard pages below the stack, one above) rather than the stack size alone:
++	 * with 4 KiB pages the stack then starts at least 8 KiB above an aligned address, so sp & stack_addr_mask
++	 * never comes near zero inside a stack (see unixnu_kernel_stack_shift).
++	 */
++	stack_addr_mask = roundup_pow2(kernel_stack_size + ptoa(3)) - 1;
+ 	kernel_stack_mask = ~stack_addr_mask;
++	unixnu_kernel_stack_shift = (uint32_t)__builtin_ctzl(stack_addr_mask + 1);
+ }
+ STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, stack_init);
+ 
