@@ -585,14 +585,17 @@ public:
 
     drv_dir = device_dir / "drivers"
     gpu_dir = device_dir / "gpu"
-    for req_name in ("GeniSpi.c", "Nx819jS3910.c", "Nx819jHidDevice.cpp", "Nx819jInput.cpp"):
+    for req_name in ("GeniSpi.c", "Nx819jS3910.c", "Nx819jHidDevice.cpp", "Nx819jRpmh.cpp", "Nx819jInput.cpp"):
         require((drv_dir / req_name).is_file(), f"Missing driver source {drv_dir / req_name}")
-    require((gpu_dir / "Nx819jGpu.cpp").is_file(), f"Missing GPU source {gpu_dir / 'Nx819jGpu.cpp'}")
+    for req_name in ("Nx819jGpuFwSlot.c", "Nx819jGpu.cpp"):
+        require((gpu_dir / req_name).is_file(), f"Missing GPU source {gpu_dir / req_name}")
     inc_flags = ("-I", str(drv_dir), "-I", str(gpu_dir), "-I", str(out_dir))
     compile_c(drv_dir / "GeniSpi.c", out_dir / "GeniSpi.o", inc_flags)
     compile_c(drv_dir / "Nx819jS3910.c", out_dir / "Nx819jS3910.o", inc_flags)
     compile_cpp(drv_dir / "Nx819jHidDevice.cpp", out_dir / "Nx819jHidDevice.o", inc_flags)
+    compile_cpp(drv_dir / "Nx819jRpmh.cpp", out_dir / "Nx819jRpmh.o", inc_flags)
     compile_cpp(drv_dir / "Nx819jInput.cpp", out_dir / "Nx819jInput.o", inc_flags)
+    compile_c(gpu_dir / "Nx819jGpuFwSlot.c", out_dir / "Nx819jGpuFwSlot.o", inc_flags)
     compile_cpp(gpu_dir / "Nx819jGpu.cpp", out_dir / "Nx819jGpu.o", inc_flags)
 
     probe_src = ROOT / "kits/sheng/LegacyDisplayProbe.cpp"
@@ -919,7 +922,9 @@ extern "C" void nx819j_stage3_peripherals_start(void) {
         out_dir / "GeniSpi.o",
         out_dir / "Nx819jS3910.o",
         out_dir / "Nx819jHidDevice.o",
+        out_dir / "Nx819jRpmh.o",
         out_dir / "Nx819jInput.o",
+        out_dir / "Nx819jGpuFwSlot.o",
         out_dir / "Nx819jGpu.o",
         gop_late,
         out_dir / "KeyStoreProbe.o",
