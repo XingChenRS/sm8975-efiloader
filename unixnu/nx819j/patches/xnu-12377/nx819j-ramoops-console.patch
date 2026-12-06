@@ -2,7 +2,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
 index ec136cc..a71195f 100644
 --- a/osfmk/arm/arm_init.c
 +++ b/osfmk/arm/arm_init.c
-@@ -340,6 +340,91 @@ arm_auxkc_init(void *mh, void *base)
+@@ -340,6 +340,93 @@ arm_auxkc_init(void *mh, void *base)
  #endif /* defined(HAS_APPLE_PAC) */
  }
  
@@ -15,6 +15,8 @@ index ec136cc..a71195f 100644
 +static uint64_t g_nx819j_boot_ttbr1;
 +static volatile uint32_t g_nx819j_ramoops_pos;
 +static volatile uint32_t g_nx819j_ramoops_ready;
++__attribute__((used)) const unsigned int unixnu_kernel_stack_shift = 15;
++static const void *const __attribute__((used)) g_nx819j_keep_stack_shift = &unixnu_kernel_stack_shift;
 +
 +void nx819j_ramoops_putc(char c);
 +void nx819j_ramoops_puts(const char *s);
@@ -94,7 +96,7 @@ index ec136cc..a71195f 100644
  /*
   *		Routine:		arm_init
   *		Function:		Runs on the boot CPU, once, on entry from iBoot.
-@@ -357,7 +442,12 @@ arm_init(
+@@ -357,7 +444,12 @@ arm_init(
  	DTEntry chosen = NULL;
  	unsigned int dt_entry_size = 0;
  
@@ -107,7 +109,7 @@ index ec136cc..a71195f 100644
  
  	arm_static_if_init(args);
  
-@@ -376,7 +466,9 @@ arm_init(
+@@ -376,7 +468,9 @@ arm_init(
  	BootCpuData.jop_key = ml_default_jop_pid();
  #endif /* defined(HAS_APPLE_PAC) */
  
@@ -117,7 +119,7 @@ index ec136cc..a71195f 100644
  	boot_progress_init();
  
  #if __arm64__
-@@ -460,6 +552,7 @@ arm_init(
+@@ -460,6 +554,7 @@ arm_init(
  	}
  #endif
  
@@ -125,7 +127,7 @@ index ec136cc..a71195f 100644
  	ml_parse_cpu_topology();
  
  
-@@ -483,6 +576,7 @@ arm_init(
+@@ -483,6 +578,7 @@ arm_init(
  	thread->machine.pcpu_data_base_and_cpu_number =
  	    ml_make_pcpu_base_and_cpu_number(0, BootCpuData.cpu_number);
  	machine_set_current_thread(thread);
@@ -133,7 +135,7 @@ index ec136cc..a71195f 100644
  
  	/*
  	 * Preemption is enabled for this thread so that it can lock mutexes without
-@@ -571,8 +665,11 @@ arm_init(
+@@ -571,8 +667,11 @@ arm_init(
  	gDramSize = *dram_size;
  	pmap_first_pnum = (ppnum_t)atop(gDramBase);
  
@@ -145,7 +147,7 @@ index ec136cc..a71195f 100644
  	boot_progress_stage("arm_vm_init returned");
  
  	if (debug_boot_arg) {
-@@ -691,6 +788,7 @@ arm_init(
+@@ -691,6 +790,7 @@ arm_init(
  	 * against string vulnerabilities
  	 */
  	__stack_chk_guard &= ~(0xFFULL << 8);
