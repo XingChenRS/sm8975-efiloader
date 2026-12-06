@@ -12,13 +12,13 @@
 | **UEFI 引导与诊断底座**<br>(`BootMenu.efi` + `sfb_fetch.py`) | **已稳定闭环** | 4K UFS 6-LUN 读写、USB MSC 热刷新、`SfbMemFixupLib` (8.7 GiB TZ DDR 合并 + `MemoryAttribute`)、`hwdiag`、`ramoops@0xD7D00000` 25 MiB/s 秒抓 | 持续作为双系统免拆机调试底座 |
 | **无损分区与大容量存储**<br>(`LUN4` + `LUN0`) | **已就绪校验** | • **LUN4 尾区 (`plan_multiboot_gpt.py`)**：`efi_esp` (512 MiB) + `alt_os` (1981 MiB) 已刷入实机工作<br>• **LUN0 扩容 (`plan_lun0_ios_gpt.py`)**：`userdata` 缩至 `147.94 GiB` + 切出 `ios_userdata` **`64.00 GiB`** 已生成并完成 CRC32 (`0x52081d2f`) 校验 | 待内核等根卷验证通过后，刷入 LUN0 64G GPT 并导入 `SHNGROOT` 镜像 |
 | **主线 Linux 适配**<br>(`7.4.0-rc5`, `hawi-redmagic-nx819j.dts`) | **已进内核 (`10.62s`)** | EFI Stub 启动、`efifb0` earlycon、`pstore/ramoops`、PSCI v1.1、GICv3.1 (`988` SPI + `1024` ESPI)、8 核 Oryon SMP、19.2MHz Arch/MMIO Timer、SMEM 全部就绪 | 收敛 `10.62s` 处 `pmic-spmi 1-0d` 与 `qcom-rpmh-regulator` 超时调压掉电；调通 initramfs RNDIS/屏显 shell |
-| **UniXNU 适配**<br>(`ios-27.0.1-24A446`, `iPhone17,2`, `arm64e`, `xnu-12377`) | **已进 XNU Kext 初始化后期** | 跑穿 `_start` → `MMU+PAC` → `arm_init` → `VM` (`493k` 页) → 8 核注册 → `corecrypto` (17 项 FIPS POST 全过) → `IONVRAM` → `AppleImage4` → `AMFI` (`Booted in a VM`) → `MACH Reboot` | 最新包 (`cd4b434`) 已全量绑定 `2,469` 函数（修复 `Sandbox` `_zone_id_require`），待上机验证跨过 `Sandbox` 进 `IOKit` + `bsd_init` 等根卷 |
+| **UniXNU 适配**<br>(`ios-27.0.1-24A446`, `iPhone17,2`, `arm64e`, `xnu-12377`) | **Stage-1 纯内核 100% 零 Panic 通关 → 已进入 Stage-2 根挂载与桌面显示** | 跑穿 `corecrypto` → `IONVRAM` → `AppleImage4` → `AMFI` (Developer Mode) → **`Sandbox` / `vnguard`** → **BSD (`DLIL`/`Skywalk`/`lo0`)** → **`apfs v3288.2.1`** → **8 颗 Oryon 核心 (`cpu 0..7`) 全部 PSCI 唤醒上线** → 干净停在 `Waiting on IOMedia UUID E3F4AED0-...` (`dumps/unixnu_run3_ramoops.txt`) | Stage-2 已合入轮询 `ShengUfs` (`0x02e00000` SMMU, `gcc-hawi`, `ios_userdata` 隔离) + `VerifiedRoot` + `42G Data Seed` + `IOMobileFramebufferLegacy`，同步在本地构建 `ios_userdata` `SHNGROOT` 刷机镜像 |
 
 ---
 
 ## 2. UniXNU (`ios-27.0.1-24A446` / `iPhone17,2` / `arm64e`) 详细台账
 
-### 2.1 实机已验证通过的启动链路（证据见 `dumps/unixnu_run2_ramoops.txt`）
+### 2.1 实机已验证通过的启动链路（Stage-1 零 Panic 通关，证据见 `dumps/unixnu_run3_ramoops.txt`）
 1. **汇编早启 (`start.s`)**：`DarwinBoot.efi` 在 `0x8C0000000` 连续大内存块分配 `2 GiB` 窗口移交 `_start` → 构建 `_bootstrap_pagetables` → 开启 `SCTLR_EL1_DEFAULT`（MMU + I/D-Cache + `arm64e` 四路 QARMA3 PAC 硬件鉴权）→ 跳入 C 函数 `arm_init()`。
 2. **内核主干 (`arm_init` → `machine_startup`)**：
    - `arm_slide_rebase_and_sign_image()` 完成 `MH_FILESET` 链式重定位与虚表 PAC 签名；
@@ -28,7 +28,10 @@
    - `com.apple.kec.corecrypto`（Module v27.0）：**全部 17 项 FIPS POST 密码学自检 44ms 全数 PASSED**；
    - `IONVRAM`：成功挂载 `8192` 字节 CHRP NVRAM Proxy（`lockdown_mode = off`）；
    - `com.apple.security.AppleImage4`（v7.0.0）：MACF 策略挂载完成；
-   - `com.apple.driver.AppleMobileFileIntegrity`（AMFI）：识别 `iPhone17,2`，读取 `vmm-present = 1` 进入 `AMFI: Booted in a VM`（不死等 `ApplePMGRNub`/`SEP`），4K 页栈深度检查通过。
+   - `com.apple.driver.AppleMobileFileIntegrity`（AMFI）：识别 `iPhone17,2`，进入 `AMFI: Booted in a VM` 并自动开启 Developer Mode；
+   - `com.apple.security.sandbox` (Seatbelt) 与 `vnguard` 100% 加载成功；
+   - BSD 内核主干（`MAC Framework`、`DLIL`、`Skywalk` 自检全过、`lo0` 网卡、`AppleFSCompressionTypeZlib`、`apfs v3288.2.1`）全部就绪；
+   - **全部 8 颗 Oryon 核心 (`cpu_start() cpu: 0..7`) 通过 PSCI 唤醒上线运行**，零 Panic 干净停在 `Waiting on IOMedia UUID E3F4AED0-4454-4D5B-833C-E27E99C4F67B`！
 
 ---
 
@@ -130,3 +133,12 @@
 | `8556d94` | UniXNU | 固化首版 `iPhone17,2` `24A446` 符号锚点表，并在接入 `SourceStorage` 前暂缓 `NativeRamBlock` |
 | `8782f1c` | UniXNU | 在 XNU 内核导出 `_unixnu_kernel_stack_shift = 15` 满足 AMFI 4K 栈检查（实机跑穿 `corecrypto`/`IONVRAM`/`AppleImage4`/`AMFI` 至 `Sandbox`） |
 | `cd4b434` | UniXNU/GPT | 升级全量 `2,469` 函数 + `237` 数据符号迁移（绑定 `Sandbox` `_zone_id_require`），修复 `_debug_putc` 空指针与 `VM_WIMG_WCOMB`，新增 `tools/plan_lun0_ios_gpt.py` 64 GiB iOS 分区规划器 |
+
+### Stage-2 新增核心适配要点（SM8975 `ShengUfs` + `VerifiedRoot` + `IOMobileFramebufferLegacy`）
+- **`prepare_stage2_macos.py` 自动修补 `ShengUfs` 四处 SM8550 硬编码差异**：
+  1. `apps_smmu` 基址由 `0x15000000` (`0xd0000`) 改为 SM8975 的 **`0x02e00000` (`0x100000`, `arm,mmu-500`, `SID = 0x60`)**；
+  2. `GccUfs.h` 寄存器偏移按 Linux 主线 `gcc-hawi.c` 修正（如 `AHB_ENABLE = 0x77028`）；
+  3. `hostEnableInterrupt()` 保持纯轮询模式（屏蔽 `hc[0x24]`，不挂接 SM8550 的 `SPI 265`，完美规避 SM8975 `GIC_ESPI 329`）；
+  4. `RootLayout.h` 与 `SourceStorage.cpp` 严格绑定 LUN0 Slot 12 **`"ios_userdata"`** (`LBA 44247808..61025023`)，物理隔离 Android `userdata`。
+- **`build_nx819j_legacy_display_27.py`**：直接从 `iPhone17,2` `kernelcache.decompressed` 读取 `IOMobileFramebufferLegacy` 全部 379 个虚表槽位与 PAC 鉴别器并配对 `IOSurface` 分配接口，零冗余构建 `libNativeLegacyDisplay.late.a`。
+- **`tools/build_local_ios_userdata.py`**：在 Windows 本地使用 `blacktop/ipsw` 解密 `images/iPhone17,2_27.0.1_24A446_Restore.ipsw` 中的 `OS` 与 `Cryptex1,SystemOS` AEA 镜像，流式校验 SHA-256 并打包 `SHNGROOT` v2 镜像直刷 `ios_userdata`。

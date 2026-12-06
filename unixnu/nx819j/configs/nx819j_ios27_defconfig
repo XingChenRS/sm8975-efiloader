@@ -1,16 +1,22 @@
-# Stage-1/2 bring-up defconfig for RedMagic NX819J (SM8975 / Hawi)
-# Target OS profile: ios-27.0.1-24A446 (iPhone 16 Pro Max iPhone17,2 / arm64e / XNU 12377)
-# Full symbol/data/AMFI fixture: unixnu/nx819j/fixtures/fileset-24A446-iphone17-symbols.json (2,469 fn + 237 data)
+# Stage-2 full iOS 27 (24A446, iPhone17,2, arm64e) defconfig for RedMagic NX819J (SM8975 / Hawi)
+# Includes Polling ShengUfs (ios_userdata) + SourceStorage + VerifiedRoot + RamBlock (Data) + LegacyDisplay (GOP)
 CONFIG_XNU_BUILD_ARCHIVES=y
 CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
-CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
 CONFIG_XNU_DT_PANIC_REGION=y
-# Keep BootProgress off until sheng_boot_watchdog_policy stub or SourceStorage is linked;
-# live GOP text console + Non-Cacheable ramoops@0xD7D00000 are provided by nx819j-ramoops-console.patch.
 CONFIG_XNU_BOOT_PROGRESS=n
-# Keep NativeRamBlock off until CONFIG_XNU_SOURCE_STORAGE (libShengSourceStorage.a) closure is wired in Stage 2.
-CONFIG_XNU_NATIVE_RAM_BLOCK=n
-CONFIG_XNU_NATIVE_UFS=n
-CONFIG_XNU_NATIVE_LEGACY_DISPLAY=n
-CONFIG_XNU_NATIVE_MOBILE_DISPLAY=n
 CONFIG_XNU_ARMVIRT_PLATFORM=n
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/sheng-source-storage/libShengSourceStorage.a"
+CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
+CONFIG_XNU_SOURCE_STORAGE_TABLES="userdata"
+CONFIG_XNU_SOURCE_STORAGE=y
+CONFIG_XNU_OWNER_ROOT_AUDIT=y
+CONFIG_XNU_OWNER_ROOT_TRUST=y
+CONFIG_XNU_NATIVE_RAM_BLOCK=y
+CONFIG_XNU_OWNER_CACHE_MOUNT=y
+CONFIG_XNU_OWNER_CACHE_STARTUP=y
+CONFIG_XNU_OWNER_BOOT_MANIFEST=y
+CONFIG_XNU_OWNER_DATA_MOUNT=y
+CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID="2A5E9027-D9E1-40F9-983C-41BD3F1994F5"
+CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
+CONFIG_XNU_NATIVE_MOBILE_DISPLAY=n
