@@ -214,7 +214,7 @@ jobs:
         run: |
           set -euo pipefail
           NCPU="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
-          export JOBS="$(( NCPU > 4 ? NCPU : 8 ))"
+          export JOBS="$(( NCPU + 1 ))"
           export MAKEFLAGS="-j${JOBS}"
           echo "=== Host CPUs: ${NCPU}, using JOBS=${JOBS} ==="
           mkdir -p ../kernel-out/logs ../payload-stage ../vroot-out
@@ -317,7 +317,26 @@ jobs:
           path: vroot-out/
           retention-days: 14
 
-      - name: Save UniXNU macOS cache (always, preserves IPSW/Stage-2/XNU/LTO even on late errors)
+      - name: Prune oversized IPSW DMGs & completed LTO scratch before caching (keep < 4 GB under GitHub 10 GB cap)
+        if: always() && steps.macos-cache.outputs.cache-hit != 'true'
+        run: |
+          echo "=== Cache size BEFORE prune ==="
+          du -sh UniXNU/out/feeds UniXNU/out/ipsw UniXNU/out/nx819j UniXNU/out/nx819j-stage2 2>/dev/null || true
+          # Remove multi-GB raw DMGs/AEAs/IPSWs; kernelcache & BuildManifest stay cached, and Stage-2 hashes/seed live in out/nx819j-stage2!
+          find UniXNU/out/ipsw -type f \( -name '*.dmg' -o -name '*.dmg.aea' -o -name '*.ipsw' -o -name '*.raw' \) -delete 2>/dev/null || true
+          # Remove completed LTO scratch dirs once final mach.release + json stamp exist (reusable() only needs those two files!)
+          for fref in UniXNU/out/nx819j/*/*/tree/build/xnu/fileset-reference; do
+            if [ -f "$fref/mach.release.bcm2837.unstripped.noctf" ] && [ -f "$fref/mach.release.bcm2837.unstripped.noctf.json" ]; then
+              rm -rf "$fref"/lto-* "$fref"/snapshot-*
+            fi
+          done
+          # Remove bulky .dSYM bundles & regenerated 256 MiB FAT payload.img
+          find UniXNU/out/nx819j -type d -name '*.dSYM' -prune -exec rm -rf {} + 2>/dev/null || true
+          find UniXNU/out/nx819j -type f -name 'payload.img' -delete 2>/dev/null || true
+          echo "=== Cache size AFTER prune ==="
+          du -sh UniXNU/out/feeds UniXNU/out/ipsw UniXNU/out/nx819j UniXNU/out/nx819j-stage2 2>/dev/null || true
+
+      - name: Save UniXNU macOS cache (slimmed < 4 GB, preserves kernelcache/Stage-2/XNU/LTO)
         if: always() && steps.macos-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:

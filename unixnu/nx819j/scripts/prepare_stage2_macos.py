@@ -481,19 +481,25 @@ def main() -> int:
                 txt = txt.rstrip() + "\n" + line + "\n"
             cfg_file.write_text(txt)
 
-    # 5. Bundle unchanged Apple IPSW trustcaches into owner-trust.bundle!
-    tc_files = []
-    for comp in ("StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"):
-        try:
-            p = source.extract(comp)
-            tc_files.append(p)
-        except Exception:
-            pass
-    if not tc_files:
-        raise RuntimeError("No TrustCache components extracted from IPSW!")
+    # 5. Bundle unchanged Apple IPSW trustcaches into owner-trust.bundle (cached in stage2_cache)!
+    trust_cache = stage2_cache / "owner-trust.bundle"
     trust_out = out_root / "owner-trust.bundle"
-    run(["python3", unixnu_root / "scripts/bundle-ipsw-trust.py", trust_out, *tc_files])
-    print(f"[stage2] Bundled {len(tc_files)} trust caches -> {trust_out} ({trust_out.stat().st_size} B)")
+    if trust_cache.is_file() and trust_cache.stat().st_size > 1024:
+        shutil.copyfile(trust_cache, trust_out)
+        print(f"[stage2] Reusing cached owner-trust.bundle ({trust_out.stat().st_size} B)")
+    else:
+        tc_files = []
+        for comp in ("StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"):
+            try:
+                p = source.extract(comp)
+                tc_files.append(p)
+            except Exception:
+                pass
+        if not tc_files:
+            raise RuntimeError("No TrustCache components extracted from IPSW!")
+        run(["python3", unixnu_root / "scripts/bundle-ipsw-trust.py", trust_cache, *tc_files])
+        shutil.copyfile(trust_cache, trust_out)
+        print(f"[stage2] Bundled {len(tc_files)} trust caches -> {trust_out} ({trust_out.stat().st_size} B)")
     return 0
 
 
