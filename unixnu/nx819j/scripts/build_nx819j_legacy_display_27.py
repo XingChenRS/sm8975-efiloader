@@ -27,7 +27,7 @@ sys.path.insert(0, str(ROOT / "kits/XnuPrelink"))
 
 from kernel_target import TRIPLE
 from kc_image import Image
-from fileset_match import Side
+from fileset_match import Matcher, Side
 
 
 def run(cmd: list, **kw):
@@ -158,25 +158,87 @@ def main() -> int:
               + (" ..." if len(div_diffs) > 16 else ""), flush=True)
 
     # Pair _native_legacy_surface_create and _native_legacy_surface_allocate inside com.apple.iokit.IOSurface!
+    pad_fix = pad_cache.fixups()
     iosurf_pad = Image(pad_raw, pad_cache.entries["com.apple.iokit.IOSurface"][1])
     iosurf_phn = Image(phn_raw, phn_cache.entries["com.apple.iokit.IOSurface"][1])
-    side_sp = Side(iosurf_pad, {}, iosurf_pad.mapped())
-    side_sh = Side(iosurf_phn, {}, iosurf_phn.mapped())
-    sh_by_sig = defaultdict(list)
+    side_sp = Side(iosurf_pad, pad_fix, iosurf_pad.mapped())
+    side_sh = Side(iosurf_phn, phn_fix, iosurf_phn.mapped())
+
+    iosurf_matcher = Matcher(side_sp, side_sh)
+    # Seed with the 6 verified IOSurface function anchors from original-classes.json
+    for key, bind_key in (
+        ("descriptor", "_native_legacy_surface_descriptor"),
+        ("width", "_native_legacy_surface_width"),
+        ("height", "_native_legacy_surface_height"),
+        ("stride", "_native_legacy_surface_stride"),
+        ("format", "_native_legacy_surface_format"),
+        ("planes", "_native_legacy_surface_planes"),
+    ):
+        pva = int(ipad_abi["bindings"][bind_key], 16)
+        hva = int(surf_cls[key], 16)
+        if pva in side_sp.functions and hva in side_sh.functions:
+            iosurf_matcher.bind(pva, hva, f"orig-{key}")
+
+    iosurf_matcher.anchor_strings()
+    iosurf_matcher.anchor_checked_shapes()
+    for _ in range(8):
+        grew = iosurf_matcher.anchor_shapes() + iosurf_matcher.propagate() + iosurf_matcher.pair_calls()
+        if not grew:
+            break
+
+    sh_by_checked = defaultdict(list)
+    sh_by_shape = defaultdict(list)
     for st in side_sh.starts:
         if st in side_sh.functions:
-            sh_by_sig[(side_sh.checked_functions[st]["digest"], side_sh.functions[st]["length"])].append(st)
+            sh_by_checked[(side_sh.checked_functions[st]["digest"], side_sh.functions[st]["length"])].append(st)
+            sh_by_shape[(side_sh.functions[st]["digest"], side_sh.functions[st]["length"])].append(st)
 
-    def map_iosurf_fn(ipad_va_hex: str) -> int:
+    def map_iosurf_fn(label: str, ipad_va_hex: str) -> int:
         pva = int(ipad_va_hex, 16)
-        require(pva in side_sp.functions, f"iPad IOSurface fn {ipad_va_hex} not in starts")
-        sig = (side_sp.checked_functions[pva]["digest"], side_sp.functions[pva]["length"])
-        cands = sh_by_sig.get(sig, [])
-        require(len(cands) == 1, f"Expected unique IOSurface match for {ipad_va_hex}, got {len(cands)}")
-        return cands[0]
+        require(pva in side_sp.functions, f"iPad IOSurface fn {label} ({ipad_va_hex}) not in starts")
+        if pva in iosurf_matcher.pairs:
+            hva = iosurf_matcher.pairs[pva]
+            print(f"[nx819j-legacy-display] Matched {label}: {pva:#x} -> {hva:#x} (via Matcher/{iosurf_matcher.reason.get(pva)})", flush=True)
+            return hva
+        csig = (side_sp.checked_functions[pva]["digest"], side_sp.functions[pva]["length"])
+        cands = sh_by_checked.get(csig, [])
+        if len(cands) == 1:
+            print(f"[nx819j-legacy-display] Matched {label}: {pva:#x} -> {cands[0]:#x} (via checked-digest)", flush=True)
+            return cands[0]
+        ssig = (side_sp.functions[pva]["digest"], side_sp.functions[pva]["length"])
+        scands = sh_by_shape.get(ssig, [])
+        if len(scands) == 1:
+            print(f"[nx819j-legacy-display] Matched {label}: {pva:#x} -> {scands[0]:#x} (via shape-digest)", flush=True)
+            return scands[0]
+        # Fallback: score candidates by neighbor index + shared matched callees/callers + length similarity
+        p_idx = side_sp.starts.index(pva)
+        prev_h = next((iosurf_matcher.pairs[side_sp.starts[j]] for j in range(p_idx - 1, -1, -1) if side_sp.starts[j] in iosurf_matcher.pairs), None)
+        next_h = next((iosurf_matcher.pairs[side_sp.starts[j]] for j in range(p_idx + 1, len(side_sp.starts)) if side_sp.starts[j] in iosurf_matcher.pairs), None)
+        if prev_h is not None and next_h is not None:
+            lo = side_sh.starts.index(prev_h)
+            hi = side_sh.starts.index(next_h)
+            between = [side_sh.starts[k] for k in range(lo + 1, hi) if side_sh.starts[k] in side_sh.functions and side_sh.starts[k] not in iosurf_matcher.reverse]
+            if len(between) == 1:
+                print(f"[nx819j-legacy-display] Matched {label}: {pva:#x} -> {between[0]:#x} (via unique neighbor sandwich {prev_h:#x}..{next_h:#x})", flush=True)
+                return between[0]
+            if between:
+                p_fn = side_sp.functions[pva]
+                p_callees = {iosurf_matcher.pairs[c] for _, c in p_fn["calls"] if c in iosurf_matcher.pairs}
+                scored = []
+                for cand in between:
+                    h_fn = side_sh.functions[cand]
+                    h_callees = {c for _, c in h_fn["calls"]}
+                    overlap = len(p_callees & h_callees)
+                    len_diff = abs(h_fn["length"] - p_fn["length"])
+                    scored.append((overlap, -len_diff, cand))
+                scored.sort(reverse=True)
+                if len(scored) == 1 or scored[0][:2] > scored[1][:2]:
+                    print(f"[nx819j-legacy-display] Matched {label}: {pva:#x} -> {scored[0][2]:#x} (via sandwich+callee score={scored[0][:2]} among {len(between)})", flush=True)
+                    return scored[0][2]
+        require(False, f"Could not uniquely match IOSurface fn {label} ({ipad_va_hex}); checked={len(cands)}, shape={len(scands)}")
 
-    surf_create_va = map_iosurf_fn(ipad_abi["bindings"]["_native_legacy_surface_create"])
-    surf_alloc_va = map_iosurf_fn(ipad_abi["bindings"]["_native_legacy_surface_allocate"])
+    surf_create_va = map_iosurf_fn("_native_legacy_surface_create", ipad_abi["bindings"]["_native_legacy_surface_create"])
+    surf_alloc_va = map_iosurf_fn("_native_legacy_surface_allocate", ipad_abi["bindings"]["_native_legacy_surface_allocate"])
 
     # Verify IOMobileGraphicsFamily __TEXT_EXEC range in iPhone17,2
     iomgf_phn = Image(phn_raw, phn_cache.entries["com.apple.iokit.IOMobileGraphicsFamily"][1])
