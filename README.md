@@ -49,6 +49,7 @@ efiloader/
 ├── tools/
 │   ├── pack_qmcs.py                   # 30 MiB 4K 扇区 FAT12 打包与回读 SHA-256 校验脚本
 │   ├── sfb_fetch.py                   # Superfastboot 全能回读与诊断包抓取脚本（支持自动分片）
+│   ├── sfb_autoloop.py                # Plan B 全自动自迭代工具（push-file / push-dir / auto-sfb / boot / wait-ramoops）
 │   ├── plan_multiboot_gpt.py          # LUN4 保留尾区无损多系统 GPT 生成与 CRC32 校验脚本
 │   ├── plan_lun0_ios_gpt.py           # LUN0 缩容 userdata 切分 64 GiB ios_userdata GPT 与 rawprogram 生成器
 │   ├── build_local_ios_userdata.py    # 本地解包 IPSW (.dmg.aea) 并构建 ios_userdata SHNGROOT v2 刷机镜像

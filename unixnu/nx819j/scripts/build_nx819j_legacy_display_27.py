@@ -137,9 +137,23 @@ def main() -> int:
     base_slots = int(fb_cls["base_slots"])
     require(slot_count == len(ipad_abi["slots"]), "IOMobileFramebufferLegacy slot count mismatch")
 
-    # Extract all 379 (target_va, diversity) entries from iPhone17,2 vtable (+16 past offset/typeinfo)
+    # Verify IOMobileGraphicsFamily __TEXT_EXEC range in iPhone17,2 early so we can detect
+    # __cxa_pure_virtual slots in IOMobileFramebufferLegacy.
+    iomgf_phn = Image(phn_raw, phn_cache.entries["com.apple.iokit.IOMobileGraphicsFamily"][1])
+    fam_seg = next(s for s in iomgf_phn.segments if s["name"] == "__TEXT_EXEC")
+    family_range = range(fam_seg["va"], fam_seg["va"] + fam_seg["size"])
+
+    # Extract all 379 (target_va, diversity) entries from iPhone17,2 vtable (+16 past offset/typeinfo).
+    # CRITICAL arm64e ABI rule (verified live on NX819J R10/R10b):
+    # Pure-virtual (__cxa_pure_virtual, target outside IOMGF __TEXT_EXEC) slots in Apple's
+    # IOMobileFramebufferLegacy vtable (slots 214/216/257/258) carry placeholder PAC diversities
+    # (0xd5cf/0x7dc3/0xf329/0xcd03) that differ from the declaring base class IOMobileFramebuffer
+    # (0xb486/0xbd70/0x358b/0xe1af). IOMobileFramebufferUserClient calls slot 216 through an
+    # IOMobileFramebuffer* using the base diversity (0xbd70), so NativeLegacyDisplay MUST inherit
+    # the base diversity (which matches ipad_abi["slots"][i][1]) for pure-virtual slots!
     slots: list[tuple[int, int]] = []
     div_diffs: list[tuple[int, int, int]] = []
+    pure_virt_kept: list[tuple[int, int, int]] = []
     for i in range(slot_count):
         site = vt_sym_va + 16 + 8 * i
         fix = phn_fix.get(site)
@@ -150,8 +164,15 @@ def main() -> int:
         if i < base_slots:
             require(div == ipad_div, f"Inherited IOService slot {i} diversity mismatch: iPhone={div:#x} vs iPad={ipad_div:#x}")
         elif div != ipad_div:
-            div_diffs.append((i, div, ipad_div))
+            if target_va not in family_range:
+                pure_virt_kept.append((i, div, ipad_div))
+                div = ipad_div
+            else:
+                div_diffs.append((i, div, ipad_div))
         slots.append((target_va, div))
+    if pure_virt_kept:
+        print("[nx819j-legacy-display] Preserved IOMobileFramebuffer base PAC diversities for pure-virtual slots: "
+              + ", ".join(f"slot {i} (legacy={d:#x} -> base={pd:#x})" for i, d, pd in pure_virt_kept), flush=True)
     if div_diffs:
         print(f"[nx819j-legacy-display] Re-solving {len(div_diffs)} iPhone17,2-specific vtable PAC diversities vs iPad17,3: "
               + ", ".join(f"slot {i} ({d:#x} != {pd:#x})" for i, d, pd in div_diffs[:16])
@@ -239,11 +260,6 @@ def main() -> int:
 
     surf_create_va = map_iosurf_fn("_native_legacy_surface_create", ipad_abi["bindings"]["_native_legacy_surface_create"])
     surf_alloc_va = map_iosurf_fn("_native_legacy_surface_allocate", ipad_abi["bindings"]["_native_legacy_surface_allocate"])
-
-    # Verify IOMobileGraphicsFamily __TEXT_EXEC range in iPhone17,2
-    iomgf_phn = Image(phn_raw, phn_cache.entries["com.apple.iokit.IOMobileGraphicsFamily"][1])
-    fam_seg = next(s for s in iomgf_phn.segments if s["name"] == "__TEXT_EXEC")
-    family_range = range(fam_seg["va"], fam_seg["va"] + fam_seg["size"])
 
     # Segmented emit_prelink rebase_collection uses native.base - cache.base == 0x0 for iPhone17,2!
     slide = 0
