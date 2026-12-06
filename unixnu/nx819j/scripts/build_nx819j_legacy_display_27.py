@@ -584,13 +584,16 @@ public:
     print(f"[nx819j-legacy-display] Generated Nx819jHidSlots.h ({hid_slot_count} verified 24A446 slots)", flush=True)
 
     drv_dir = device_dir / "drivers"
+    gpu_dir = device_dir / "gpu"
     for req_name in ("GeniSpi.c", "Nx819jS3910.c", "Nx819jHidDevice.cpp", "Nx819jInput.cpp"):
         require((drv_dir / req_name).is_file(), f"Missing driver source {drv_dir / req_name}")
-    inc_flags = ("-I", str(drv_dir), "-I", str(out_dir))
+    require((gpu_dir / "Nx819jGpu.cpp").is_file(), f"Missing GPU source {gpu_dir / 'Nx819jGpu.cpp'}")
+    inc_flags = ("-I", str(drv_dir), "-I", str(gpu_dir), "-I", str(out_dir))
     compile_c(drv_dir / "GeniSpi.c", out_dir / "GeniSpi.o", inc_flags)
     compile_c(drv_dir / "Nx819jS3910.c", out_dir / "Nx819jS3910.o", inc_flags)
     compile_cpp(drv_dir / "Nx819jHidDevice.cpp", out_dir / "Nx819jHidDevice.o", inc_flags)
     compile_cpp(drv_dir / "Nx819jInput.cpp", out_dir / "Nx819jInput.o", inc_flags)
+    compile_cpp(gpu_dir / "Nx819jGpu.cpp", out_dir / "Nx819jGpu.o", inc_flags)
 
     probe_src = ROOT / "kits/sheng/LegacyDisplayProbe.cpp"
     compile_cpp(probe_src, out_dir / "LegacyDisplayProbe.o")
@@ -872,6 +875,7 @@ volatile uint32_t gStage3Started = 0;
 } // namespace
 
 extern "C" void nx819j_input_start(void);
+extern "C" void nx819j_gpu_start(void);
 
 extern "C" void nx819j_stage3_peripherals_start(void) {
     if (__atomic_exchange_n(&gStage3Started, 1u, __ATOMIC_ACQ_REL) != 0) {
@@ -879,6 +883,7 @@ extern "C" void nx819j_stage3_peripherals_start(void) {
     }
     startBatteryService();
     nx819j_input_start();
+    nx819j_gpu_start();
 }
 """)
     compile_cpp(stage3, out_dir / "Nx819jStage3Peripherals.o")
@@ -915,6 +920,7 @@ extern "C" void nx819j_stage3_peripherals_start(void) {
         out_dir / "Nx819jS3910.o",
         out_dir / "Nx819jHidDevice.o",
         out_dir / "Nx819jInput.o",
+        out_dir / "Nx819jGpu.o",
         gop_late,
         out_dir / "KeyStoreProbe.o",
         keyevents_late,

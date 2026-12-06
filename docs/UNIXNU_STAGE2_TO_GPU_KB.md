@@ -1,6 +1,6 @@
 # UniXNU Stage-2 (`launchd` / `SpringBoard`) 与 SM8975 (`Adreno 850v2`) GPU 实证知识库 (`UNIXNU_STAGE2_TO_GPU_KB.md`)
 
-> **最后更新**：2026-12-06（分支 `multiboot-dev`）  
+> **最后更新**：2026-12-07（分支 `multiboot-dev`）  
 > **方法论**：严格区分 **[本机实测]**（NX819J 真机日志或本地原厂镜像提取）、**[上游实证]**（`UniXNU/UniXNU-sheng`、`UniXNU/NativeMetal`、`lenzhang/UniXNU-xiaomipad8pro`、`ShueiTsuki/data-a-live`、`UniXNU/LLM-Docs` 公开代码与实机报告）、**[推断/待实机验证]**。绝不凭主观臆断做架构决策。
 
 ---
@@ -83,9 +83,9 @@
 | **`qcom,chipid`** | `0x44050a31` | **`0x44051401`**（v1 `0x44051400`；上游补丁另有 `0x44051431` 变体） | 仅需在 Mesa `fd_dev_info` / Turnip 与内核表注册 `0x44051401`（注意上游报道 A850 的 cat4/SFU repeat 编码微调） |
 | **Slice / GMEM / UBWC** | 3-slice, `18 MiB` GMEM | **3-slice**（实测 `gpu-0-0..gpu-2-2` 9 温区）、**`qcom,ubwc-mode = 6` (UBWC 6.0)**、`min-access-length = 0x20` (32B) | 与 A840 同为 3-slice；UBWC 6.0 与 MAL 32B 需和 Linux 7.4+ `drm/msm` `a8xx` 对齐 |
 | **KGSL / RSCC / GPUCC** | `0x03d00000` 系 | `kgsl`: `0x03d00000` (`0x40000`)<br>`rscc`: `0x03d50000` (`0x10000`)<br>`cx_dbgc`: `0x03d61000` (`0x3000`)<br>`gpucc`: `0x03d90000` (`0x10000`)<br>`cx_misc`: `0x03d9e000` (`0x2000`) | 地址布局与 SM8750/SM8850 Gen8 高度一致 |
-| **GMU (`qcom,gen8-gmu`)** | `qcom,gen8-gmu` | `gmu`: **`0x03d37000` (`0x68000`)**<br>`gmu_ao_blk_dec2`: **`0x03d40000` (`0x10000`)**<br>`power-domains`: `cx`, `gmu_cx`, `gmu_mx`, `gx` | 标准 Gen8 GMU；固件文件（`gen81100_gmu.bin` / `zap.mbn`）需从 `super.img` 的 `vendor/firmware` 提取（已确认不在 `modem_a.img`） |
-| **GPU SMMU** | `qsmmu-v500` | **`0x03da0000` (`0x40000`)** (`qcom,qsmmu-v500`, `qcom,adreno-smmu`)<br>SID：`gfx3d_user=0`, `gfx3d_lpac=1`, `gfx3d_secure=2`, `gmu=5` | 可直接复用 `UniXNU/ArmSmmu4K` |
-| **硬件中断** | SPI | **全部为 GICv3.1 `ESPI`**：<br>`kgsl_3d0_irq = ESPI 364 (0x16c)`<br>`cx_host_irq = ESPI 144 (0x90)`<br>`gmu hfi = ESPI 368 (0x170)`<br>`gmu = ESPI 369 (0x171)` | **硬前置依赖**：在开 GPU 前**必须先给 `ArmCpu` 补齐 GICv3.1 ESPI 支持**（同时造福 UFS `ESPI 329`、触控 `ESPI 920`、UART7 `ESPI 899`） |
+| **GMU (`qcom,gen8-gmu`)** | `qcom,gen8-gmu` | `gmu`: **`0x03d37000` (`0x68000`)**<br>`gmu_ao_blk_dec2`: **`0x03d40000` (`0x10000`)**<br>`gxclkctl`: **`0x03d64000` (`0x6000`, `GX_GDSCR=0x4024`)**<br>`zap`: **`0x9959c000` (`0x4000`)**；`qfprom speed_bin@0x142[3..11]`<br>4 份实机固件已从 `images/super.img:/vendor_a/firmware/` 无损提取（见 [`unixnu/nx819j/gpu/nx819j-gpu-firmware.json`](../unixnu/nx819j/gpu/nx819j-gpu-firmware.json)）：`gen81100_gmu.bin` (`149,379 B`, Core `0x50060020`, HFI `0x20070001`, 23 块)、`gen81100_sqe.fw` (`136,468 B`)、`gen81100_aqe.fw` (`54,144 B`)、`gen81100_zap.mbn` (`12,104 B` ELF32) | 标准 Gen8 GMU；已由 [`unixnu/nx819j/gpu/Nx819jGpu.cpp`](../unixnu/nx819j/gpu/Nx819jGpu.cpp) 实现 Stage-4A-1/2 分级拉起（`gpucc-hawi.c` + `gcc-hawi.c` 精确时钟/GDSC/SMMU/GMU/ESPI 预检） |
+| **GPU SMMU** | `qsmmu-v500` | **`0x03da0000` (`0x40000`)** (`qcom,qsmmu-v500`, `qcom,adreno-smmu`)<br>SID：`gfx3d_user=0`, `gfx3d_lpac=1`, `gfx3d_secure=2`, `gmu=5`<br>IRQs：`global=ESPI 738 (4834)`, `cb0..3=ESPI 742..745 (4838..4841)` | 可直接复用 `UniXNU/ArmSmmu4K` |
+| **硬件中断** | SPI | **全部为 GICv3.1 `ESPI`**：<br>`kgsl_3d0_irq = ESPI 364 (4460)`<br>`cx_host_irq = ESPI 144 (4240)`<br>`gmu hfi = ESPI 368 (4464)`<br>`gmu = ESPI 369 (4465)` | **已在 Stage-3 Batch 2 合入 `ArmCpu` GICv3.1 `ESPI` (`INTID 4096..5119`)**（[`prepare_stage2_macos.py`](../unixnu/nx819j/scripts/prepare_stage2_macos.py)）！ |
 
 ### 2.4 红魔 SM8975 GPU 实证决策建议（分步开路，绝不硬刚）
 
