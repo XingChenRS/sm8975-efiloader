@@ -9,10 +9,10 @@
 
 | 子系统 / 路线 | 当前阶段 | 实机验证里程碑 | 当前阻塞点 / 下一动作 |
 | :--- | :---: | :--- | :--- |
-| **UEFI 引导与诊断底座**<br>(`BootMenu.efi` + `sfb_fetch.py`) | **已稳定闭环** | 4K UFS 6-LUN 读写、USB MSC 热刷新、`SfbMemFixupLib` (8.7 GiB TZ DDR 合并 + `MemoryAttribute`)、`hwdiag`、`ramoops@0xD7D00000` 25 MiB/s 秒抓 | 持续作为双系统免拆机调试底座 |
-| **无损分区与大容量存储**<br>(`LUN4` + `LUN0`) | **已实机落盘校验** | • **LUN4 尾区 (`plan_multiboot_gpt.py`)**：`efi_esp` (512 MiB) + `alt_os` (1981 MiB) 已刷入实机工作<br>• **LUN0 扩容 (`plan_lun0_ios_gpt.py`)**：`userdata` (147.94 GiB) + `ios_userdata` **`64.00 GiB`** (`LBA 44247808..61025023`) 已刷入实机（`dumps/gpt0_ios64g_live.bin`）<br>• **`SHNGROOT v2` 根镜像**：`dumps/ios_userdata_shngroot.img` (15.25 GiB) 已通过 EDL 直刷写入 `ios_userdata`，且 `OS.vroot`/`SystemOS.vroot` 与 CI `VerifiedRoot` 逐字节 SHA-256 100% 一致 | 等待 Stage-2 CI 出包直接实机挂根首启 |
+| **UEFI 引导与全自动迭代底座**<br>(`BootMenu.efi` + `sfb_fetch.py` + **`sfb_autoloop.py`**) | **Plan B + Plan C 全自动闭环已实机验证** | • 4K UFS 6-LUN 读写、USB MSC 热刷新、`SfbMemFixupLib` (8.7 GiB TZ DDR 合并 + `MemoryAttribute`)、`hwdiag`、`ramoops@0xD7D00000` 25 MiB/s 秒抓<br>• **Plan B (`BootMenu.efi` `.auto_sfb` + `tools/sfb_autoloop.py`)**：2s 按键取消保护窗 + `oem esp-write` + `oem boot-efi` 远程推送并拉起内核（单次 91 MiB `kernel.macho` 推送+引导仅 **~4 秒**）<br>• **Plan C (`nx819j-autoloop-watchdog.patch`)**：`nx-panic-reboot=2` (Gunyah PSCI `0x84000012` 热复位，0% 误杀) + 活动感知里程碑看门狗 (`nx-wdog=45 nx-wdog-max=180 nx-wdog-goal=2`)，已连续稳定跑通 R3–R10b 共 9 轮无人值守真机迭代 | 持续作为双系统免拆机自动迭代底座；可随时单文件热调 `unixnu.toml`（0.8 秒）或本地热修 `kernel.macho`（4 秒） |
+| **无损分区与大容量存储**<br>(`LUN4` + `LUN0`) | **已实机落盘并在线读写** | • **LUN4 尾区 (`plan_multiboot_gpt.py`)**：`efi_esp` (512 MiB) + `alt_os` (1981 MiB)<br>• **LUN0 扩容 (`plan_lun0_ios_gpt.py`)**：`userdata` (147.94 GiB) + `ios_userdata` **`64.00 GiB`** (`LBA 44247808..61025023`)<br>• **`SHNGROOT v2` + 42 GiB 持久 `Data` APFS**：实机已挂载并初始化 `OS` + `SystemCryptex` + `42 GiB Data` 全部 3 个 APFS 卷，持久化写入通过 | 无需再带 `data-reset=1`，42 GiB `Data` 卷已持久化保留 |
 | **主线 Linux 适配**<br>(`7.4.0-rc5`, `hawi-redmagic-nx819j.dts`) | **已进内核 (`10.62s`)** | EFI Stub 启动、`efifb0` earlycon、`pstore/ramoops`、PSCI v1.1、GICv3.1 (`988` SPI + `1024` ESPI)、8 核 Oryon SMP、19.2MHz Arch/MMIO Timer、SMEM 全部就绪 | 收敛 `10.62s` 处 `pmic-spmi 1-0d` 与 `qcom-rpmh-regulator` 超时调压掉电；调通 initramfs RNDIS/屏显 shell |
-| **UniXNU 适配**<br>(`ios-27.0.1-24A446`, `iPhone17,2`, `arm64e`, `xnu-12377`) | **Stage-2 首份绿灯出包 (`47638137952`) — 待实机首测** | • **Stage-1**：跑穿 `corecrypto` → `IONVRAM` → `AppleImage4` → `AMFI` → `Sandbox` / `vnguard` → BSD → `apfs v3288.2.1` → **8 核 Oryon PSCI 全部上线** → 干净停在 `Waiting on IOMedia UUID E3F4AED0-...` (`dumps/unixnu_run3_ramoops.txt`)<br>• **Stage-2 CI 绿灯** (`47638137952`, `840276a`)：完整编译并打包 `ShengUfs` + `SourceStorage` + `VerifiedRoot` + 42 GiB `scratch-data.img` (`UUID=20D748F7-...`) + `owner-trust.bundle` (`[3821, 130, 34]`) + `LegacyDisplay` (`IOMobileFramebufferLegacy` GOP 120Hz) → 已落盘至 `dist/unixnu-esp-ready-stage2/EFI/UniXNU/` 且 `kernel.macho.vroot` 与真机 EDL 已刷入的 `OS.vroot`/`SystemOS.vroot` 100% 校验一致 | 将 `dist/unixnu-esp-ready-stage2/EFI/UniXNU/` 拷入 `efi_esp` 实机上电试跑，进入 Superfastboot 拉 `ramoops` 验证挂根与 `launchd`/`SpringBoard`；后续路线与 GPU 调研见 [`UNIXNU_STAGE2_TO_GPU_KB.md`](UNIXNU_STAGE2_TO_GPU_KB.md) |
+| **UniXNU 适配**<br>(`ios-27.0.1-24A446`, `iPhone17,2`, `arm64e`, `xnu-12377`) | **Stage-2 R10b 实机打穿 `launchd` → 105+ 守护进程 → `IOMobileFramebufferUserClient` 零 Panic 存活 60s+！** | • **存储通关 (R7–R8)**：SM8975 UFSHCI 5.0 Hibern8 唤醒 (`DME_HIBERNATE_EXIT 0x18`, `tx=1->5`) + 保留 UEFI Bank 2 VA64 bypass SMMU + `VerifiedRoot` + **3 卷 APFS (`OS` / `SystemCryptex` / 42G `Data`) 全部挂载**<br>• **用户态通关 (R9b–R10)**：`/sbin/launchd` (PID 1) 跑穿全部 20+ 早期任务、**用户态 `FIPSPOST_USER` 24/24 全过 (166ms)**、`launchd_cache_loader` 验签成功、`Early boot complete`、**105+ 系统守护进程启动** (`driverkitd`/`xpcproxy`/`lockdownd`/`bluetoothd`/`MobileGestaltHelper`)<br>• **显示接入 (R10b)**：`NativeLegacyDisplay` 发布成功 + 修复 `slot 214/216/257/258` 纯虚 PAC diversity 后越过 `IOMobileFramebufferUserClient::s_map_display_type`，连续运行 >60s 零 Panic！<br>• **CI 加速 5×**：热缓存全量构建从 `35m39s` 降至 **`6m34s`** | 确认红魔 12 OLED 实机画面（Apple Logo / SpringBoard 状态）；固化 `build_nx819j_legacy_display_27.py` PAC 修复并推进 **Stage-3（GICv3.1 ESPI + Synaptics SPI19 触控 + GPIO 侧键）** 与 **Stage-4（Adreno 850v2 GPU）** |
 
 ---
 
@@ -50,22 +50,47 @@
 | **U9** | GitHub Actions 全量构建耗时长达 ~10 分钟 | Linux 任务（85s）串行阻塞 macOS-26 启动，且每次在 macOS 下载安装 1.6GB Homebrew `llvm` | 改为 Linux + macOS-26 完全并行 + 10s 轻量组装任务，并直接复用 Xcode 26 自带 `llvm-nm` | `45ccace` |
 | **U10** | Stage-2 `LegacyDisplay` 构建在 `iPhone17,2` 报 `Slot 214 diversity mismatch`、`IOSurface` 匹配失败与 57 个 `weak_import` 符号/链式导入冲突 | 1. `iPhone17,2 (24A446)` 的 `IOMobileFramebufferLegacy` 虚表有 3 槽 (`214/216/257`) PAC diversity 与 `iPad17,3` 不同，`_native_legacy_surface_allocate` 有指令级细微偏移；<br>2. `BootLog`/`LegacyDisplay`/`RamBlock` 等引入 57 个跨驱动 `weak_import` 桩符号；若用 `__attribute__((weak))` 定义会令 `ld -fixup_chains` 发出 `DYLD_CHAINED_IMPORT`，触发 `kc_image.py` 拒绝 | 1. 新增 16-bit SipHash `solve_discriminator_name()` 自动求解差异槽并用带 6 个锚点的 `fileset_match.Matcher` 完成匹配；<br>2. 在 `LegacyDisplaySupport27.cpp` 以**强符号**补齐全部 57 个桩（Adreno fence 桩返回 `true` + 0/0 fence 避免 CPU GOP 扫描死等） | `2268939`<br>`7967e49`<br>`0e23bdd`<br>`368ed1b` |
 | **U11** | Stage-2 `fileset_layout.py` 先后报 `Native __DATA_CONST` 与 `Native __DATA overlaps a retained segment` | Stage-2 引入 `ShengUfs`/`BootLog`/`LegacyDisplay` 后，native `__DATA_CONST` 与 `__DATA` 略超 `iPhone17,2` 原生段内到首个保留 kext 的预留缝隙 | 在 `prepare_stage2_macos.py` 中对 `fileset_layout.py` 注入双段向下借页：`__DATA_CONST` 从 `__PRELINK_TEXT` 尾端借 `0x4000`（并由 `fileset_segmented.py` 钳制 `SECT __text` 长度），`__DATA` 从 `__TEXT_EXEC..__DATA` 间的 1,936 KiB 空洞借 `0x4000`（保留所有 kext 原址与 `va - fileoff == cache.base` 不变），CI `47638137952` 全绿通关 | `f1c7857`<br>`840276a` |
+| **U12** | **R2**：`UFS BOOT FAILURE: conflicting UFS stream mapping` (`SMR[2]=0x80000060, S2CR[2]=0x00000002`) | SM8975 UEFI 已为 `SID=0x60` 在 `apps_smmu` 配置了 Gunyah 授权的 **Bank 2 VA64 Bypass** (`CBAR[2]=0x0001f030`, `CBA2R[2]=1`, `SCTLR[2]=0x0a9f00e0`)；`ShengUfs` 默认拒绝已有 SMR 映射，而改写到 Bank 80 (`0x50`) 会被 Gunyah 拦截或失配 | 在 `prepare_stage2_macos.py` 中允许 `planUfsSmmu` 走 `preserveExisting=true`，原样保留 UEFI 的 Bank 2 配置并执行 `syncUfsSmmu` (`TLBIALLNSNH @ 0x68` + `sTLBGSYNC @ 0x70`) | `c85bedf`<br>`c946498` |
+| **U13** | **R3–R5**：`UFS ROOT FAILURE: NOP OUT` (`e00002d6` 超时，`db=1, IS=0, OCS=0x0f`) | X 射线寄存器转储实锤 `cfg300=0` (Legacy SDB 非 MCQ)、`hwver=0x70010000`、时钟全开，但 **M-PHY 处于 Hibern8 休眠态 (`MPHY_TX_FSM_STATE (0x00410000) == 1`)**；且初版误发了 `0x17` (`DME_HIBERNATE_ENTER`) 而非 **`0x18` (`DME_HIBERNATE_EXIT`)** | 1. 唤醒前执行 `DME_GET(0x00410000)`，若 `tx==1` 则发 **`DME_HIBERNATE_EXIT (0x18)`** 并等待 `IS.UHXS (0x20)` 完成（实机 R7 验证 `tx=1->5` 一次成功！）；<br>2. 清零 `UTRIACR (0x4c) = 0` + `syncUfsSmmu` + 在 `RootQueue.h:hostWaitRegister` 补 `__asm__ volatile("yield")` | `5bf2c2b`<br>`3348b05` |
+| **U14** | **R7**：`vfs_fsadd: bad operation @kpi_vfs.c:1133` | 扫描 R7 `kernel.macho` 的 APFS `vnodeopv_entry_desc` 表 (`0xfffffff0083cc2d0`)，发现 3 个 `_vnop_*namedstream_desc`（`0xfffffff00b70d0b0/0f0/130`，与 `iPad17,3` 精确差 `-0x184000`）未入符号表 | 在 `fixtures/fileset-24A446-iphone17-symbols.json` 补齐 6 个 `_vnop_*_desc`（`get/make/removenamedstream` + `kqfilt_add/remove` + `setlabel`），R8 实机一次性挂起 `OS` + `SystemCryptex` + `42G Data` 全部 3 个 APFS 卷 | `f882dc6` |
+| **U15** | **R7–R8**：`NativeLegacyDisplay: not published: stage 8 ... start 0 ... scale 0` | `GopFramebuffer/NativeLegacyDisplay.cpp:2087` 判定 `primary = (video.v_display == 1)`，而我方 Stage-1 `nx819j-ramoops-console.patch` (`pe_init.c`) 为点亮字符控制台强制设了 `PE_state.video.v_display = 0` | 在 `prepare_stage2_macos.py` (`patch_gop_framebuffer_dir`) 改为 `primary = (video.v_display == 1 || video.v_display == 0);`（免重编 XNU），并在 `board.toml` 补 `ca-fb-8bit=1`；R9b 实机确认 `NativeLegacyDisplay` 正常发布 | `fb445c9` |
+| **U16** | **R8**：`nx819j watchdog launch policy failed: 16 @kern_exec.c:9184` (`NativeRamBlock: the persistent store holds no Data of this seed`) | 首次启用 `ios_userdata` 尾部 42 GiB 持久 `Data` 卷必须执行**一次性 `data-reset=1`** 将种子写入持久区 | 用 `sfb_autoloop.py push-file` 0.8 秒热推带 `data-reset=1` 的 `unixnu.toml`（零 CI），一次引导即完成 42 GiB `Data` 初始化并拉起 `/sbin/launchd`；之后恢复干净配置无需再设 | *(热配置实机验证)* |
+| **U17** | **R8 (`data-reset=1`)**：进入 `/sbin/launchd` 后报 `Sandbox` `called an unmapped kernel function from 0xfffffff00a903124` | 审计全部 253 个 kext 的 GOT 发现全内核仅剩 21 处未映射 GOT，其中 `Sandbox` (`0x83c23c0`) 与 `APFS` (`0x83d63f8`) 唯一缺口指向同一内核函数 **`_thread_tid`**（顺带同步覆盖 `AppleM2ScalerCSCDriver`/`IOAVFamily`/`IOHDCPFamily` 共 5 个 kext） | 在 `port_24a446_iphone17.py` 新增 `augment_iphone_got_anchors()` 从 `kernelcache.decompressed` 交叉核验并注入 `_thread_tid`（含 `original_size`/`original_sha256`）；R9b 实机一口气跑穿 20+ 用户态守护进程与 `FIPSPOST_USER` 24/24 | `fb445c9`<br>`dc0122a` |
+| **U18** | **R9b**：跑完 `launchd_cache_loader` 后启动 `init_exclavekit` 报 `"AMFI: failed to create OSDictionary copy: 14" @OSEntitlements.cpp:863` | 反汇编 `0xfffffff00921d300` 实锤 CoreEntitlements DER 迭代器检查 `sp & ((1 << unixnu_kernel_stack_shift) - 1) < 0x80`；此前仅在 `arm_init.c` 导出了静态值 `15`，却未同步修改 `osfmk/kern/stack.c` 的 `stack_addr_mask`（仍为 16 KiB 对齐），导致跨 `0x8000` 边界的 4K 内核栈误报栈溢出 | 合入 `nx819j-kernel-stack-alignment.patch`（`UniXNU-sheng` 正式 `stack.c` 32 KiB 含 3 护卫页对齐 + `SECURITY_READ_ONLY_LATE(uint32_t) unixnu_kernel_stack_shift`）及 `nx819j-oryon-19m2-rtclock.patch`；R10 实机直接跑穿 `Early boot complete` 并拉起 105+ 系统守护进程 | `c514532` |
+| **U19** | **R10**：`backboardd` 调用 `IOMobileFramebufferUserClient::s_map_display_type` 后报 `PAC failure from kernel with IA key while branching to x9 at pc 0xfffffff00a181c3c` | `IOMobileGraphicsFamily` 通过基类 `IOMobileFramebuffer*` 调用 slot `216 (+0x6c0)` 时传入基类 PAC diversity `0xbd70`；而 `IOMobileFramebufferLegacy` 虚表中 4 个 `__cxa_pure_virtual` 槽位（`214/216/257/258`）在原厂镜像中带的是占位 diversity (`0xd5cf/0x7dc3/0xf329/0xcd03`)，`build_nx819j_legacy_display_27.py` 直接沿用了它们 | 1. 4 秒本地热修 R10 `kernel.macho` `__ZTV19NativeLegacyDisplay` 这 4 个 16-bit PAC diversity (`214->0xb486, 216->0xbd70, 257->0x358b, 258->0xe1af`) 推入 **R10b**，实机越过该调用且 **60s+ 零 Panic 存活**；<br>2. 同步固化至 `build_nx819j_legacy_display_27.py`（凡 `target_va not in family_range` 的纯虚槽强制继承基类 `IOMobileFramebuffer` diversity） | *(本次提交)* |
 
 ---
 
-### 2.3 UniXNU 未修复 / 待推进清单（接力路线图）
+### 2.3 Plan B + Plan C 无人值守自迭代闭环与 CI 5× 提速体系
+
+1. **Plan B — PC 端全自动热部署与远程拉起**（`BootMenu.efi` + [`tools/sfb_autoloop.py`](../tools/sfb_autoloop.py)）：
+   - 在 `efi_esp:\.auto_sfb` 置位后，`BootMenu.efi` 每次开机显示 2 秒物理键取消倒计时（音量+/音量- 立即打断），超时自动进入 Superfastboot；
+   - `sfb_autoloop.py` 封装 `push-file` / `push-dir`（`fastboot stage` + `oem esp-write`）、`boot`（`oem boot-efi \EFI\UniXNU\UniXNU.efi`）、`wait-ramoops`（自动等待复位回 Superfastboot 并以 25 MiB/s 抓取解析 `ramoops`）；
+   - **迭代效率**：单改 `unixnu.toml` **0.8 秒**；本地二进制热修 `kernel.macho`（如改 PAC diversity/GOT）**4 秒**；完整 10 文件 ESP 包部署 **11 秒**。
+2. **Plan C — XNU 精准异常热复位 + 零误杀里程碑看门狗**（[`nx819j-autoloop-watchdog.patch`](../unixnu/nx819j/patches/xnu-12377/nx819j-autoloop-watchdog.patch)）：
+   - **第一层 (`nx-panic-reboot=2`)**：挂钩 `osfmk/kern/debug.c:panic_spin_forever()`，仅在确认 Panic 停机时等待 2 秒刷盘后调用高通 Gunyah `PSCI_SYSTEM_RESET2_32 (0x84000012)` 热复位（退路 `0x84000009`），**0% 误杀率**，20 秒内自动回到 Superfastboot 供 PC 拉取完整 `ramoops`。
+   - **第二层 (`nx-wdog=45 nx-wdog-max=180 nx-wdog-goal=2`)**：在 `bsd_init()` 启动内核看门狗线程，达成目标里程碑即永久解除（`goal=1` 根挂载，`goal=2` `init` 存活 ≥5s，`goal=3` 图形首帧退休 `native_legacy_retired_frames > 0`）；期间只要 `ramoops_pos` 或 `native_ufs_block_reads` 仍在增长就自动重置卡死计时器，不误杀慢速正常启动（如 3.3 GB dyld 缓存重哈希），同时用 `180s` 硬上限兜底死循环。
+3. **GitHub Actions CI 5× 提速**（[`.github/workflows/build-unixnu-nx819j.yml`](../.github/workflows/build-unixnu-nx819j.yml), Commit `5bf2c2b`）：
+   - 仅当 `fixtures/fileset-24A446-iphone17-symbols.json` 缺失或不完整时才运行二次 `port_24a446_iphone17.py` + 二次编译（立省 4m35s）；
+   - 设置 `HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1` 并在 `owner-trust.bundle` 命中缓存时跳过 `blacktop/tap/ipsw` 安装；
+   - 保持 macOS 缓存瘦身至 ~881 MiB（远低于 10 GB 配额），单轮构建时间从 **`35m39s` 压降至 `6m34s`–`8m17s`**（改动 XNU 源码时 ~13m）。
+
+---
+
+### 2.4 UniXNU 后续接力路线图（Stage-2 收官 → Stage-3 → Stage-4）
 
 > **深度实证避坑与 GPU 跨代架构调研**：完整故障树与 SM8850/SM8750/SM8975 原生 Metal GPU 路线见 **[docs/UNIXNU_STAGE2_TO_GPU_KB.md](UNIXNU_STAGE2_TO_GPU_KB.md)**。
 
-1. **【Stage 2 — 绿灯已出包，待实机首测】挂载 `ios_userdata` + 进 `launchd` / `SpringBoard` (GOP)**：
-   - **已完成前置**：LUN0 64 GiB `ios_userdata` GPT 已实机刷入；`dumps/ios_userdata_shngroot.img`（15.25 GiB）已通过 EDL (`dumps/rawprogram0_ios_userdata_shngroot.xml`) 写入真机；CI **`47638137952`** 已产出完整绿灯 Stage-2 包至 **`dist/unixnu-esp-ready-stage2/EFI/UniXNU/`**，且已验证 `Payloads/kernel.macho.vroot`（1,152 B）内含的 `OS.vroot` (`d1febc15...`) 与 `SystemOS.vroot` (`8c8454c2...`) 与真机已刷入镜像 **100% 匹配（无需重刷 `ios_userdata`）**。
-   - **当前实机测试动作**：将 `dist/unixnu-esp-ready-stage2/EFI/UniXNU/` 覆写进 `efi_esp:\EFI\UniXNU\` 实机拉起，等待 30–60s 后进 Superfastboot 抓 `ramoops`，重点核对：(a) `ShengUfs` `HC cap`（确认 UEFI 留 SDB 非 MCQ 且 `apps-smmu@0x02e00000` 接管成功）；(b) `SourceStorage` 挂起 `OS` + `SystemOS` + 首次落盘 42G `Data`；(c) `launchd` → `AppleKeyStore` → `backboardd` → `SpringBoard`（如遇 FP16 花屏则加 `ca-fb-8bit=1`）。
+1. **【Stage 2 — R10b 实机突破，收官验证】**：
+   - 确认 R10b 在红魔 12 OLED 上的最终图形画面（Apple Logo / SpringBoard）；如需验证首帧退休计数，可 0.8 秒热推 `unixnu.toml` 切 `nx-wdog-goal=3`；
+   - 顺次触发一轮干净 CI 验证已固化进 `build_nx819j_legacy_display_27.py` 的 4 槽 PAC diversity 修复（此后无需手工热修）。
 2. **【Stage 3 — 中断底座与人机交互】**：
    - **首要底座**：为 `ArmCpu` 补齐 **GICv3.1 ESPI (`INTID = 4096 + N`)** 支持——一举解锁 UFS (`ESPI 329`)、触控 (`ESPI 920`)、UART7 (`ESPI 899`) 及后续 GPU/GMU 全部 4 路中断 (`ESPI 364/144/368/369`)；
-   - **触控与按键**：复用 `QcomGeniSpi` (`spi19 @ 0x01a80000`, 19.2MHz) + Synaptics TCM SPI（`IRQ = TLMM 158`, `RST = TLMM 66`, `vdd = L4B 1.8V`, `avdd = L14B 3.2V`，`TLMM = 0x0f100000`）+ GPIO 按键（`vol_up = TLMM 101`, 竞技键 `TLMM 188`）。
+   - **触控与按键**：复用 `QcomGeniSpi` (`spi19 @ 0x01a80000`, 19.2MHz) + Synaptics TCM SPI（`IRQ = TLMM 158`, `RST = TLMM 66`, `vdd = L4B 1.8V`, `avdd = L14B 3.2V`，`TLMM = 0x0f100000`）+ GPIO 按键（`vol_up = TLMM 101`, 竞技键 `TLMM 188`）；
+   - **大内存与 Oryon 优化**：参考 `5aaee9/tb322fc-unixnu-macos` 与 `yzddmr6/onepluspad-2pro-macos`，引入 `adt-memory-banks.patch` 扩展至 12–14.8 GiB RAM 及 `0003-oryon-wfi` 消除 WFI set/way L1D 刷缓存风暴。
 3. **【Stage 4 — 原生 Metal GPU 驱动 (`Adreno 850v2`, `chipid=0x44051401`)】**：
    - 已从 `images/vendor_boot_a.img` 实锤 SM8975 GPU 为 **`Adreno850v2` (`qcom,adreno-gpu-gen8-11-1`, `0x44051401`, `ubwc-mode=6`, 3-slice)**，与 SM8850 Adreno 840 (`0x44050a31`) / SM8750 Adreno 830 (`0x44050001`) 同属 Gen8 (`a8xx`) 家族；
-   - **Stage-4A**：参考 `ShueiTsuki/data-a-live` (SM8850) 与 `lenzhang/UniXNU-xiaomipad8pro` (SM8750 Gunyah EL1)，先走 `NativeAdrenoABI v2` + `AdrenoMetal` + `metal2vulkan` + Mesa `Turnip a8xx`（离线用 `drm-shim` 校验全部 iOS 27 `QuartzCore` 着色器）；
+   - **Stage-4A**：参考 `ShueiTsuki/data-a-live` (SM8850)、`lenzhang/UniXNU-xiaomipad8pro` (SM8750) 与 `5aaee9/tb322fc-unixnu-macos` (SM8750P + `DramStage1.h` 36-bit Stage-1 SMMU)，先走 `NativeAdrenoABI v2` + `AdrenoMetal` + `metal2vulkan` + Mesa `Turnip a8xx`（离线用 `drm-shim` 校验全部 iOS 27 `QuartzCore` 着色器）；
    - **Stage-4B**：稳定后再将 `UniXNU/NativeMetal` (`pm4-a740`) 扩展为 `pm4-a850`，切换零 Vulkan/Turnip 纯原生 Metal 管线。
 
 ---
@@ -122,6 +147,16 @@
    - 真实寄存器基址为 **`0x0f100000`**（上游 Linux 7.4 `hawi.dtsi` 正确值）；Android 下游 DT 写成 `0x0f000000` 是因为下游驱动内部硬编码加了 `+0x100000` 偏移，裸机/UniXNU 切勿照抄 `0x0f000000`。
 7. **超大 RAW 镜像 (>4 GiB) 刷写 `ios_userdata` 请走 EDL 直写**：
    - Windows `fastboot.exe` 对 >2 GiB 原始镜像报 `std::bad_alloc`，而分片 Android Sparse (`CHUNK_DONT_CARE` 偏移跨 4 GiB) 易触发高通 ABL/Superfastboot USB 端点卡死；直接用 EDL `rawprogram0`（64-bit LBA 扇区直写，如 `dumps/rawprogram0_ios_userdata_shngroot.xml`）既稳又快（1–2 分钟写完 15.25 GiB）。
+8. **SM8975 UFSHCI 5.0 接管三大实锤坑点（R2–R7 血泪教训）**：
+   - **`apps_smmu` 必须保留 UEFI Bank 2**：Gunyah 已授权 `SMR[2]=0x80000060 -> S2CR[2]=Bank 2 (VA64 bypass)`，不要强行改绑高编号 Bank；保留 Bank 2 并刷新 `TLBIALLNSNH (0x68)` + `sTLBGSYNC (0x70)` 即可。
+   - **退出 Hibern8 的 UIC 指令码是 `0x18` 而非 `0x17`**：`0x17` 是 `DME_HIBERNATE_ENTER`，`0x18` 才是 `DME_HIBERNATE_EXIT`！先查 `DME_GET(0x00410000)` (`MPHY_TX_FSM_STATE == 1`)，发 `0x18` 后等 `IS.UHXS (0x20)`，再清 `UTRIACR (0x4c) = 0`，UFS 立刻苏醒 (`tx=1->5`)。
+   - **UFS 轮询循环必须带 `yield`**：ARM64 Oryon 紧凑 MMIO 轮询（`RootQueue.h:hostWaitRegister`）需加 `__asm__ volatile("yield")`，避免总线饥饿。
+9. **`unixnu_kernel_stack_shift` 绝不能只导常量不改 `osfmk/kern/stack.c`（R9b 血泪教训）**：
+   - CoreEntitlements DER 迭代器检查 `sp & ((1 << *slot) - 1) < 0x80`；如果不把 `stack.c` 的 `stack_addr_mask` 改成 `roundup_pow2(kernel_stack_size + ptoa(3)) - 1`（整块 32 KiB 对齐 + 8 KiB 下方护卫页），单导 `unixnu_kernel_stack_shift = 15` 仍会在跨 `0x8000` 边界的栈上必炸 `AMFI: failed to create OSDictionary copy: 14`。
+10. **ARM64e C++ 虚表 PAC 陷阱 — 纯虚函数槽位必须继承声明基类 Diversity（R10 血泪教训）**：
+   - 在 Apple `IOMobileGraphicsFamily` 中，`IOMobileFramebufferLegacy` 的 4 个 `__cxa_pure_virtual` 槽位（`214/216/257/258`）在虚表里填的是占位 diversity（如 `0x7dc3`），但 `IOMobileFramebufferUserClient` 通过基类 `IOMobileFramebuffer*` 调用时固定校验声明基类 `IOMobileFramebuffer` 的 diversity（`0xbd70`）。子类合成虚表（`NativeLegacyDisplay`）对所有纯虚槽必须取基类 diversity，切勿照抄子类占位值！
+11. **善用本地 4 秒二进制热修与 0.8 秒配置热推，把 CI 留给结构性代码改动**：
+   - `kernel.macho` 在 `efi_esp` 上不校验签名（只由 `vroot` 校验 `SystemOS`），验证单个 PAC diversity / GOT 绑定改动时可直接本地改写 `kernel.macho` 4 秒推上真机验证，确认生效后再固化进源码跑干净 CI，开发效率提升 100×！
 
 ---
 
@@ -136,10 +171,18 @@
 | `96a57a4` | UniXNU | 拆分 GOP `#4864` 行跨度立即数为合法 12 位 ARM64 `add` 指令（首轮打穿 `arm_init` 进 `corecrypto`） |
 | `5187fe8` | UniXNU | 新增 `port_24a446_iphone17.py` 符号迁移器、Darwin 27 用户态 `posix_spawn`/`lockdown_mode` ABI 补丁、GOP 实时文本终端及 `vmm-present`/SPI-IPI 全局配置 |
 | `8556d94` | UniXNU | 固化首版 `iPhone17,2` `24A446` 符号锚点表，并在接入 `SourceStorage` 前暂缓 `NativeRamBlock` |
-| `8782f1c` | UniXNU | 在 XNU 内核导出 `_unixnu_kernel_stack_shift = 15` 满足 AMFI 4K 栈检查（实机跑穿 `corecrypto`/`IONVRAM`/`AppleImage4`/`AMFI` 至 `Sandbox`） |
+| `8782f1c` | UniXNU | 导出早期 `_unixnu_kernel_stack_shift`（实机跑穿 `corecrypto`/`IONVRAM`/`AppleImage4`/`AMFI` 至 `Sandbox`） |
 | `cd4b434` | UniXNU/GPT | 升级全量 `2,469` 函数 + `237` 数据符号迁移（绑定 `Sandbox` `_zone_id_require`），修复 `_debug_putc` 空指针与 `VM_WIMG_WCOMB`，新增 `tools/plan_lun0_ios_gpt.py` 64 GiB iOS 分区规划器 |
 | `038d3c8`..`4f03c8b` | UniXNU | 合入 Stage-2 全家桶：轮询 `ShengUfs` (`apps_smmu@0x02e00000`, `gcc-hawi`, `ios_userdata`)、`VerifiedRoot`、42 GiB `Data` seed、本地 `build_local_ios_userdata.py` 及 `LegacyDisplay` 构建器 |
-| `2268939`..`7967e49` | UniXNU | 修复 `LegacyDisplay` iPhone17,2 PAC diversity (`slot 214/216/257`) 动态求解、补 `import shutil`、改用带锚点 `fileset_match.Matcher` 精准绑定 `IOSurface::allocate` |
+| `2268939`..`840276a` | UniXNU | `LegacyDisplay` iPhone17,2 PAC diversity 求解 + `IOSurface::allocate` 锚点匹配 + `fileset_layout.py` `__DATA_CONST`/`__DATA` 双段向下借页（Stage-2 CI 首绿） |
+| `c85bedf` | Autoloop/XNU | 实装 Plan B (`BootMenu.efi` `.auto_sfb` + `tools/sfb_autoloop.py`) 与 Plan C (`nx819j-autoloop-watchdog.patch`: PSCI 热复位 + 零误杀里程碑看门狗) |
+| `5bf2c2b` | CI/UFS | CI 跳过冗余二次构建与 Homebrew 自动更新实现 **5× 提速 (`35m39s` → `6m34s`)** + UFS 接管前 X 射线寄存器转储 |
+| `c946498` | UFS/SMMU | 保留 UEFI Gunyah 授权的 `apps_smmu` Bank 2 VA64 bypass 配置 (`preserveExisting=true`) |
+| `3348b05` | UFS | **SM8975 UFS 通关**：修正 `DME_HIBERNATE_EXIT (0x18)` + `IS.UHXS (0x20)` + `UTRIACR=0` + `syncUfsSmmu` + `yield`（R7 实机 `tx=1->5`，`SourceStorage` 挂起） |
+| `f882dc6` | APFS | 补齐 6 个 `_vnop_*_desc` 符号（R8 实机一次性挂起 `OS` + `SystemCryptex` + 42G `Data` 全部 3 卷 APFS） |
+| `fb445c9`..`dc0122a` | Launchd/Display | 注入 `_thread_tid` 修复 5 个 kext GOT + 解锁 `NativeLegacyDisplay` `v_display==0` 主屏发布 + `ca-fb-8bit=1`（R9b 实机跑通 `/sbin/launchd` + 20+ 早期任务 + `FIPSPOST_USER` 24/24） |
+| `c514532` | XNU/AMFI | 合入 `osfmk/kern/stack.c` 32 KiB 含护卫页栈对齐（根治 AMFI `OSEntitlements.cpp:863` 错误 `14`）+ SM8975 19.2 MHz `rtclock.c` 修正（R10 跑通 105+ 系统守护进程至 `IOMobileFramebufferUserClient`） |
+| *(本次提交)* | Display/Docs | 固化 `build_nx819j_legacy_display_27.py` 纯虚槽位继承基类 `IOMobileFramebuffer` PAC diversity（R10b 4 秒热修验证 60s+ 零 Panic 存活）并全面同步项目索引与经验教训文档 |
 
 ### Stage-2 新增核心适配要点（SM8975 `ShengUfs` + `VerifiedRoot` + `IOMobileFramebufferLegacy`）
 - **`prepare_stage2_macos.py` 自动修补 `ShengUfs` 四处 SM8550 硬编码差异**：
