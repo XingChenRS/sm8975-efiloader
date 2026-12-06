@@ -98,6 +98,10 @@ kernel_args = [
   "smp=1",
   "armcpu-spi-ipi=1",
   "armcpu-self-ipi=1",
+  "nx-panic-reboot=2",
+  "nx-wdog=45",
+  "nx-wdog-max=180",
+  "nx-wdog-goal=2",
 ]
 
 [payload.adt]
