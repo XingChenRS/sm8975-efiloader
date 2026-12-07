@@ -605,7 +605,7 @@ public:
     compile_c(gpu_dir / "Nx819jGpuFwSlot.c", out_dir / "Nx819jGpuFwSlot.o", inc_flags)
     ring_src = drv_dir / "Adreno830"
     pm4_src = unixnu_checkout / "kits/AdrenoPM4"
-    smmu_src = unixnu_checkout / "kits/ArmSmmu4K"
+    smmu_src = drv_dir / "ArmSmmu4K" if (drv_dir / "ArmSmmu4K").is_dir() else (unixnu_checkout / "kits/ArmSmmu4K")
     require(ring_src.is_dir(), f"Missing Adreno830 checkout at {ring_src}")
     require(pm4_src.is_dir(), f"Missing AdrenoPM4 kit at {pm4_src}")
     require(smmu_src.is_dir(), f"Missing ArmSmmu4K kit at {smmu_src}")
