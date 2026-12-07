@@ -53,7 +53,7 @@ jobs:
         working-directory: UniXNU
         run: |
           set -euo pipefail
-          git submodule update --init --depth 1 drivers/Adreno740 drivers/AdrenoMetal kits/AdrenoPM4
+          git submodule update --init --depth 1 drivers/Adreno740 drivers/AdrenoMetal drivers/GopFramebuffer kits/AdrenoPM4
           mkdir -p .cache/gpu-reference build
           git init -q .cache/mesa-work
           git -C .cache/mesa-work fetch --depth 1 https://github.com/chaotic-cx/mesa-mirror 85fda3b36405bcaea8bffc64aa4f2651dc90770d
