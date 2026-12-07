@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 XingChenRS <https://github.com/XingChenRS>
 #pragma once
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOService.h>

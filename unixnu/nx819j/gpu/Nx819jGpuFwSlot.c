@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 XingChenRS <https://github.com/XingChenRS>
 // Writable __DATA slot populated locally by tools/inject_gpu_fw.py (never contains vendor blobs in git).
 #include "Nx819jGpuFwSlot.h"
 

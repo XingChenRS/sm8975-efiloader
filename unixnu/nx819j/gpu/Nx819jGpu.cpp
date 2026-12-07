@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 XingChenRS <https://github.com/XingChenRS>
 // NX819J (RedMagic 12, SM8975) Stage-4A Adreno 850v2 (0x44051401) GPU Bring-Up Driver (R14).
 //
 // Controlled by boot-arg `nx-gpu=<level>` (default 2 = safe CX + PLL0 788MHz + GMU clk + SMMU/GMU readback):

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 XingChenRS <https://github.com/XingChenRS>
 // NX819J (SM8975) runtime-adopted IOHIDDevice for iPhone17,2 (iOS 27 24A446, arm64e).
 // Zero IOHIDFamily link symbols: adopts live prelinked com.apple.iokit.IOHIDFamily metaclass & vtable
 // using build-time extracted 24A446 slot PAC diversities (Nx819jHidSlots.h).
