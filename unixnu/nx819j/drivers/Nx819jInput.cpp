@@ -34,8 +34,9 @@ extern "C" void nx819j_ramoops_tail_puts(const char *s);
 
 namespace {
 
-// Proven UniXNU/ShengHidInput Report 1 (Boot Keyboard) + Report 2 (Consumer Control:
-// bit0=Menu/Home 0x40, bit1=Power 0x30, bit2=Vol+ 0xe9, bit3=Vol- 0xea).
+// Proven UniXNU/PaganiInput Report 1 (Boot Keyboard) + Report 2 (Consumer Control + Telephony Ring Select):
+//   bit0=Menu/Home (0x0c/0x40), bit1=Power (0x0c/0x30), bit2=Vol+ (0x0c/0xe9), bit3=Vol- (0x0c/0xea),
+//   bit4=Telephony Ring Select (0x0b/0x2e, 1=ring).
 static const uint8_t kButtonsDescriptor[] = {
     0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x85, 0x01,
     0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00, 0x25, 0x01,
@@ -45,7 +46,8 @@ static const uint8_t kButtonsDescriptor[] = {
     0x75, 0x08, 0x95, 0x06, 0x81, 0x00,
     0x85, 0x02, 0x05, 0x0c, 0x09, 0x40, 0x09, 0x30, 0x09, 0xe9, 0x09, 0xea, 0x15, 0x00, 0x25, 0x01,
     0x75, 0x01, 0x95, 0x04, 0x81, 0x02,
-    0x75, 0x04, 0x95, 0x01, 0x81, 0x03, 0xc0
+    0x05, 0x0b, 0x09, 0x2e, 0x95, 0x01, 0x81, 0x02,
+    0x75, 0x03, 0x81, 0x03, 0xc0
 };
 
 // Proven UniXNU/ShengHidInput Report 3: 10-finger Touch Screen with Touch Valid (0x47) = 1.
@@ -466,30 +468,53 @@ bool enableSpi19Clocks() {
     return false;
 }
 
-void configureTouchPinsAndReset(const MmioWin &tlmm) {
-    auto cfgPin = [&](unsigned g, uint32_t cfg) {
-        tlmm.w32((uint64_t)g * 0x1000ULL + 0x00ULL, cfg);
+void configureTouchPinsAndReset(const MmioWin &tlmm, uint32_t *outIrqPre, uint32_t *outIrqMid, uint32_t *outIrqPost) {
+    // CRITICAL SM8975 (pinctrl-art.ko + pinctrl-msm.ko) TLMM rule:
+    //   BIT(11) = EGPIO_PRESENT (RO), BIT(12) = EGPIO_ENABLE (1 = APPS TLMM owns pin, 0 = remote eGPIO!).
+    // Overwriting TLMM_GPIO_CFG with 0 in bits [31:10] hands gpio48..51/66/158 away from APPS TLMM!
+    auto cfgPin = [&](unsigned g, uint32_t low10) {
+        const uint32_t old = tlmm.r32((uint64_t)g * 0x1000ULL + 0x00ULL);
+        uint32_t val = (old & ~0x3ffu) | (low10 & 0x3ffu);
+        if (old & (1u << 11)) {
+            val |= (1u << 12); // EGPIO_ENABLE = 1 -> keep pin routed to APPS TLMM
+        }
+        tlmm.w32((uint64_t)g * 0x1000ULL + 0x00ULL, val);
     };
     auto setOut = [&](unsigned g, uint32_t hi) {
         tlmm.w32((uint64_t)g * 0x1000ULL + 0x04ULL, hi ? 2u : 0u);
     };
 
-    // spi19: gpio48..51 func_sel=1 (qup4_se0), 6 mA (drv=2), MISO/MOSI/SCLK no-pull, CS pull-up
+    const uint32_t pre48 = tlmm.r32(48ULL * 0x1000ULL);
+    const uint32_t pre66 = tlmm.r32(66ULL * 0x1000ULL);
+    const uint32_t pre158 = tlmm.r32(158ULL * 0x1000ULL);
+
+    // spi19: gpio48..51 func_sel=1 (qup4_se0_l0..l3, verified in pinctrl-art.ko), 6 mA (drv=2), bias-disable
     cfgPin(48, (2u << 6) | (1u << 2) | 0u);
     cfgPin(49, (2u << 6) | (1u << 2) | 0u);
     cfgPin(50, (2u << 6) | (1u << 2) | 0u);
     cfgPin(51, (2u << 6) | (1u << 2) | 3u);
 
-    // Touch IRQ gpio158: GPIO input, pull-up
+    // Touch IRQ gpio158: GPIO input, pull-up (6 mA field unused for input)
     cfgPin(158, 0x00000003u);
+    if (outIrqPre) *outIrqPre = tlmm.r32(158ULL * 0x1000ULL + 4ULL) & 1u;
 
-    // Touch RST gpio66: drive high before enabling output (PaganiInput.cpp:279), then pulse active-low 20ms -> high 220ms
+    // Touch RST gpio66: drive high before enabling output (PaganiInput.cpp:279), then pulse low 20ms -> high 220ms
     setOut(66, 1u);
-    cfgPin(66, (1u << 9) | (0u << 6));
+    cfgPin(66, (1u << 9) | (2u << 6) | 0u);
     setOut(66, 0u);
     IOSleep(20);
+    if (outIrqMid) *outIrqMid = tlmm.r32(158ULL * 0x1000ULL + 4ULL) & 1u;
     setOut(66, 1u);
     IOSleep(220);
+    if (outIrqPost) *outIrqPost = tlmm.r32(158ULL * 0x1000ULL + 4ULL) & 1u;
+
+    char buf[224];
+    snprintf(buf, sizeof(buf),
+             "[nx-touch] tlmm cfg: g48=%x->%x g51=%x g66=%x->%x(io=%x) g158=%x->%x\n",
+             pre48, tlmm.r32(48ULL * 0x1000ULL), tlmm.r32(51ULL * 0x1000ULL),
+             pre66, tlmm.r32(66ULL * 0x1000ULL), tlmm.r32(66ULL * 0x1000ULL + 4ULL) & 3u,
+             pre158, tlmm.r32(158ULL * 0x1000ULL));
+    logBoth(buf);
 }
 
 void inputWorker(void *, wait_result_t) {
@@ -521,14 +546,14 @@ void inputWorker(void *, wait_result_t) {
     const bool ponOk = spmiPon.init();
 
     const Nx819jHidConfig btnCfg = {
-        "GPIO",
+        "SPMI",
         "Nubia",
         "NX819J Hardware Buttons",
         0x19d2u,
         0x8191u,
         0x4e580001u,
         0x01u, // Generic Desktop
-        0x06u, // Keyboard (with Consumer Control report 2)
+        0x06u, // Keyboard (with Consumer Control + Telephony Ring Select report 2)
         kButtonsDescriptor,
         (uint32_t)sizeof(kButtonsDescriptor),
         false,
@@ -544,9 +569,7 @@ void inputWorker(void *, wait_result_t) {
         logBoth("[nx-hid] buttons HID creation FAILED\n");
     }
 
-    // 2. Power on Touch VRM Rails (L4B_E0 1.8V + L14B_E0 3.2V) & Bring up Synaptics TCM SPI19
-    (void)enableTouchPowerRails();
-
+    // 2. Bring up Synaptics TCM SPI19 (match PaganiInput.cpp order: SPI/DMA -> loopback check -> RPMh power -> TLMM+reset -> TCM)
     MmioWin qupWrap, spiSe;
     SpiCtx spiCtx = {};
     struct s3910 ts = {};
@@ -557,10 +580,6 @@ void inputWorker(void *, wait_result_t) {
         qupWrap.open(0x01ac0000ULL, 0x1000ULL) &&
         spiSe.open(0x01a80000ULL, 0x4000ULL)) {
         if (loadGeniSpiFirmware(qupWrap, spiSe)) {
-            const uint32_t irqPre = tlmm.r32(158ULL * 0x1000ULL + 4ULL) & 1u;
-            configureTouchPinsAndReset(tlmm);
-            const uint32_t irqPost = tlmm.r32(158ULL * 0x1000ULL + 4ULL) & 1u;
-
             spiCtx.wrap = &qupWrap;
             spiCtx.se = &spiSe;
             spiCtx.dmaMd = nullptr;
@@ -582,12 +601,30 @@ void inputWorker(void *, wait_result_t) {
             int src = (irc == 0) ? geni_spi_setup(&spiCtx.spi, 0u, 0u) : irc;
             int crc = (src == 0) ? geni_spi_set_clock(&spiCtx.spi, 1000000u, 19200000u, 0u) : src;
 
+            // 1ms internal SE_SPI_LOOPBACK self-test: separates SE-DMA/SMMU engine health from external pins/chip
+            int lbRc = -1;
+            uint8_t lbRx[4] = {};
+            uint32_t lbTxIn = 0, lbRxIn = 0;
+            if (crc == 0) {
+                const uint8_t lbTx[4] = {0xa5u, 0x5au, 0x12u, 0x34u};
+                (void)geni_spi_setup(&spiCtx.spi, GENI_SPI_LOOP, 0u);
+                lbRc = geni_spi_transfer(&spiCtx.spi, lbTx, lbRx, sizeof(lbTx), 0);
+                lbTxIn = spiCtx.spi.last_tx_in;
+                lbRxIn = spiCtx.spi.last_rx_in;
+                (void)geni_spi_setup(&spiCtx.spi, 0u, 0u);
+            }
+
+            // Enable L4B_E0 (1.8V) & L14B_E0 (3.2V) via RPMh, then configure TLMM (with BIT12 EGPIO_ENABLE=1) & pulse reset
+            (void)enableTouchPowerRails();
+            uint32_t irqPre = 0, irqMid = 0, irqPost = 0;
+            configureTouchPinsAndReset(tlmm, &irqPre, &irqMid, &irqPost);
+
             char buf[256];
             snprintf(buf, sizeof(buf),
-                     "[nx-touch] geni_spi: init=%d setup=%d clk=%d dma=%d fw=%08x ifdis=%x st=%08x fifo=%u/%ub irq158=%u->%u\n",
-                     irc, src, crc, dmaOk ? 1 : 0, spiCtx.spi.info.fw_revision, spiCtx.spi.info.if_disable,
-                     spiCtx.spi.info.geni_status, spiCtx.spi.info.tx_fifo_depth,
-                     spiCtx.spi.info.fifo_width_bits, irqPre, irqPost);
+                     "[nx-touch] geni_spi: init=%d clk=%d dma=%d lb(%d)=%02x%02x%02x%02x(ti=%u,ri=%u) fw=%08x ifdis=%x irq158=%u/%u/%u\n",
+                     irc, crc, dmaOk ? 1 : 0, lbRc, lbRx[0], lbRx[1], lbRx[2], lbRx[3],
+                     lbTxIn, lbRxIn, spiCtx.spi.info.fw_revision, spiCtx.spi.info.if_disable,
+                     irqPre, irqMid, irqPost);
             logBoth(buf);
 
             if (crc == 0) {
@@ -631,8 +668,9 @@ void inputWorker(void *, wait_result_t) {
                     memset(ff, 0xff, sizeof(ff));
                     int prc = geni_spi_transfer(&spiCtx.spi, ff, raw, sizeof(raw), 0);
                     snprintf(buf, sizeof(buf),
-                             "[nx-touch] s3910_start FAIL rc=%d stage=%s detail=%08x raw(%d)=%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\n",
+                             "[nx-touch] s3910_start FAIL rc=%d stage=%s detail=%08x raw(%d,ti=%u,ri=%u)=%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\n",
                              trc, ts.stage ? ts.stage : "none", ts.detail, prc,
+                             spiCtx.spi.last_tx_in, spiCtx.spi.last_rx_in,
                              raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
                              raw[8], raw[9], raw[10], raw[11]);
                     logBoth(buf);
@@ -648,19 +686,24 @@ void inputWorker(void *, wait_result_t) {
     // 3. Unified low-overhead polling loop (Buttons: Power/Home + Vol+ + Vol-, and Synaptics Touch)
     bool lastPwr = false, lastVolUp = false, lastVolDn = false;
     uint64_t pwrChgMs = 0, volUpChgMs = 0, volDnChgMs = 0;
-    uint8_t lastBtnBits = 0;
+    uint8_t lastBtnBits = 0xffu; // force initial {0x02, 0x10} (ring=1, no keys) once IOHIDEventDriver binds
     uint32_t btnEvents = 0;
+    bool btnBound = false;
 
     struct s3910_frame prevFrame = {};
     uint32_t touchReports = 0;
     uint32_t touchErrors = 0;
     bool fingersDown = false;
+    bool touchBound = false;
 
     for (;;) {
         const uint64_t now = nowMs();
 
         // --- Buttons poll (SPMI v8 PON Power + Vol-, TLMM 101 Vol+) ---
         if (btnDev) {
+            if (!btnBound) {
+                btnBound = nx819j_hid_bind_event_driver(btnDev, false);
+            }
             const bool volUpRaw = ((tlmm.r32(101ULL * 0x1000ULL + 4ULL) & 1u) == 0u);
             if (volUpRaw != lastVolUp && (now - volUpChgMs) >= 25ull) {
                 lastVolUp = volUpRaw;
@@ -679,19 +722,23 @@ void inputWorker(void *, wait_result_t) {
                     }
                 }
             }
-            uint8_t bits = 0;
+            uint8_t bits = 0x10u; // bit4 = Telephony Ring Select (1 = ring)
             if (lastPwr) bits |= 0x02u;   // Power (0x30) -> RedMagic Power/Home lock-wake key
             if (lastVolUp) bits |= 0x04u; // Volume Increment (0xe9)
             if (lastVolDn) bits |= 0x08u; // Volume Decrement (0xea)
-            if (bits != lastBtnBits) {
+            if (btnBound && bits != lastBtnBits) {
                 uint8_t rep[2] = {0x02u, bits};
                 IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::withBytes(rep, sizeof(rep), kIODirectionNone);
                 if (md) {
                     if (nx819j_hid_handle_report(btnDev, md) == kIOReturnSuccess) {
                         lastBtnBits = bits;
                         if (++btnEvents <= 32u) {
-                            printf("[nx-hid] btn report #%u bits=0x%02x (pwr=%u vol+=%u vol-=%u)\n",
-                                   btnEvents, bits, (bits >> 1) & 1u, (bits >> 2) & 1u, (bits >> 3) & 1u);
+                            char emsg[128];
+                            snprintf(emsg, sizeof(emsg),
+                                     "[nx-hid] btn report #%u bits=0x%02x (pwr=%u vol+=%u vol-=%u)\n",
+                                     btnEvents, bits, (bits >> 1) & 1u, (bits >> 2) & 1u, (bits >> 3) & 1u);
+                            if (btnEvents <= 8u) logBoth(emsg);
+                            else printf("%s", emsg);
                         }
                     }
                     md->release();
@@ -701,6 +748,9 @@ void inputWorker(void *, wait_result_t) {
 
         // --- Synaptics Touch poll ---
         if (touchOnline) {
+            if (!touchBound) {
+                touchBound = nx819j_hid_bind_event_driver(touchDev, true);
+            }
             const bool irqLow = ((tlmm.r32(158ULL * 0x1000ULL + 4ULL) & 1u) == 0u);
             if (irqLow || fingersDown) {
                 struct s3910_frame cur = {};
@@ -708,14 +758,17 @@ void inputWorker(void *, wait_result_t) {
                 if (prc == 1) {
                     uint8_t report[62];
                     s3910_hid_report(&cur, &prevFrame, report);
-                    if (report[61] > 0) {
+                    if (touchBound && report[61] > 0) {
                         IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::withBytes(report, sizeof(report), kIODirectionNone);
                         if (md) {
                             (void)nx819j_hid_handle_report(touchDev, md);
                             md->release();
                         }
                         if (++touchReports <= 16u) {
-                            printf("[nx-touch] report #%u contacts=%u\n", touchReports, report[61]);
+                            char tmsg[128];
+                            snprintf(tmsg, sizeof(tmsg), "[nx-touch] report #%u contacts=%u\n", touchReports, report[61]);
+                            if (touchReports <= 4u) logBoth(tmsg);
+                            else printf("%s", tmsg);
                         }
                     }
                     fingersDown = false;
