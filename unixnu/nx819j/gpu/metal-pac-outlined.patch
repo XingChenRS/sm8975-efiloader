@@ -1,0 +1,93 @@
+diff --git a/scripts/rust-pac-rewrite.py b/scripts/rust-pac-rewrite.py
+index 04ab243..dc64c35 100755
+--- a/scripts/rust-pac-rewrite.py
++++ b/scripts/rust-pac-rewrite.py
+@@ -219,6 +219,29 @@ def is_epilogue_insn(w: int) -> bool:
+     return False
+ 
+ 
++def may_write_gpr(w: int, reg: int) -> bool:
++    """Conservative: every AArch64 GPR destination is encoded in Rt/Rd (4:0), Rn (9:5: writeback,
++    CCMP/CCMN) or Rt2/Rs (14:10). An instruction merely reading X[reg] there counts as a write."""
++    return reg in (w & 31, (w >> 5) & 31, (w >> 10) & 31)
++
++
++def outlined_body_keeps_target(data: bytes | bytearray, pc: int, reg: int, sym_start: int,
++                               vmaddr: int, fileoff: int) -> bool:
++    """True when no instruction of an outlined function's straight-line body can write X[reg]. The
++    outliner shares one function tail between its callers, so each of them holds the same tail-call
++    target in X[reg] before its `bl`. A call inside the body leaves a callee-saved X[reg] (x19..x28)
++    intact."""
++    callee_saved = 19 <= reg <= 28
++    for cur in range(sym_start, pc, 4):
++        w = read_word(data, cur, vmaddr, fileoff)
++        is_bl = (w & 0xFC000000) == 0x94000000
++        if is_bl and callee_saved:
++            continue
++        if is_ctrl_barrier(w) or may_write_gpr(w, reg):
++            return False
++    return True
++
++
+ def read_word(data: bytes | bytearray, pc: int, vmaddr: int, fileoff: int) -> int:
+     return struct.unpack_from('<I', data, pc - vmaddr + fileoff)[0]
+ 
+@@ -434,7 +457,7 @@ def verify_tail_call_br(
+             steps += 1
+             continue
+         if not is_definitely_non_writing(w, tracked):
+-            return None
++            break
+         cur -= 4
+         steps += 1
+ 
+@@ -443,6 +466,9 @@ def verify_tail_call_br(
+             return 'leaf_arg'
+         if 'OUTLINED_FUNCTION_' in sym_name and 0 <= tracked <= 17:
+             return 'outlined_tail_call'
++    if 'OUTLINED_FUNCTION_' in sym_name and reg < 29 and \
++            outlined_body_keeps_target(data, pc, reg, sym_start, vmaddr, fileoff):
++        return 'outlined_tail_call'
+     return None
+ 
+ 
+@@ -496,8 +522,9 @@ def rewrite_image_bytes(
+                     )
+                 tc_reason = verify_tail_call_br(data, pc, reg, address, name, vmaddr, fileoff)
+                 if tc_reason is None:
++                    body = ' '.join(f'{read_word(data, p, vmaddr, fileoff):08x}' for p in range(max(address, pc - 60), pc + 4, 4))
+                     raise RuntimeError(
+-                        f'FAIL-CLOSED: unclassified br x{reg} at {pc:#x} in {name} [{address:#x}..{sym_end:#x})'
++                        f'FAIL-CLOSED: unclassified br x{reg} at {pc:#x} in {name} [{address:#x}..{sym_end:#x}) body: {body}'
+                     )
+ 
+             target = tramp[reg]
+diff --git a/scripts/test-rust-pac-rewrite.py b/scripts/test-rust-pac-rewrite.py
+index 2c484ea..6c18295 100755
+--- a/scripts/test-rust-pac-rewrite.py
++++ b/scripts/test-rust-pac-rewrite.py
+@@ -127,6 +127,9 @@ for label, tc_insns, sname in [
+     ('bl_ret', [enc_bl(base, base + 0x100), enc_mov_x(1, 0), enc_br(1)], '_tc_bl'),
+     ('leaf_arg', [enc_br(0)], '_tc_leaf'),
+     ('outlined', [enc_mov_x(0, 21), enc_br(8)], '_OUTLINED_FUNCTION_1'),
++    # sdiv x8, x8, x9 is outside the non-writing whitelist and leaves the callee-saved target x23 to the callers
++    ('outlined_x23', [0x9AC90908, enc_br(23)], '_OUTLINED_FUNCTION_38'),
++    ('outlined_x23_after_call', [enc_bl(base, base + 0x100), 0x9AC90908, enc_br(23)], '_OUTLINED_FUNCTION_40'),
+ ]:
+     buf, syms, secs = make_env(tc_insns, sym_name=sname)
+     c = mod.rewrite_image_bytes(buf, syms, {1}, 0x1000, 0x3000, 0, 0, secs)
+@@ -149,6 +152,14 @@ for label, bad_insns in [
+     except RuntimeError:
+         pass
+ 
++# 5b. An outlined body that may write its own target register (sdiv x23, x8, x9) still fails closed
++buf, syms, secs = make_env([0x9AC90917, enc_br(23)], sym_name='_OUTLINED_FUNCTION_39')
++try:
++    mod.rewrite_image_bytes(buf, syms, {1}, 0x1000, 0x3000, 0, 0, secs)
++    raise AssertionError('Expected fail-closed error for an outlined body that writes the target')
++except RuntimeError:
++    pass
++
+ # 6. Audit catches manually corrupted jump table (b _nmb_pac_call_x9)
+ buf, syms, secs = make_env(insns)
+ delta = ((0x2000 + 4 * 9) - (base + 16)) >> 2
