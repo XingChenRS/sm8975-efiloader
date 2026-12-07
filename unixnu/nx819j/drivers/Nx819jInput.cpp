@@ -32,17 +32,18 @@
 #include "Nx819jS3910.h"
 
 extern "C" void nx819j_ramoops_tail_puts(const char *s);
-extern "C" void nx819j_perf_interactive(int active);
 extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                                       uint32_t *readback, uint64_t *router);
 extern "C" IOReturn armcpu_spi_mask(uint32_t intid, bool masked);
 
 // spi19 touch controller, GICv3.1 ESPI 920. INTID = 4096 + ESPI.
+// The line is level-low while a report is queued. Mask in the ISR so EOIR
+// cannot re-enter until the touch thread has drained GPIO 158.
 constexpr uint32_t kNxTouchIrq = 4096u + 920u;
 static volatile uint32_t gTouchKick;
-static volatile int gWantInteractive;
 
 static void touchIrq(void *) {
+    (void)armcpu_spi_mask(kNxTouchIrq, true);
     __atomic_add_fetch(&gTouchKick, 1u, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&gTouchKick);
 }
@@ -788,14 +789,12 @@ void inputWorker(void *, wait_result_t) {
                         for (unsigned i = 0; i < S3910_CONTACTS; ++i) {
                             if (cur.contact[i].active) { fingersDown = true; break; }
                         }
-                        __atomic_store_n(&gWantInteractive, fingersDown ? 1 : 0, __ATOMIC_RELEASE);
                         prevFrame = cur;
                         touchErrors = 0;
                     } else if (prc == -104) {
                         if (s3910_start(ctx->ts) == 0) {
                             memset(&prevFrame, 0, sizeof(prevFrame));
                             fingersDown = false;
-                            __atomic_store_n(&gWantInteractive, 0, __ATOMIC_RELEASE);
                         }
                     } else if (prc < 0) {
                         if (++touchErrors <= 5u) {
@@ -807,7 +806,15 @@ void inputWorker(void *, wait_result_t) {
                 const bool irqMore = ((ctx->tlmm->r32(158ULL * 0x1000ULL + 4ULL) & 1u) == 0u);
                 const uint32_t kickNow = __atomic_load_n(&gTouchKick, __ATOMIC_ACQUIRE);
                 if (irqMore || kickNow != seenKick) {
+                    if (irqMore) preciseSleepUs(100ull); // queued frame, but a stuck-low line must not peg the CPU
                     continue;
+                }
+                if (touchIrqOn) {
+                    (void)armcpu_spi_mask(kNxTouchIrq, false);
+                    if ((ctx->tlmm->r32(158ULL * 0x1000ULL + 4ULL) & 1u) == 0u ||
+                        __atomic_load_n(&gTouchKick, __ATOMIC_ACQUIRE) != seenKick) {
+                        continue;
+                    }
                 }
                 if (fingersDown) {
                     preciseSleepUs(400ull);
@@ -837,7 +844,6 @@ void inputWorker(void *, wait_result_t) {
     uint32_t btnEvents = 0;
     bool btnBound = false;
 
-    int perfApplied = 0;
     for (;;) {
         const uint64_t now = nowMs();
         if (btnDev) {
@@ -884,12 +890,6 @@ void inputWorker(void *, wait_result_t) {
                     md->release();
                 }
             }
-        }
-        const int wantPerf = (__atomic_load_n(&gWantInteractive, __ATOMIC_ACQUIRE) != 0 ||
-                              lastPwr || lastVolUp || lastVolDn) ? 1 : 0;
-        if (wantPerf != perfApplied) {
-            nx819j_perf_interactive(wantPerf);
-            perfApplied = wantPerf;
         }
         preciseSleepUs(2000ull); // 2 ms poll, 4 ms edge gap: press-to-report about 2-6 ms
     }

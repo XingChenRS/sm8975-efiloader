@@ -829,65 +829,8 @@ bool voteHostDdrAndCn0(uint32_t kbps, int *outCn0Rc, int *outDdrRc) {
     return cn0Rc == 0 && ddrRc == 0;
 }
 
-struct NxPerfDom {
-    uint32_t id;
-    uint32_t idleLvl;
-    uint32_t touchLvl;
-};
-static NxPerfDom gPerfDom[6];
-static uint32_t gPerfDomN;
 static GpuWin gPerfTx;
 static GpuWin gPerfSram;
-static uint32_t gPerfSeq;
-static int gPerfBoosted;
-
-static int32_t perfSetLevel(uint32_t dom, uint32_t level) {
-    if (!gPerfTx.base || !gPerfSram.base) return -19;
-    constexpr uint64_t kShmemOff = 0x80ULL;
-    constexpr uint64_t kDoorbell = 0x104ULL;
-    const uint64_t tWait = nowUs();
-    while ((gPerfSram.r32(kShmemOff + 0x04ULL) & 1u) == 0u) {
-        if ((nowUs() - tWait) > 8000ull) return -110;
-        spinUs(20);
-    }
-    gPerfSeq = (gPerfSeq + 1u) ? (gPerfSeq + 1u) : 1u;
-    const uint32_t tok = gPerfSeq & 0x3ffu;
-    const uint32_t hdr = (0x7u & 0xffu) | ((0x13u & 0xffu) << 10) | (tok << 18);
-    gPerfSram.w32(kShmemOff + 0x04ULL, 0u);
-    gPerfSram.w32(kShmemOff + 0x10ULL, 0u);
-    gPerfSram.w32(kShmemOff + 0x14ULL, 12u);
-    gPerfSram.w32(kShmemOff + 0x18ULL, hdr);
-    gPerfSram.w32(kShmemOff + 0x1cULL, dom);
-    gPerfSram.w32(kShmemOff + 0x20ULL, level);
-    gPerfTx.w32(kDoorbell, gPerfSeq);
-    const uint64_t t0 = nowUs();
-    for (;;) {
-        const uint32_t st = gPerfSram.r32(kShmemOff + 0x04ULL);
-        if ((st & 3u) && (((gPerfSram.r32(kShmemOff + 0x18ULL) >> 18) & 0x3ffu) == tok)) {
-            if (st & 2u) return -5;
-            return (int32_t)gPerfSram.r32(kShmemOff + 0x1cULL);
-        }
-        if ((nowUs() - t0) > 8000ull) return -111;
-        spinUs(20);
-    }
-}
-
-// One table step above the cool idle level, and only while a finger or key is down.
-// The idle level stays the 45% boot choice. This does not re-enumerate SCMI.
-extern "C" void nx819j_perf_interactive(int active) {
-    if (gPerfDomN == 0u || !gPerfTx.base) return;
-    if ((active != 0) == (gPerfBoosted != 0)) return;
-    int32_t rc = 0;
-    for (uint32_t i = 0; i < gPerfDomN; ++i) {
-        const uint32_t lvl = active ? gPerfDom[i].touchLvl : gPerfDom[i].idleLvl;
-        const int32_t one = perfSetLevel(gPerfDom[i].id, lvl);
-        if (one != 0) rc = one;
-    }
-    gPerfBoosted = active ? 1 : 0;
-    char buf[96];
-    snprintf(buf, sizeof(buf), "[nx-perf] interactive=%d rc=%d dom=%u\n", gPerfBoosted, rc, gPerfDomN);
-    gpuLog(buf);
-}
 
 void boostOryonCpuScmi() {
     // Verified directly from SM8975 vendor_boot_a.img DTB[0]:
@@ -1036,25 +979,12 @@ void boostOryonCpuScmi() {
         for (uint32_t i = 0; i < cnt; ++i) {
             if (lvlVal[i] == postLvl) { postKhz = lvlKhz[i]; break; }
         }
-        if (gPerfDomN < 6u && cnt > 0u) {
-            uint32_t up = 0;
-            for (uint32_t i = 0; i < cnt; ++i) {
-                if (lvlVal[i] == postLvl) { up = i; break; }
-            }
-            const uint32_t cap = (cnt - 1u) * 60u / 100u;
-            if (up < cap && up + 1u < cnt) up += 1u;
-            gPerfDom[gPerfDomN].id = d;
-            gPerfDom[gPerfDomN].idleLvl = postLvl;
-            gPerfDom[gPerfDomN].touchLvl = lvlVal[up];
-            gPerfDomN++;
-        }
         int n = snprintf(buf + pos, sizeof(buf) - pos, " d%u(%u:%u->%u/%uMHz,l=%u->%u,rc=%d)",
                          d, cnt, curKhz / 1000u, postKhz / 1000u, maxKhz / 1000u, curLvl, postLvl, setRc);
         if (n > 0 && pos + (size_t)n < sizeof(buf) - 2u) pos += (size_t)n;
     }
     snprintf(buf + pos, sizeof(buf) - pos, "\n");
     gpuLog(buf);
-    gPerfSeq = seq;
 }
 
 bool runStage4a4HfiAndGxOn(const GpuWin &gmu, const GpuWin &rscc, const GpuWin &gxclk,
