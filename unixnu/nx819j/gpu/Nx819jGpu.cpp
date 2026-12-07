@@ -14,6 +14,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <kern/clock.h>
 #include <kern/task.h>
@@ -1802,7 +1803,7 @@ bool runStage4bAdreno850Publish(const GpuWin &smmu, const GpuWin &kgsl, const Gp
         if (x0) *x0 = rc ? rc : (int64_t)x1;
         return (rc == 0 && (uint32_t)x1 == 0u) ? 0 : -1;
     };
-    smmuCfg.actlr = A830_SMMU_ACTLR_VALUE;
+    smmuCfg.actlr = 0x303u;
     smmuCfg.cb_gpu = 0u;
     smmuCfg.cb_gmu = 4u;    // unused dummy — preserves live GMU CB2!
     smmuCfg.slot_gpu = 0u;
