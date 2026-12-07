@@ -1779,7 +1779,8 @@ bool runStage4bAdreno850Publish(const GpuWin &smmu, const GpuWin &kgsl, const Gp
     static A830CpIo gCpIo;
     static A830CpSmmu gCpSmmu;
     static NativeAdrenoTimeIo gTimeIo;
-    static IOLock *gMmioLock = IOLockAlloc();
+    static IOLock *gMmioLock = nullptr;
+    if (!gMmioLock) gMmioLock = IOLockAlloc();
 
     // 1. Bind & survey GPU SMMU v500, leaving already-running GMU CB2 (SID 5, SMR[1]) completely untouched
     //    by assigning unused dummy cb_gmu=4, slot_gmu=4, sid_gmu=7.
@@ -1891,7 +1892,9 @@ bool runStage4bAdreno850Publish(const GpuWin &smmu, const GpuWin &kgsl, const Gp
 
     // 4. Attach NativeAdrenoRing + A830Cp (routing GPU <0x10000 -> kgsl, GMU >=0xDC00 -> gmu)
     struct CpWins { const GpuWin *kgsl; const GpuWin *gmu; };
-    static CpWins gCpWins = {&kgsl, &gmu};
+    static CpWins gCpWins = {};
+    gCpWins.kgsl = &kgsl;
+    gCpWins.gmu = &gmu;
 
     gRingIo = {};
     gRingIo.cookie = &gCpWins;
