@@ -836,7 +836,6 @@ extern void nx819j_ramoops_tail_puts(const char *s);
 extern IOReturn armcpu_spi_mask(uint32_t intid, bool masked);
 volatile uint32_t adreno830_profile_value = 1u; // A830ProfileAnnibale
 void native_gop_handoff_closed(task_t) {}
-int boot_log_export_put(uint32_t, uint32_t, uint32_t, const void *, uint32_t) { return -1; }
 void adreno830_dcvs_submit(void) {}
 void boot_progress_gpu_rows(const char (*)[68], unsigned) {}
 void boot_progress_display_status(const char *, uint32_t) {}
