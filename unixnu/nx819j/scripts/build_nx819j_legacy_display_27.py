@@ -684,6 +684,29 @@ static_assert(sizeof(IOService) == 136 && sizeof(IOAcceleratorES) == 136, "IOAcc
     ctxt = ctxt.replace(old_pipe_mask, new_pipe_mask, 1)
     cp_cpp.write_text(ctxt)
 
+    #  4) Advertise NativeAdrenoParamsOwnedCoherent (bit 1 = 2) to Turnip when IO-coherence level 2 is active,
+    #     and upgrade all own BOs to WB+IS (Turnip tu_knl_darwin.cc maps own BOs with writeback=0 expecting
+    #     the kernel to apply OwnedCoherent WB+IS matching kIOMapCopybackCache!).
+    uc_cpp = a850_dir / "NativeAdrenoUserClient.cpp"
+    uctxt = uc_cpp.read_text()
+    old_qflags = "    params->flags=NativeAdrenoParamsHostImport;params->max_bo_bytes=UINT64_C(1)<<NativeAdrenoAbiMaxBoBytesShift;"
+    new_qflags = "    params->flags=NativeAdrenoParamsHostImport|(NativeAdrenoVm::coherence()>=NativeAdrenoCoherenceCached?2u:0u);params->max_bo_bytes=UINT64_C(1)<<NativeAdrenoAbiMaxBoBytesShift;"
+    require(old_qflags in uctxt, "Unexpected query flags in NativeAdrenoUserClient.cpp")
+    uctxt = uctxt.replace(old_qflags, new_qflags, 1)
+    old_wc = "    if(!status && native_adreno_wc_enabled)status=entry->memory.makeWriteCombined();"
+    new_wc = "    if(!status && native_adreno_wc_enabled && NativeAdrenoVm::coherence()<NativeAdrenoCoherenceCached)status=entry->memory.makeWriteCombined();"
+    require(old_wc in uctxt, "Unexpected makeWriteCombined in NativeAdrenoUserClient.cpp")
+    uctxt = uctxt.replace(old_wc, new_wc, 1)
+    uc_cpp.write_text(uctxt)
+
+    vm_cpp = a850_dir / "NativeAdrenoVm.cpp"
+    vmtxt = vm_cpp.read_text()
+    old_attr = "    else cached=level>=NativeAdrenoCoherenceCached && requested_writeback;   /* own BOs: write-combined for the CPU below 2 */"
+    new_attr = "    else cached=level>=NativeAdrenoCoherenceCached;   /* OwnedCoherent: all own BOs WB+IS (Turnip sends writeback=0) */"
+    require(old_attr in vmtxt, "Unexpected attributes() in NativeAdrenoVm.cpp")
+    vmtxt = vmtxt.replace(old_attr, new_attr, 1)
+    vm_cpp.write_text(vmtxt)
+
     # Compile ArmSmmu4K & AdrenoPM4 kits + Adreno830 ABI v2 core
     adreno_inc = (
         "-I", str(a850_dir),

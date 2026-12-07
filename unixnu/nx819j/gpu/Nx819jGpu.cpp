@@ -73,6 +73,9 @@ struct Nx819jMetalDiagView {
 };
 extern Nx819jMetalDiagView native_adreno_metal_diag;
 extern volatile uint32_t native_adreno_ngp_stats[5];
+extern volatile uint32_t native_adreno_wc_enabled;
+extern char native_adreno_metal_rows[48][96];
+extern volatile uint32_t native_adreno_metal_rows_seq;
 extern volatile int native_gpu_addon_stage;
 extern volatile int native_gpu_addon_status;
 extern volatile int native_gpu_addon_files;
@@ -1829,7 +1832,10 @@ bool runStage4bAdreno850Publish(const GpuWin &smmu, const GpuWin &kgsl, const Gp
         return false;
     }
 
-    // 2. Bring up NativeAdrenoGpuContext (CB0 SID 0 + LPAC SID 1, 16 GiB VA w/ 4 GiB fallback, WC BO pool)
+    // 2. Bring up NativeAdrenoGpuContext (CB0 SID 0 + LPAC SID 1, 16 GiB VA w/ 4 GiB fallback)
+    //    Default nx-gpu-coh=2 (OwnedCoherent cached WB pool matching Turnip/metal2vulkan-runtime HOST_CACHED|COHERENT).
+    uint32_t gpuCoh = 2u;
+    (void)PE_parse_boot_argn("nx-gpu-coh", &gpuCoh, sizeof(gpuCoh));
     uint32_t poolMib = 384u;
     (void)PE_parse_boot_argn("nx-gpu-pool", &poolMib, sizeof(poolMib));
     uint32_t vaGib = 16u;
@@ -1847,7 +1853,7 @@ bool runStage4bAdreno850Publish(const GpuWin &smmu, const GpuWin &kgsl, const Gp
     ctxCfg.output_bits = survey.output_bits;
     ctxCfg.aperture_gib = vaGib;
     ctxCfg.pool_mib = poolMib;
-    ctxCfg.write_combined_pool = true;
+    ctxCfg.write_combined_pool = (gpuCoh < 2u);
 
     NativeAdrenoGmuContextReport ctxRep = {};
     r = gGpuCtx.bringUp(ctxCfg, nullptr, &ctxRep);
@@ -2114,6 +2120,82 @@ bool runStage4bAdreno850Publish(const GpuWin &smmu, const GpuWin &kgsl, const Gp
         return false;
     }
 
+    // 7b. Live SM8975 hardware IO-coherence verification (V9a CPU->GPU snoop + V9b GPU->CPU snoop)
+    //     Required so Turnip exposes VK_MEMORY_PROPERTY_HOST_CACHED_BIT | HOST_COHERENT_BIT for metal2vulkan-runtime!
+    uint32_t v9aPass = 0u, v9bPass = 0u, effCoh = 0u;
+    if (gpuCoh > 0u) {
+        NativeAdrenoMemory cohPage;
+        uint64_t cohHandle = 0;
+        constexpr uint64_t kCohProbeIova = 0x00310000ULL;
+        const unsigned oas = gGpuCtx.outputBits() ? gGpuCtx.outputBits() : 36u;
+        if (cohPage.allocate(4096u, oas, true, 4096u) == kIOReturnSuccess &&
+            gGpuCtx.vm()->map(&cohPage, 0u, kCohProbeIova, ArmSmmu4KRead | ArmSmmu4KWrite, 1u, 3u, &cohHandle) == kIOReturnSuccess) {
+            volatile uint32_t *cohCpu = reinterpret_cast<volatile uint32_t *>(cohPage.mapping());
+            // V9a: CPU writes 16 cache lines WITHOUT cache clean -> GPU reads via WB+IS into scratch+0x100
+            for (uint32_t i = 0; i < 16u; ++i) {
+                cohCpu[i * 16u] = 0x5a5a0000u | i;
+                scratch[0x40u + i] = 0u;
+            }
+            __asm__ volatile("dsb ish" ::: "memory");
+            uint32_t w9a[112] = {};
+            size_t n9a = 0;
+            (void)AdrenoPM4Type7(A8XX_PM4_CP_EVENT_WRITE7, 1u, &w9a[n9a++]);
+            w9a[n9a++] = A8XX_EVENT_CACHE_INVALIDATE7;
+            for (uint32_t i = 0; i < 16u; ++i) {
+                const uint64_t sIova = kCohProbeIova + (uint64_t)i * 64ULL;
+                const uint64_t dIova = GpuScratchIova + 0x100ULL + (uint64_t)i * 4ULL;
+                (void)AdrenoPM4Type7(A8XX_PM4_CP_MEM_TO_MEM, 5u, &w9a[n9a++]);
+                w9a[n9a++] = 0u;
+                w9a[n9a++] = (uint32_t)dIova;
+                w9a[n9a++] = (uint32_t)(dIova >> 32);
+                w9a[n9a++] = (uint32_t)sIova;
+                w9a[n9a++] = (uint32_t)(sIova >> 32);
+            }
+            (void)AdrenoPM4Type7(A8XX_PM4_CP_WAIT_MEM_WRITES, 0u, &w9a[n9a++]);
+            uint32_t f9a = 0;
+            if (gRing.submit(w9a, n9a, &f9a) == kIOReturnSuccess &&
+                gFence.waitNs(f9a, 250000000ULL) == kIOReturnSuccess) {
+                __asm__ volatile("dsb sy" ::: "memory");
+                for (uint32_t i = 0; i < 16u; ++i) {
+                    if (scratch[0x40u + i] == (0x5a5a0000u | i)) ++v9aPass;
+                }
+            }
+            // V9b: CPU holds clean lines in D-cache -> GPU writes via WB+IS -> CPU reads WITHOUT invalidate
+            for (uint32_t i = 0; i < 16u; ++i) cohCpu[i * 16u] = 0xb0b00000u | i;
+            cleanDcacheRange(const_cast<const uint32_t *>(cohCpu), 1024u);
+            uint32_t warm = 0;
+            for (uint32_t i = 0; i < 16u; ++i) warm += cohCpu[i * 16u];
+            (void)warm;
+            uint32_t w9b[80] = {};
+            size_t n9b = 0;
+            for (uint32_t i = 0; i < 16u; ++i) {
+                const uint64_t dIova = kCohProbeIova + (uint64_t)i * 64ULL;
+                (void)AdrenoPM4Type7(A8XX_PM4_CP_MEM_WRITE, 3u, &w9b[n9b++]);
+                w9b[n9b++] = (uint32_t)dIova;
+                w9b[n9b++] = (uint32_t)(dIova >> 32);
+                w9b[n9b++] = 0xb9b90000u | i;
+            }
+            (void)AdrenoPM4Type7(A8XX_PM4_CP_WAIT_MEM_WRITES, 0u, &w9b[n9b++]);
+            uint32_t f9b = 0;
+            if (gRing.submit(w9b, n9b, &f9b) == kIOReturnSuccess &&
+                gFence.waitNs(f9b, 250000000ULL) == kIOReturnSuccess) {
+                __asm__ volatile("dsb sy" ::: "memory");
+                for (uint32_t i = 0; i < 16u; ++i) {
+                    if (cohCpu[i * 16u] == (0xb9b90000u | i)) ++v9bPass;
+                }
+            }
+            (void)gGpuCtx.vm()->unmap(cohHandle);
+            (void)cohPage.release();
+        }
+    }
+    if (gpuCoh >= 2u && v9aPass == 16u && v9bPass == 16u) effCoh = 2u;
+    else if (gpuCoh >= 1u && v9aPass == 16u) effCoh = 1u;
+    NativeAdrenoVm::setCoherence(effCoh);
+    native_adreno_wc_enabled = (effCoh >= 2u) ? 0u : 1u;
+    snprintf(buf, sizeof(buf), "[nx-gpu] Stage-4B COH: v9a=%u/16 v9b=%u/16 req=%u -> lvl=%u wc=%u\n",
+             v9aPass, v9bPass, gpuCoh, effCoh, native_adreno_wc_enabled);
+    gpuLog(buf);
+
     // 8. Build DeviceInfo + attach Submit + prepare AGXAccelerator + native_adreno_publish + registerService!
     gInfo = {};
     gInfo.chip_id = NX819J_GPU_CHIP_ID;
@@ -2128,7 +2210,7 @@ bool runStage4bAdreno850Publish(const GpuWin &smmu, const GpuWin &kgsl, const Gp
     gInfo.ubwc_swizzle = A830_UBWC_SWIZZLE;
     gInfo.macrotile_mode = A830_UBWC_MACROTILE_MODE;
     gInfo.ubwc_version = NX819J_GPU_UBWC_MODE;
-    gInfo.flags = NativeAdrenoDeviceClientIova;
+    gInfo.flags = NativeAdrenoDeviceClientIova | ((effCoh >= 2u) ? NativeAdrenoDeviceCachedCoherent : 0u);
 
     if ((r = gSubmit.attach(gGpuCtx.vm(), &gRing)) != kIOReturnSuccess) {
         snprintf(buf, sizeof(buf), "[nx-gpu] Stage-4B FAIL: submit.attach rc=0x%x\n", (unsigned)r);
@@ -2196,7 +2278,7 @@ bool runStage4bAdreno850Publish(const GpuWin &smmu, const GpuWin &kgsl, const Gp
     gpuLog(buf);
 
     // 9. Housekeeping & live Metal X-ray telemetry loop (keeps all MMIO windows alive & retires completed jobs)
-    uint32_t prevOpens = 0xffffffffu, prevCalls = 0xffffffffu, prevSubs = 0xffffffffu, prevFsr = 0u;
+    uint32_t prevOpens = 0xffffffffu, prevCalls = 0xffffffffu, prevSubs = 0xffffffffu, prevFsr = 0u, prevRowsSeq = 0u;
     for (uint32_t tick = 0;; ++tick) {
         IOSleep(1000u);
         native_adreno_retire_completed();
@@ -2206,8 +2288,9 @@ bool runStage4bAdreno850Publish(const GpuWin &smmu, const GpuWin &kgsl, const Gp
         gSmmu.snapshot(fs, fa);
         const auto st = gSubmit.stats();
         const auto &d = native_adreno_metal_diag;
+        const uint32_t rowsSeq = __atomic_load_n(&native_adreno_metal_rows_seq, __ATOMIC_ACQUIRE);
         const bool changed = (d.opens != prevOpens) || (d.calls != prevCalls) ||
-                             (st.submissions != prevSubs) || (fs[0] != prevFsr);
+                             (st.submissions != prevSubs) || (fs[0] != prevFsr) || (rowsSeq != prevRowsSeq);
         if (changed || (tick < 15u && (tick % 3u) == 0u) || (tick % 30u) == 0u) {
             prevOpens = d.opens;
             prevCalls = d.calls;
@@ -2223,6 +2306,17 @@ bool runStage4bAdreno850Publish(const GpuWin &smmu, const GpuWin &kgsl, const Gp
                      d.opener[0][0] ? d.opener[0] : "-", d.starter[0][0] ? d.starter[0] : "-",
                      d.report[0] ? d.report : "-", d.report2[0] ? d.report2 : "-");
             gpuLog(buf);
+            if (rowsSeq != prevRowsSeq) {
+                prevRowsSeq = rowsSeq;
+                unsigned dumped = 0;
+                for (unsigned ri = 0; ri < 48u && dumped < 8u; ++ri) {
+                    if (native_adreno_metal_rows[ri][0]) {
+                        snprintf(buf, sizeof(buf), "[nx-gpu] row[%u]: %.95s\n", ri, native_adreno_metal_rows[ri]);
+                        gpuLog(buf);
+                        ++dumped;
+                    }
+                }
+            }
         }
     }
     return true;
