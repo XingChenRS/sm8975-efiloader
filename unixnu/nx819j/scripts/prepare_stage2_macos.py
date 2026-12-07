@@ -380,7 +380,32 @@ def patch_armcpu_espi_dir(armcpu_dir: Path) -> None:
     if not cpp.is_file():
         return
     txt = cpp.read_text()
+    changed = False
+
+    # CRITICAL GICv3.1 ESPI fix (runs even on cached ArmCpu.cpp that already has gEspiRoutes!):
+    # ArmCpu::interrupt() checked `if ((id & 0xffffff) >= 1020) break;` which dropped EVERY ESPI (4096..5119)
+    # as spurious WITHOUT dispatching or writing ICC_EOIR1_EL1 — wedging CPU 0 active priority at 0xa0 forever!
+    old7 = "    if ((id & 0xffffff) >= 1020) {"
+    new7 = (
+        "    const uint32_t armcpuRawId = static_cast<uint32_t> (id & 0xffffff);\n"
+        "    if ((armcpuRawId >= 1020U && armcpuRawId < 4096U) || armcpuRawId >= 5120U) {"
+    )
+    if old7 in txt:
+        txt = txt.replace(old7, new7, 1)
+        changed = True
+    elif "armcpuRawId" not in txt:
+        raise RuntimeError(f"ArmCpu ESPI patch anchor 7 (ICC_IAR1 spurious check) missing in {cpp}")
+
+    old8 = '  if (id < 1020) { __asm__ volatile ("msr icc_eoir1_el1, %0\\n\\tisb" :: "r" (id) : "memory"); }'
+    new8 = '  if (id < 1020 || (id >= 4096 && id < 5120)) { __asm__ volatile ("msr icc_eoir1_el1, %0\\n\\tisb" :: "r" (id) : "memory"); }'
+    if old8 in txt:
+        txt = txt.replace(old8, new8, 1)
+        changed = True
+
     if "gEspiRoutes" in txt:
+        if changed:
+            cpp.write_text(txt)
+            print(f"[stage2] Patched ArmCpu GICv3.1 ESPI IAR1/EOIR1 dispatch -> {cpp}")
         return
 
     old1 = """static ArmCpuSpi gSpi[ARMCPU_SPI_SLOTS];
@@ -590,7 +615,7 @@ extern "C" IOReturn armcpu_spi_mask (uint32_t intid, bool masked)
     txt = txt.replace(old6, new6, 1)
 
     cpp.write_text(txt)
-    print(f"[stage2] Patched ArmCpu GICv3.1 ESPI (INTID 4096..5119) -> {cpp}")
+    print(f"[stage2] Patched ArmCpu GICv3.1 ESPI (INTID 4096..5119 + IAR1/EOIR1 dispatch) -> {cpp}")
 
 
 def patch_fileset_layout(layout_py: Path) -> None:
