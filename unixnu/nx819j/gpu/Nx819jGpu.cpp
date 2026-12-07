@@ -549,7 +549,8 @@ struct HfiClient {
     uint32_t *base = nullptr;
     uint16_t seq = 0;
     uint32_t dbgCount = 0;
-    uint32_t lastDbg[6] = {};
+    uint32_t lastDbgLen = 0;
+    uint32_t lastDbg[18] = {};
 
     uint32_t *qhdr(uint32_t q) const { return base + 6u + q * 12u; }
     uint32_t *qring(uint32_t q) const { return base + (0x1000u + q * 0x1000u) / 4u; }
@@ -576,9 +577,10 @@ struct HfiClient {
                 break;
             }
             ++dbgCount;
-            for (uint32_t i = 0; i < 6u; ++i) lastDbg[i] = 0u;
+            lastDbgLen = sz < 18u ? sz : 18u;
+            for (uint32_t i = 0; i < 18u; ++i) lastDbg[i] = 0u;
             for (uint32_t i = 0; i < sz; ++i) {
-                if (i < 6u) lastDbg[i] = dr[drd];
+                if (i < 18u) lastDbg[i] = dr[drd];
                 drd = (drd + 1u) % 1024u;
             }
             drd = ((drd + 3u) & ~3u) % 1024u;
@@ -804,18 +806,20 @@ void boostOryonCpuScmi() {
         uint32_t curLvl = 0;
         (void)scmiXfer(0x13u, 0x8u, &d, 1u, &curLvl, 1u, &dBytes);
 
-        // Enumerate performance levels (capped at 40)
-        uint32_t lvlVal[40] = {};
-        uint32_t lvlKhz[40] = {};
+        // Enumerate ALL performance levels (pdp-sram is 128 B -> 4 v4 entries per round; up to 64 levels!)
+        uint32_t lvlVal[64] = {};
+        uint32_t lvlKhz[64] = {};
         uint32_t cnt = 0;
-        for (uint32_t round = 0; round < 16u && cnt < 40u; ++round) {
+        uint32_t lastRem = 0;
+        for (uint32_t round = 0; round < 64u && cnt < 64u; ++round) {
             const uint32_t req[2] = {d, cnt};
             uint32_t lRx[24] = {}, lBytes = 0;
             if (scmiXfer(0x13u, 0x4u, req, 2u, lRx, 24u, &lBytes) != 0 || lBytes < 4u) break;
             const uint32_t ret = lRx[0] & 0xfffu;
             const uint32_t rem = (lRx[0] >> 16) & 0xffffu;
+            lastRem = rem;
             if (ret == 0u) break;
-            for (uint32_t i = 0; i < ret && cnt < 40u; ++i) {
+            for (uint32_t i = 0; i < ret && cnt < 64u; ++i) {
                 const uint32_t baseW = 1u + i * entryW;
                 if (baseW + entryW > 24u) break;
                 const uint32_t perf = lRx[baseW + 0u];
@@ -834,19 +838,26 @@ void boostOryonCpuScmi() {
             if (rem == 0u) break;
         }
 
+        uint32_t curKhz = 0;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            if (lvlVal[i] == curLvl) { curKhz = lvlKhz[i]; break; }
+        }
         uint32_t setTarget = curLvl;
-        uint32_t setKhz = 0, maxKhz = (cnt ? lvlKhz[cnt - 1u] : 0u);
-        int32_t setRc = -1;
+        uint32_t setKhz = curKhz, maxKhz = (cnt ? lvlKhz[cnt - 1u] : 0u);
+        int32_t setRc = 0;
         if (cnt > 0u && (flags & (1u << 30))) {
             uint32_t pick = (cnt - 1u) * targetPct / 100u;
             if (pick >= cnt) pick = cnt - 1u;
-            setTarget = lvlVal[pick];
-            setKhz = lvlKhz[pick];
-            const uint32_t setReq[2] = {d, setTarget};
-            setRc = scmiXfer(0x13u, 0x7u, setReq, 2u, rx, 1u, &dBytes);
+            // Never downclock below UEFI boot performance level!
+            if (lvlVal[pick] > curLvl || curKhz == 0u) {
+                setTarget = lvlVal[pick];
+                setKhz = lvlKhz[pick];
+                const uint32_t setReq[2] = {d, setTarget};
+                setRc = scmiXfer(0x13u, 0x7u, setReq, 2u, rx, 1u, &dBytes);
+            }
         }
-        int n = snprintf(buf + pos, sizeof(buf) - pos, " d%u(%u:%u->%u/%uMHz,rc=%d)",
-                         d, cnt, curLvl, setKhz / 1000u, maxKhz / 1000u, setRc);
+        int n = snprintf(buf + pos, sizeof(buf) - pos, " d%u(%u+%u:%uMHz->%u/%uMHz,rc=%d)",
+                         d, cnt, lastRem, curKhz / 1000u, setKhz / 1000u, maxKhz / 1000u, setRc);
         if (n > 0 && pos + (size_t)n < sizeof(buf) - 2u) pos += (size_t)n;
     }
     snprintf(buf + pos, sizeof(buf) - pos, "\n");
@@ -894,15 +905,15 @@ void runStage4a4HfiAndGxOn(const GpuWin &gmu, const GpuWin &rscc, const GpuWin &
         perfPayload[pn++] = encodeDepVote(mx, kOpps[i].vlvl);
         perfPayload[pn++] = kOpps[i].khz;
     }
-    // CX table: off + 556 MHz (0x32) + 788 MHz (0x40) from SM8975 qcom,gmu-freq-table
+    // CX table: off + 788 MHz (0x40) + 825 MHz (0xc0) matching gpucc-hawi.c ftbl_gpu_cc_gmu_clk_src
     perfPayload[pn++] = 3u; // cx_count
     perfPayload[pn++] = 2u; // stride
     perfPayload[pn++] = encodeArcVote(cx, mx, 0u);
     perfPayload[pn++] = 0u;
-    perfPayload[pn++] = encodeArcVote(cx, mx, 0x32u);
-    perfPayload[pn++] = 556000u;
     perfPayload[pn++] = encodeArcVote(cx, mx, 0x40u);
     perfPayload[pn++] = 788000u;
+    perfPayload[pn++] = encodeArcVote(cx, mx, 0xc0u);
+    perfPayload[pn++] = 825000u;
 
     // 2. Build Gen8 HFI_H2F_BW_VOTE_TBL (id 3, 159 payload dwords -> 160 total) from SM8975 qcom,bus-table-ddr
     static const uint32_t kDdrKbps[12] = {
@@ -1042,10 +1053,20 @@ void runStage4a4HfiAndGxOn(const GpuWin &gmu, const GpuWin &rscc, const GpuWin &
              rscc.r32(NX819J_RSCC_SEQ_BUSY_DRV0));
     gpuLog(buf);
     if (hfi.dbgCount > 0u) {
+        char asc[68] = {};
+        size_t ap = 0;
+        for (uint32_t w = 2u; w < hfi.lastDbgLen && w < 18u && ap + 4u < sizeof(asc); ++w) {
+            uint32_t v = hfi.lastDbg[w];
+            for (unsigned b = 0; b < 4u; ++b) {
+                char c = (char)((v >> (b * 8u)) & 0xffu);
+                asc[ap++] = (c >= 32 && c <= 126) ? c : '.';
+            }
+        }
+        asc[ap] = '\0';
         snprintf(buf, sizeof(buf),
-                 "[nx-gpu] Stage-4A-4 DBGQ(n=%u): %08x %08x %08x %08x %08x %08x\n",
-                 hfi.dbgCount, hfi.lastDbg[0], hfi.lastDbg[1], hfi.lastDbg[2],
-                 hfi.lastDbg[3], hfi.lastDbg[4], hfi.lastDbg[5]);
+                 "[nx-gpu] Stage-4A-4 DBGQ(n=%u,sz=%u): hdr=%08x code=%08x w6..11=%08x %08x %08x %08x %08x %08x '%s'\n",
+                 hfi.dbgCount, hfi.lastDbgLen, hfi.lastDbg[0], hfi.lastDbg[1],
+                 hfi.lastDbg[6], hfi.lastDbg[7], hfi.lastDbg[8], hfi.lastDbg[9], hfi.lastDbg[10], hfi.lastDbg[11], asc);
         gpuLog(buf);
     }
     snprintf(buf, sizeof(buf),
@@ -1348,8 +1369,9 @@ void gpuBringupThread(void *arg, wait_result_t) {
     uint32_t arcHlvl = 0;
     const int arcRc = voteGpuCxMxArc(&arcHlvl);
 
-    // Deassert all non-GX GPUCC block resets (XO, CX, GMU, CB, FAST_HUB, MXG)
+    // Deassert ALL GPUCC block resets (XO, GX, CX, GMU, CB, FAST_HUB, MXG)
     gpucc.clrBits(0x9000u, 1u); // GPU_CC_XO_BCR
+    gpucc.clrBits(0x905cu, 1u); // GPU_CC_GX_BCR
     gpucc.clrBits(NX819J_GPUCC_CX_BCR, 1u);
     gpucc.clrBits(NX819J_GPUCC_GMU_BCR, 1u);
     gpucc.clrBits(0x93a0u, 1u); // GPU_CC_CB_BCR
@@ -1382,6 +1404,9 @@ void gpuBringupThread(void *arg, wait_result_t) {
     (void)enableBranchVoted(gpucc, NX819J_GPUCC_CB_CLK, true);
     (void)enableBranchVoted(gpucc, NX819J_GPUCC_MXG_XO_CLK, true);
     (void)enableBranchVoted(gpucc, NX819J_GPUCC_SLEEP_CLK, true);
+    (void)enableBranchVoted(gpucc, 0x9070u); // GPU_CC_GX_ACCU_SHIFT_CLK
+    (void)enableBranchVoted(gpucc, 0x9108u); // GPU_CC_DPM_CLK
+    (void)enableBranchVoted(gpucc, 0x900cu); // GPU_CC_FREQ_MEASURE_CLK
     (void)enableBranchVoted(gpucc, NX819J_GPUCC_CX_ACCU_SHIFT);
     (void)enableBranchVoted(gpucc, NX819J_GPUCC_DEMET_CLK);
     bool hubAonOk = enableBranchVoted(gpucc, NX819J_GPUCC_HUB_AON_CLK);
