@@ -641,7 +641,7 @@ void inputWorker(void *, wait_result_t) {
                     IOSleep(100);
                 }
                 if (trc == 0) {
-                    (void)geni_spi_set_clock(&spiCtx.spi, 4800000u, 19200000u, 0u);
+                    (void)geni_spi_set_clock(&spiCtx.spi, 8000000u, 19200000u, 0u);
                     snprintf(buf, sizeof(buf),
                              "[nx-touch] Synaptics TCM ONLINE! ver=%u mode=%u max=%ux%u cfg=%u\n",
                              ts.version, ts.mode, ts.max_x, ts.max_y, ts.config_size);
@@ -695,6 +695,9 @@ void inputWorker(void *, wait_result_t) {
     uint32_t touchErrors = 0;
     bool fingersDown = false;
     bool touchBound = false;
+    IOBufferMemoryDescriptor *touchMd = IOBufferMemoryDescriptor::withCapacity(62u, kIODirectionNone);
+    uint8_t *touchBuf = touchMd ? static_cast<uint8_t *>(touchMd->getBytesNoCopy()) : nullptr;
+    if (touchMd) touchMd->setLength(62u);
 
     for (;;) {
         const uint64_t now = nowMs();
@@ -746,23 +749,29 @@ void inputWorker(void *, wait_result_t) {
             }
         }
 
-        // --- Synaptics Touch poll ---
+        // --- Synaptics Touch poll (strictly ATTN/IRQ158-gated + full FIFO drain for <2ms lift & smooth inertia) ---
         if (touchOnline) {
             if (!touchBound) {
                 touchBound = nx819j_hid_bind_event_driver(touchDev, true);
             }
-            const bool irqLow = ((tlmm.r32(158ULL * 0x1000ULL + 4ULL) & 1u) == 0u);
-            if (irqLow || fingersDown) {
+            for (unsigned drained = 0; drained < 8u; ++drained) {
+                const bool irqLow = ((tlmm.r32(158ULL * 0x1000ULL + 4ULL) & 1u) == 0u);
+                if (!irqLow) break;
                 struct s3910_frame cur = {};
                 int prc = s3910_poll(&ts, &cur);
                 if (prc == 1) {
                     uint8_t report[62];
                     s3910_hid_report(&cur, &prevFrame, report);
                     if (touchBound && report[61] > 0) {
-                        IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::withBytes(report, sizeof(report), kIODirectionNone);
-                        if (md) {
-                            (void)nx819j_hid_handle_report(touchDev, md);
-                            md->release();
+                        if (touchMd && touchBuf) {
+                            memcpy(touchBuf, report, 62u);
+                            (void)nx819j_hid_handle_report(touchDev, touchMd);
+                        } else {
+                            IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::withBytes(report, sizeof(report), kIODirectionNone);
+                            if (md) {
+                                (void)nx819j_hid_handle_report(touchDev, md);
+                                md->release();
+                            }
                         }
                         if (++touchReports <= 16u) {
                             char tmsg[128];
@@ -778,19 +787,25 @@ void inputWorker(void *, wait_result_t) {
                     prevFrame = cur;
                     touchErrors = 0;
                 } else if (prc == -104) {
-                    // Controller restarted: re-initialize once
                     if (s3910_start(&ts) == 0) {
                         memset(&prevFrame, 0, sizeof(prevFrame));
                         fingersDown = false;
                     }
-                } else if (prc < 0 && ++touchErrors <= 5u) {
-                    printf("[nx-touch] poll err #%u rc=%d stage=%s detail=%08x\n",
-                           touchErrors, prc, ts.stage ? ts.stage : "none", ts.detail);
+                    break;
+                } else if (prc < 0) {
+                    if (++touchErrors <= 5u) {
+                        printf("[nx-touch] poll err #%u rc=%d stage=%s detail=%08x\n",
+                               touchErrors, prc, ts.stage ? ts.stage : "none", ts.detail);
+                    }
+                    break;
+                } else {
+                    break; // non-touch status packet
                 }
             }
         }
 
-        IOSleep((touchOnline && (fingersDown || ((tlmm.r32(158ULL * 0x1000ULL + 4ULL) & 1u) == 0u))) ? 8u : 20u);
+        const bool irqStillLow = touchOnline && ((tlmm.r32(158ULL * 0x1000ULL + 4ULL) & 1u) == 0u);
+        IOSleep(irqStillLow ? 1u : (fingersDown ? 2u : 8u));
     }
 }
 

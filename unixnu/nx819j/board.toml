@@ -65,7 +65,7 @@ panic_screen = false
 timeout = 0
 kernel_args = [
   "enable_sme=0",
-  "debug=0x14e",
+  "debug=0x44",
   "kt_fixed_zones=120",
   "-no_slto_panic",
   "use_contiguous_hint=0",
@@ -86,7 +86,7 @@ kernel_args = [
   "offline-legacy-cpu-present=1",
   "offline-legacy-phase=4",
   "ca-fb-8bit=1",
-  "vsync=120",
+  "vsync=60",
   "vsync-fixed=1",
   "offline-key-events=1",
   "aks=1",
