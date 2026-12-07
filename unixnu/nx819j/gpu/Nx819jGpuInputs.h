@@ -128,8 +128,12 @@
 // GXCLKCTL offset (qcom,hawi-gxclkctl @ 0x03d64000)
 #define NX819J_GXCLKCTL_GX_GDSCR     0x4024u
 
-// GBIF (CX side, GPU window 0x03d00000: byte_off = dword * 4)
+// GPU window 0x03d00000: byte_off = dword * 4
 #define NX819J_GPU_REG(dw)           ((uint64_t)(dw) * 4ULL)
+// GX-domain RBBM registers (ONLY read after OOB_GPU + GX_PWR_CLK_STS[1:0]==0!)
+#define NX819J_RBBM_STATUS           NX819J_GPU_REG(0x00012u)
+#define NX819J_RBBM_STATUS1          NX819J_GPU_REG(0x00013u)
+// GBIF (CX side)
 #define NX819J_GBIF_CX_CONFIG        NX819J_GPU_REG(0x03c00u)
 #define NX819J_GBIF_QSB_SIDE0        NX819J_GPU_REG(0x03c03u)
 #define NX819J_GBIF_QSB_SIDE1        NX819J_GPU_REG(0x03c04u)

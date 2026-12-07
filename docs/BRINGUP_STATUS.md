@@ -1,6 +1,6 @@
 # SM8975 (`NX819J`) Linux & UniXNU 适配进度总账、故障复盘与接力手册 (`BRINGUP_STATUS.md`)
 
-> **最后更新**：2026-12-07（分支 `multiboot-dev`，R16-A/B 实机验收收官，待开 R17）  
+> **最后更新**：2026-12-07（分支 `multiboot-dev`，R17 触控+按键全通、R18 Adreno 850v2 GMU CM3 冷启动+HFI 就绪实机通关，推 R19 静默控制台 + Stage-4A-4 HFI/GX）  
 > **维护目的**：集中记录 **UniXNU (iOS 27 `24A446`, `iPhone17,2`, `arm64e`)** 主线（及暂缓的 Linux 7.4+ 副线）的实测基线、故障复盘、避坑准则与接力路线。
 
 ---
@@ -24,9 +24,9 @@
 | :--- | :---: | :--- | :--- |
 | **UEFI 引导与本地热迭代底座**<br>(`BootMenu.efi` + `sfb_autoloop.py` + `inject_gpu_fw.py`) | **成熟稳固** | • 4K UFS 6-LUN 读写、`SfbMemFixupLib` (8.7 GiB TZ DDR 合并)、`ramoops@0xD7D00000` 25 MiB/s 秒抓<br>• **`sfb_autoloop.py`**：2s 按键取消保护窗 + `oem esp-write` (9s 推全包 / 0.8s 改配置) + `soak-boot` 无损 PSCI 采日志（强制 LF + `timeout = 0`）<br>• **`tools/inject_gpu_fw.py`**：本地 4s 将 4 份实机签名 `gen81100_*` 固件经 SHA-256 校验注入 `kernel.macho` 384 KiB 槽位，**零闭源固件入库、零重编试固件**<br>• **日常零误杀**：已移除 `nx-wdog`/`nx-exc-reboot`，设 `timeout = 0` 直启 `xnu` | 持续作为免拆机迭代底座 |
 | **无损分区与 42 GiB 持久存储**<br>(`LUN4` + `LUN0`) | **已通关** | • `efi_esp` (512 MiB) + `ios_userdata` **`64.00 GiB`** (`LBA 44247808..61025023`)<br>• `OS` + `SystemCryptex` + `42 GiB Data` 3 卷 APFS 持久化正常挂载（无需 `data-reset=1`） | 稳定复用 |
-| **UniXNU iOS 27 核心底座**<br>(`24A446`, `iPhone17,2`, `arm64e`, `xnu-12377`) | **已进实机锁屏 (零 Panic)** | • 8 核 Oryon SMP、**6.00 GiB RAM**、**GOP Write-Combine 提速 384×** (`928 us`)、GICv3.1 **`ESPI (4096..5119)`** 实机验证 (`4464/4465 rc=0 rb=a003`)、`AppleSmartBattery` 上线、稳定驻留 iOS 27 锁屏 | 锁屏黑屏缺壁纸/大时钟是 iOS 27 Liquid Glass 强依赖 Metal GPU 合成导致，需 Stage-4 GPU 点亮 |
-| **Stage-3 人机交互**<br>(`Nx819jInput` + `Nx819jRpmh` + `Nx819jHidDevice`) | **硬件总线全通，待补 2 处软件/板级收口 (R17)** | • **实体三键硬件 100% 实机实证 (R15 实测 28 次按键事件)**：Home 锁屏键 (`SPMI PON bit7`)、Vol- (`bit6`)、Vol+ (`TLMM 101`) 全部精准上报 `handleReport`<br>• **RPMh DRV-2 (`apps_rsc@0x18920000`)**：`L4B_E0 (1.8V)` & `L14B_E0 (3.2V)` 稳定返回 `rc=0`<br>• **触控 `spi19` SE-DMA 一次通关 (R16-A)**：`apps_smmu@0x02e00000` `SID=0x0123` (`slot=8 bank=80 ok=1`)，`dma=1` 传输零超时 (`raw(0)`) | 1. **按键系统响应 (R17 100% 实锤修法)**：`Nx819jHidDevice.cpp` 在 `svc->start()` 前补设 **`Built-In=true` + `HIDDefaultBehavior=true`**（触控补 `DisplayIntegrated=true` + `DigitizerCollectionDispatch=true`，对齐 `PaganiInput.cpp:440-442`）；<br>2. **触控芯片唤醒 (`raw=00..00, irq158=1->1`)**：待核查本机原厂 Android 侧 `synaptics_tcm` 是否还依赖额外面板/PMIC 供电、GPIO 或 SPI 时序 (`SE_SPI_DELAY_COUNTERS`) |
-| **Stage-4A 原生 GPU**<br>(`Adreno 850v2`, `0x44051401`, `ubwc=6`) | **Stage-4A-2b 全通！R17 1 行修复直通 GMU CM3 冷启动** | • **R16-A 历史性通关 Stage-4A-2b**：RPMh 三轨投票 `arc=0(060404)`（`gmxc+mx+cx`）→ **`cx=1` + `mxg=1` + `pll0=1 (788 MHz)` + `gmu=1 (08002001)`** 全绿，**首次实机读出干净的 Adreno 850v2 GMU 状态** (`sysrst=1, fw_res=0, hfi=0, gfx_pwr=3, rpmh=0xf, ao_irq=0, gen11=0, rscc=0, gx_gdsc=0`) + SMMU-v500 (`24 smrg, 21 cb`) + `ESPI 4464/4465 rc=0`<br>• **R16-B 实证本地固件注入槽**：`fw_slot_flags=0x1 gmu_len=149379` 读取成功 | **R17 1 行根治 `ContigBuf`**：`Nx819jGpu.cpp:224` 误传了 32-bit 掩码 `0x00000000fffff000ULL`（而本机 DRAM 在 `0x8C0000000` 36-bit 高址）；改用 `inTaskWithOptions(..., kIOMemoryPhysicallyContiguous \| kIOMemoryMapperNone, aligned, 4096)` 即刻跑通 **`nx-gpu=3` GMU CM3 冷启动 + `HFI_CTRL_INIT`** → 进入 Stage-4A-4 HFI/GX/SQE/CP + `AGXAccelerator` / `Turnip a8xx` |
+| **UniXNU iOS 27 核心底座**<br>(`24A446`, `iPhone17,2`, `arm64e`, `xnu-12377`) | **已进实机系统 (零 Panic，触控+按键可用)** | • 8 核 Oryon SMP、**6.00 GiB RAM**、**GOP Write-Combine 提速 384×** (`928 us`)、GICv3.1 **`ESPI (4096..5119)`** 实机验证 (`4464/4465 rc=0 rb=a003`)、`AppleSmartBattery` 上线、稳定进入 iOS 27 UI 交互<br>• **R19 静默屏显控制台**：移去 `-v -enable_kprintf_spam` 并在图形接管时调 `PE_initialize_console(nullptr, kPEGraphicsMode)`，彻底消除进系统后跑码遮挡（`ramoops` 仍 100% 完整落盘） | 当前纯 CPU 软渲染帧率卡顿，全力推进 Stage-4 Adreno 850v2 原生 GPU / Metal 加速 |
+| **Stage-3 人机交互**<br>(`Nx819jInput` + `Nx819jRpmh` + `Nx819jHidDevice`) | **✅ 实机全通 (R17/R18 操作员确认可用)** | • **触控实机可用 (R17 根治)**：反汇编原厂 `pinctrl-art.ko` / `pinctrl-msm.ko` 锁定 SM8975 TLMM **`EGPIO_ENABLE = BIT(12) (0x1000)`** 读改写铁律 → **`Synaptics 3910V` (`spi19` SE-DMA) 首启上线 (`ver=1 mode=1 max=12159x26879`)**，绑定 `IOHIDEventDriver` + 24A446 边缘手势 `0x800` Hook，实机触控可用！<br>• **实体三键实机可用 (R17/R18)**：Power/Home (`SPMI PON bit7`) + Vol- (`bit6`) + Vol+ (`TLMM 101`)，在 `start()` 前补设 `Built-In=true` + `HIDDefaultBehavior=true` 及显式 SPMI XML personality (`bound IOHIDEventDriver dig=0 bi=1`)，实机按键可用！ | 稳定服役；后续可按需切 ESPI 中断降功耗与接 ADSP `qcom_battmgr` 真实电量 |
+| **Stage-4A 原生 GPU**<br>(`Adreno 850v2`, `0x44051401`, `ubwc=6`) | **✅ Stage-4A-3 GMU CM3 + HFI 实机通关 (R18-A)！待测 R19 Stage-4A-4 HFI/GX** | • **R16-A**：RPMh 三轨投票 `arc=0(060404)` → `cx=1 mxg=1 pll0=1 (788 MHz) gmu=1 (08002001)` + SMMU-v500 (`24 smrg, 21 cb`) + `ESPI 4464/4465 rc=0`<br>• **R18-A 历史性通关 Stage-4A-3 (`dumps/unixnu_r18a_gpu3_ramoops.txt`)**：修复 36-bit `ContigBuf` 与 ARMv8 SMMU CB2 PTE **`AP=0b00` (`0x0f03`, EL1 RWX)** 后，`gen81100_gmu.bin` (149,379 B) 加载至 ITCM/DTCM (`ver=50060020/50000039/20070001` = GMU v5.06 / PWR v5.00 / HFI v2.07)，**GMU Cortex-M3 4.7 ms 冷启动成功 (`fw_ok=1 init=00000100(4709us) hfi_ok=1 hfi=00000001 g2h=0 ao=0 cb2_fsr=00000400` 零缺页)**！ | **R19 (`nx-gpu=4`)**：修正 HFI 队列头下标 (`qh[10]/qh[11]`) + D-Cache 同步，执行 `SCM GPU_INIT_REGS (0x9)` + 主机 `CN0` + Gen8 HFI M1–M9 (`MSG_TABLE`/`BW_TABLE`/`IFPC=0`/`CORE_FW_START`/`START`/`GX_BW_PERF_VOTE`) + `OOB_GPU_SET` 点亮 **GX GDSC (`0x03d68024`) & 读出 `RBBM_STATUS`** → 下步 CP Ring0 (`SQE`/`AQE`) + `AGXAccelerator` / `AdrenoMetal` (Turnip `a8xx`) |
 | **主线 Linux 7.4+**<br>(`hawi-redmagic-nx819j.dts`) | **暂缓 (已进内核 `10.62s`)** | 8 核 SMP、GICv3.1 ESPI、SMEM、`efifb0`、`ramoops` 就绪；卡 `10.62s` regulator 调压 | 暂缓，全力聚焦 iOS 27；恢复时先补 `regulator_ignore_unused` |
 
 ---
@@ -76,7 +76,8 @@
 | **U20** | **R14-A**：卡 UniXNU 菜单无法继续引导 | `unixnu.toml` `timeout=5` 期间读到残留按键即永久取消倒计时，而红魔 UEFI 电源键不发 `CR`/`SCAN_SUSPEND`；且 Windows `sfb_autoloop.py` 写了 CRLF | `board.toml` 设 `timeout = 0`（`Menu.c:152` 零延迟直启 `xnu`）；`sfb_autoloop.py` 强制 LF + `timeout = 0` | *(R15)* |
 | **U21** | **R14-A**：SPMI v8 PON 漏识 `pon_hlos`、Synaptics SPI19 读回全 0、Adreno 850v2 `gmu=0(88002001)` | 1. SM8975 PMK8850 `pon_hlos@1300` (`apid=497`) 为 `PON_GEN3` (`type=01/sub=09`)；<br>2. Synaptics TCM SPI 读必须全双工在 MOSI 发送 **`0xFF`** | 1. `Nx819jInput.cpp` 放行 `01/09`（R15-A 实机三键全通！）并改 `s3910SpiRead` 为全双工 `0xFF` | `94120b4` |
 | **U22** | **R15-A**：Synaptics SPI19 发 `0xFF` 报 `rc=-110` 超时；GPU `mxg=0(0a22f800)` + `gmu=0(88002001)` | 1. `spi19` 实测 **`ifdis=1`** 禁用 FIFO PIO，必须走 SE DMA (`apps_smmu SID=0x0123`)；<br>2. `/soc/clock-controller@3d90000` 漏投 **`gmxc.lvl (0x300d0)`** | R16 合入 `setupTouchDma()` + 投齐 `gmxc+mx+cx`：R16-A 实机 **`dma=1` 零超时** 且 **GPU `cx=1 mxg=1 pll0=1 gmu=1` 首读 `gmu-pre` 全绿！** | `c1de42a` |
-| **U23** | **R15 实测按键有日志但系统无响应**；**R16-B `nx-gpu=3` 报 `ContigBuf allocation failed`** | 1. `Nx819jHidDevice.cpp` 漏在 `IOHIDDevice` 实例 `start()` 前设 `Built-In=true` + `HIDDefaultBehavior=true`（`PaganiInput.cpp:440`）；<br>2. `Nx819jGpu.cpp:224` `inTaskWithPhysicalMask` 误传 32-bit 掩码 `0xfffff000ULL`，而本机 DRAM 位于 `0x8C0000000`（>4 GiB） | **R17 优先项**：<br>1. `Nx819jHidDevice.cpp` 补 `Built-In`/`HIDDefaultBehavior`（触控补 `DisplayIntegrated`/`DigitizerCollectionDispatch`）；<br>2. `Nx819jGpu.cpp` 改 `inTaskWithOptions(..., kIOMemoryPhysicallyContiguous \| kIOMemoryMapperNone, aligned, 4096)` 直通 `nx-gpu=3` GMU CM3 冷启；<br>3. 追查触控芯片 `irq158=1->1 / raw=0` 的剩余唤醒条件 | *(待 R17)* |
+| **U23** | **R14–R16 触控死寂 (`irq158=1->1`, `raw=0`) + 按键无系统响应** | 1. 反汇编原厂 `pinctrl-art.ko` / `pinctrl-msm.ko` 证实 SM8975 TLMM **`BIT(12)` (`0x1000`) = `EGPIO_ENABLE`**（`1`=APPS 接管，`0`=远程 SSC/LPASS eGPIO）；旧代码整字覆写 `TLMM_GPIO_CFG` 清零了 `BIT(12)`，导致 `gpio48..51/66/158` 全与 APPS 断开；<br>2. `Nx819jHidDevice.cpp` 漏在 `start()` 前设 `Built-In=true` + `HIDDefaultBehavior=true` 及显式 SPMI personality | 1. `TLMM_GPIO_CFG` 改读改写保留 `[31:10]` 并在 `BIT(11)` 置位时置 `BIT(12)`；<br>2. 补齐 `Built-In`/`HIDDefaultBehavior`、`DisplayIntegrated`/`DigitizerCollectionDispatch`、220 槽 `IOHIDEventDriver` 边缘 `0x800` Hook 与 SPMI personality；**R17/R18 实机触控 (`max=12159x26879`) 与实体三键均已可用！** | `7b86993`<br>`5e5b2bf`<br>`b52c88d` |
+| **U24** | **R16-B GPU `ContigBuf` 分配失败 & R17-B GMU CB2 `cb2_fsr=80000408 far=00004000`** | 1. `inTaskWithPhysicalMask` 误传 32-bit 掩码（本机 DRAM 在 36-bit `0x8C0000000`）；<br>2. ARMv8 Stage-1 PTE `AP=0b01` (`0x0e43`) 强制隐含 `PXN=1`，导致 GMU CM3 从 `0x00004000` 取指触发 `PF (BIT3)` 权限错误 | 1. `ContigBuf::alloc()` 改 `inTaskWithOptions(..., kIOMemoryPhysicallyContiguous \| kIOMemoryMapperNone, aligned, 4096)`；<br>2. L3 PTE 改 **`0x0000000000000f03ULL`** (`AP=0b00` EL1 RWX, `PXN=0, UXN=0`) + `SCTLR=0x27`；**R18-A 实机 GMU CM3 4.7 ms 冷启 `fw_ok=1 hfi_ok=1` 零缺页通关！** | `7b86993`<br>`b52c88d` |
 
 ---
 
@@ -100,14 +101,14 @@
 
 > **深度实证避坑与 GPU 跨代架构调研**：完整实证细节与 SM8975 `Adreno 850v2` 寄存器/OPP/固件表见 **[docs/UNIXNU_STAGE2_TO_GPU_KB.md](UNIXNU_STAGE2_TO_GPU_KB.md)**。
 
-1. **【Stage 3 收官 — R15 实机验收人机交互】**：
-   - 验收 Synaptics TCM SPI19 触控（全双工 `0xFF` TX + `L4B_E0 1.8V` / `L14B_E0 3.2V` RPMh 上电）与物理按键（Home 锁屏键 + Vol- 经 SPMI v8 PON `apid=497` `type=01/sub=09`，Vol+ 经 `TLMM 101`）；
-   - 如触控成功识别但划不动，再按 `PaganiInput/S3910` 核对 `Touch Valid (0x47)` / `Contact Count` / HBP→LBP 切换；
-   - 后续切换 ESPI 中断驱动 + `0003-oryon-wfi` 降发热，并接 ADSP GLINK `qcom_battmgr` 替换静态假电池。
-2. **【Stage 4A — Adreno 850v2 (`0x44051401`) 原生 Metal 攻坚】**：
-   - **Stage-4A-2b/3 (R15 实机)**：验收 `gmu=1` → 用 `tools/inject_gpu_fw.py` 4 秒本地注入 `gen81100_gmu.bin` 实测 `nx-gpu=3`（SMMU CB2 + GMU CM3 冷启动 + `HFI_CTRL_INIT`）；
-   - **Stage-4A-4 (内核 GPU 通关)**：使用 R14-A 实机采回的完整 `cmd-db` ARC/BCM 表 + `vendor_boot` GPU OPP/BW 表，发齐 Gen8 HFI（`MSG_TABLE id 15` / `BW_TABLE id 3` / `CORE_FW_START id 14` / `START id 10`）+ `qcom_scm_gpu_init_regs (0x9)` → `OOB_GPU` 拉起 GX → `ZAP` + `SQE/AQE` → `CP` Ring 首条 Fence，并无缝对接社区 **`NativeAdrenoABI v2` + `AGXAccelerator`**；
-   - **Stage-4A-5 (用户态 Metal 点亮)**：走路线 A（`NativeAdrenoMetal.bundle` + `metal2vulkan` + Mesa `Turnip a8xx` 注册 `0x44051401`，先在 Linux 用 `drm-shim` 离线验着色器，解决系统/Cryptex 注入与沙盒/AMFI），点亮 iOS 27 完整锁屏壁纸、大时钟与 60/120fps 桌面！
+1. **【Stage 3 已通关 — R17/R18 实机触控与按键可用，R19 静默控制台】**：
+   - 触控 (`Synaptics 3910V` over `spi19` SE-DMA + 边缘 `0x800` Hook) 与物理三键 (Power/Home + Vol+ + Vol-) 均已实机可用；
+   - R19 移去 `-v -enable_kprintf_spam` 并在 `nx819j_stage3_peripherals_start()` 调用 `PE_initialize_console(nullptr, kPEGraphicsMode)`，彻底消除进系统后跑码遮挡（`ramoops` 保持 100% 完整记录）。
+2. **【Stage 4A — Adreno 850v2 (`0x44051401`) 原生 Metal GPU 攻坚（当前绝对主线）】**：
+   - **Stage-4A-3 (✅ R18-A 实机通关)**：`gen81100_gmu.bin` + SMMU CB2 (`0x0f03`) + GMU CM3 4.7 ms 冷启动 `fw_ok=1 init=00000100 hfi_ok=1 hfi=1` 零缺页；
+   - **Stage-4A-4 (R19 实测 `nx-gpu=4`)**：`SCM GPU_INIT_REGS (0x9)` + 主机 `CN0` + Gen8 HFI M1–M9 (`MSG_TABLE id 15` / `BW_TABLE id 3` / `IFPC=0` / `CORE_FW_START` / `START` / `GX_BW_PERF_VOTE`) + `OOB_GPU_SET` 拉起 **GX GDSC (`0x03d68024`) & 读出 `RBBM_STATUS`**；
+   - **Stage-4A-5 (R20 内核 CP + ABI)**：SMMU CB0 (`SID 0`) + 加载 `gen81100_sqe.fw`/`gen81100_aqe.fw` + `ZAP` (`PAS 13`) + Ring0 `CP_NOP` / `CP_MEM_WRITE` Fence 闭环 → 接入 `NativeAdrenoABI v2` + `AGXAccelerator` (`IOAccelerator`)；
+   - **Stage-4B (用户态 Metal 点亮)**：部署 `AdrenoMetal` (`metal2vulkan` + Mesa `Turnip a8xx` 注册 `0x44051401`)，点亮 iOS 27 完整硬件加速合成与流畅 60/120fps UI！
 
 ---
 
@@ -173,11 +174,12 @@
    - 在 Apple `IOMobileGraphicsFamily` 中，`IOMobileFramebufferLegacy` 的 4 个 `__cxa_pure_virtual` 槽位（`214/216/257/258`）在虚表里填的是占位 diversity（如 `0x7dc3`），但 `IOMobileFramebufferUserClient` 通过基类 `IOMobileFramebuffer*` 调用时固定校验声明基类 `IOMobileFramebuffer` 的 diversity（`0xbd70`）。子类合成虚表（`NativeLegacyDisplay`）对所有纯虚槽必须取基类 diversity，切勿照抄子类占位值！
 11. **善用本地 4 秒二进制热修与 0.8 秒配置热推，把 CI 留给结构性代码改动**：
    - `kernel.macho` 在 `efi_esp` 上不校验签名（只由 `vroot` 校验 `SystemOS`），验证单个 PAC diversity / GOT / GPU 固件注入时可直接本地改写 `kernel.macho` 4 秒推上真机验证。
-12. **绝不盲猜硬撞：3 分钟查实证胜过 3 轮盲编（R14-A 实证）**：
+12. **绝不盲猜硬撞：3 分钟查实证胜过 3 轮盲编（R14–R18 实证）**：
    - `UniXNU.efi` `timeout=0` 可彻底规避 UEFI 按键误触卡菜单；
-   - SM8975 PMK8850 SPMI v8 PON (`apid=497`, `PPID=0x013`) 的 `PERPH_TYPE=0x01 / SUBTYPE=0x09`（不是老代 `0x08`）；
-   - Synaptics TCM SPI 读操作必须全双工在 MOSI 发送 `0xFF`，`RX_ONLY` 发 `0x00` 会直接让控制器静默；
-   - SM8975 GPUCC 除 `CX_GDSC (0x9080)` 外独有 `MXG_GDSC (0x961c)` + `MXG_AHB (0x9744)`，且启用 `788 MHz` GMU 前必须经 RPMh 对 `mx.lvl`/`cx.lvl` 投档并解复位 `CX/GMU/MXG BCR`。
+   - SM8975 TLMM **`BIT(12)` (`0x1000`) = `EGPIO_ENABLE`**（`1`=APPS 控制，`0`=SSC/LPASS 远程 eGPIO）：所有 TLMM 引脚配置必须读改写保留 `[31:10]` 并在 `BIT(11)` 置位时置 `BIT(12)`；
+   - SM8975 PMK8850 SPMI v8 PON (`apid=497`, `PPID=0x013`) 为 `type=01/sub=09`；iOS 27 HID 必须在 `start()` 前设 `Built-In=true` + `HIDDefaultBehavior=true`；
+   - ARMv8 SMMU Stage-1 PTE 绝不能对可执行段（如 GMU ICACHE `0x4000`）用 `AP=0b01`（隐含 `PXN=1` 必触发 `PF`），必须用 **`AP=0b00` (`0x0f03`, EL1 RWX)**；
+   - HFI 队列头 12 dwords 中 **`READ_INDEX = qh[10]`、`WRITE_INDEX = qh[11]`**（`qh[4/5]` 是 `MSG_SIZE`/`DROPPED`），且 CPU 侧访问缓存内存共享队列前后必须 `dc civac` + `dsb sy`。
 
 ---
 
