@@ -109,6 +109,26 @@ uint64_t nowMs() {
     return ns / 1000000ull;
 }
 
+// True hardware non-blocking microsecond spin via 19.2 MHz ARM generic timer (cntpct_el0).
+// CRITICAL on XNU: IODelay(1..2) calls delay_for_interval() which BLOCKS on a coalesced timer
+// (5-30ms per call!) when ml_delay_should_spin is false — turning a 36us SPI touch DMA transfer
+// into a 30ms stall! spinUs() finishes in exact microseconds with zero scheduler jitter.
+static inline void spinUs(unsigned us) {
+    if (!us) return;
+    uint64_t t0 = 0, t1 = 0;
+    const uint64_t ticks = ((uint64_t)us * 192ull + 9ull) / 10ull; // 19.2 MHz cntpct_el0
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(t0));
+    do {
+        __asm__ volatile("yield\n\tmrs %0, cntpct_el0" : "=r"(t1));
+    } while ((t1 - t0) < ticks);
+}
+
+static inline uint64_t nowUs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000ull;
+}
+
 // Precise zero-coalescing sleep for high-rate touch sampling (avoids XNU IOSleep 10-30ms coalescing jitter
 // that destroys UIScrollView fling inertia and causes low touch sampling rate).
 void preciseSleepUs(uint64_t us) {
@@ -140,7 +160,7 @@ struct SpmiV8Pon {
                 *out = (uint8_t)(obsrvr.r32(off + 0x18ULL) & 0xffu);
                 return true;
             }
-            IODelay(2);
+            spinUs(2u);
         }
         return false;
     }
@@ -419,7 +439,7 @@ bool setupTouchDma(SpiCtx *sc) {
     smmu.w32(0x70u, 0xffffffffu); // sTLBGSYNC
     for (unsigned p = 0; p < 10000u; ++p) {
         if ((smmu.r32(0x74u) & 1u) == 0u) break;
-        IODelay(1);
+        spinUs(1u);
     }
 
     sc->dmaMd = md;
@@ -431,7 +451,7 @@ bool setupTouchDma(SpiCtx *sc) {
 
 uint32_t geniSeRd(void *ctx, uint32_t reg) { return static_cast<MmioWin *>(ctx)->r32(reg); }
 void geniSeWr(void *ctx, uint32_t reg, uint32_t val) { static_cast<MmioWin *>(ctx)->w32(reg, val); }
-void geniDelayUs(void *, unsigned us) { IODelay(us); }
+void geniDelayUs(void *, unsigned us) { spinUs(us); }
 
 int s3910SpiRead(void *ctx, uint8_t *buf, size_t len) {
     auto *sc = static_cast<SpiCtx *>(ctx);
@@ -649,7 +669,7 @@ void inputWorker(void *, wait_result_t) {
                     IOSleep(100);
                 }
                 if (trc == 0) {
-                    (void)geni_spi_set_clock(&spiCtx.spi, 8000000u, 19200000u, 0u);
+                    (void)geni_spi_set_clock(&spiCtx.spi, 9600000u, 19200000u, 0u); // div=2 exact 9.6 MHz SPI19
                     snprintf(buf, sizeof(buf),
                              "[nx-touch] Synaptics TCM ONLINE! ver=%u mode=%u max=%ux%u cfg=%u\n",
                              ts.version, ts.mode, ts.max_x, ts.max_y, ts.config_size);
@@ -717,7 +737,9 @@ void inputWorker(void *, wait_result_t) {
                 const bool irqLow = ((ctx->tlmm->r32(158ULL * 0x1000ULL + 4ULL) & 1u) == 0u);
                 if (irqLow) {
                     struct s3910_frame cur = {};
+                    const uint64_t tp0 = nowUs();
                     int prc = s3910_poll(ctx->ts, &cur);
+                    const uint32_t pollUs = (uint32_t)(nowUs() - tp0);
                     if (prc == 1) {
                         uint8_t report[62];
                         s3910_hid_report(&cur, &prevFrame, report);
@@ -730,8 +752,9 @@ void inputWorker(void *, wait_result_t) {
                             }
                             if (++touchReports <= 16u) {
                                 char tmsg[128];
-                                snprintf(tmsg, sizeof(tmsg), "[nx-touch] report #%u contacts=%u\n", touchReports, report[61]);
-                                if (touchReports <= 4u) logBoth(tmsg);
+                                snprintf(tmsg, sizeof(tmsg), "[nx-touch] report #%u contacts=%u poll=%uus\n",
+                                         touchReports, report[61], pollUs);
+                                if (touchReports <= 6u) logBoth(tmsg);
                                 else printf("%s", tmsg);
                             }
                         }
@@ -755,11 +778,11 @@ void inputWorker(void *, wait_result_t) {
                 }
                 const bool irqMore = ((ctx->tlmm->r32(158ULL * 0x1000ULL + 4ULL) & 1u) == 0u);
                 if (irqMore) {
-                    preciseSleepUs(350ull); // Drain next queued frame with real timestamp spacing (never 0ms dt!)
+                    preciseSleepUs(250ull); // Drain next queued frame with real timestamp spacing
                 } else if (fingersDown) {
-                    preciseSleepUs(1200ull); // ~600 Hz zero-coalescing active sampling -> crisp tracking, fling velocity & lift
+                    preciseSleepUs(800ull); // High-rate active touch sampling (~800-1000 Hz) for instant lift & fling inertia
                 } else {
-                    preciseSleepUs(3000ull); // 3ms zero-coalescing idle poll -> eliminates 30-50ms IOSleep wake lag!
+                    preciseSleepUs(2000ull); // 2ms zero-coalescing idle poll
                 }
             }
         };

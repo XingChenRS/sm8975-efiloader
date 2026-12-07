@@ -1103,8 +1103,8 @@ bool runStage4a4HfiAndGxOn(const GpuWin &gmu, const GpuWin &rscc, const GpuWin &
     }
     if (m8 && m8e == 0u) {
         // KGSL/Gen8 design format: bw = 0xFFFF0000 (NO_AB) | bus_level
-        // Default level=7 (422 MHz) + DDR bus=5 (8.17 GB/s): cool thermals & 2.7x faster UI rendering!
-        uint32_t gpuLvl = 7u, busLvl = 5u;
+        // Default level=8 (500 MHz) + DDR bus=5 (8.17 GB/s): cool thermals & snappy UI/Metal + GPU scanout blit!
+        uint32_t gpuLvl = 8u, busLvl = 5u;
         (void)PE_parse_boot_argn("nx-gpu-lvl", &gpuLvl, sizeof(gpuLvl));
         (void)PE_parse_boot_argn("nx-gpu-bus", &busLvl, sizeof(busLvl));
         if (gpuLvl < 1u) gpuLvl = 1u;
@@ -2045,7 +2045,10 @@ bool runStage4bAdreno850Publish(const GpuWin &smmu, const GpuWin &kgsl, const Gp
         return false;
     }
 
-    // 6. Start A830Irq (polled mode -> sub-ms A830Fence poll slice, zero ESPI storm risk) + A830Fence + Timer + Submit
+    // 6. Start A830Irq + attach GICv3.1 ESPI 4460 (kgsl_3d0_irq) with fence-only mask + automatic polled fallback
+    //    if selftest sees zero fence IRQs (exact Adreno830Start.cpp:1873 selfTestPolled contract!).
+    uint32_t gpuIrqEn = 1u;
+    (void)PE_parse_boot_argn("nx-gpu-irq", &gpuIrqEn, sizeof(gpuIrqEn));
     A830IrqConfig irqCfg = {};
     irqCfg.gpu = a830MmioDirect(kgsl.base);
     irqCfg.gmu = a830MmioDirect(gmu.base);
@@ -2061,13 +2064,12 @@ bool runStage4bAdreno850Publish(const GpuWin &smmu, const GpuWin &kgsl, const Gp
         if (fsr) *fsr = fs[0];
         if (far) *far = fa[0];
     };
-    irqCfg.own_mask = 0u;
+    irqCfg.own_mask = gpuIrqEn ? uint32_t(A830_INT_MASK_FENCE_ONLY) : 0u;
     if ((r = gIrq.start(irqCfg)) != kIOReturnSuccess) {
         snprintf(buf, sizeof(buf), "[nx-gpu] Stage-4B FAIL: irq.start rc=0x%x\n", (unsigned)r);
         gpuLog(buf);
         return false;
     }
-    gIrq.fallBack(); // polled mode: triggers immediate retire_call on fence completion!
     const A830FenceConfig fenceCfg = {
         reinterpret_cast<volatile uint32_t *>(const_cast<void *>(bufs[GpuBufferMemptrs].cpu)),
         &gIrq, 0u, 0u, 0u
@@ -2079,6 +2081,14 @@ bool runStage4bAdreno850Publish(const GpuWin &smmu, const GpuWin &kgsl, const Gp
     }
     const NativeAdrenoRingWaiter waiter = {&gFence, A830Fence::ringWaiter, A830Fence::ringStamp};
     gRing.setWaiter(&waiter);
+
+    IOReturn irqAttachRc = kIOReturnUnsupported;
+    if (gpuIrqEn) {
+        irqAttachRc = gIrq.attach(NX819J_GPU_IRQ_KGSL);
+    }
+    if (irqAttachRc != kIOReturnSuccess) {
+        gIrq.fallBack();
+    }
 
     gTimeIo = {};
     gTimeIo.cookie = &gCpWins;
@@ -2102,19 +2112,26 @@ bool runStage4bAdreno850Publish(const GpuWin &smmu, const GpuWin &kgsl, const Gp
     testWords[2] = (uint32_t)(GpuScratchIova >> 32);
     testWords[3] = 0x4e583236u; // "NX26"
     uint32_t testFence = 0;
+    const uint64_t irqBefore = gIrq.fenceIrqs();
     r = gRing.submit(testWords, 4u, &testFence);
     IOReturn waitRc = (r == kIOReturnSuccess) ? gFence.waitNs(testFence, 250000000ULL) : r;
     __asm__ volatile("dsb sy" ::: "memory");
     const uint32_t scratchVal = scratch[0];
+    const uint64_t irqAfter = gIrq.fenceIrqs();
+    if (irqAttachRc == kIOReturnSuccess && irqAfter <= irqBefore) {
+        gIrq.fallBack(); // ESPI 4460 did not deliver fence IRQ -> stay cleanly on polled mode
+    }
+    const bool irqLive = gIrq.attached() && !gIrq.off() && !gIrq.polled();
     uint64_t aoTicks = 0;
     (void)gTimer.read(&aoTicks);
     uint32_t fsr2[2] = {};
     uint64_t far2[2] = {};
     gSmmu.snapshot(fsr2, far2);
     snprintf(buf, sizeof(buf),
-             "[nx-gpu] Stage-4B SELFTEST: sub=0x%x wait=0x%x fence=%u/%u val=%08x ao=%llu cb0_fsr=%08x\n",
+             "[nx-gpu] Stage-4B SELFTEST: sub=0x%x wait=0x%x fence=%u/%u val=%08x ao=%llu irq=%d(rc=%x,f=%llu) cb0_fsr=%08x\n",
              (unsigned)r, (unsigned)waitRc, testFence, gFence.completed(), scratchVal,
-             (unsigned long long)aoTicks, fsr2[0]);
+             (unsigned long long)aoTicks, irqLive ? 1 : 0, (unsigned)irqAttachRc,
+             (unsigned long long)irqAfter, fsr2[0]);
     gpuLog(buf);
     if (waitRc != kIOReturnSuccess || scratchVal != 0x4e583236u) {
         return false;

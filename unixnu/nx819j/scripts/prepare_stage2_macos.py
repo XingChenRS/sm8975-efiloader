@@ -172,17 +172,32 @@ def patch_sheng_ufs_dir(ufs_dir: Path) -> None:
             rq_h.write_text(rq_txt)
 
     # 4. NativeUfs.cpp:
-    #    (a) apps_smmu @ 0x02e00000 (size 0x100000) & pure polling mode (skip SPI 265 attach on ESPI 329)
+    #    (a) apps_smmu @ 0x02e00000 (size 0x100000) & real SM8975 GICv3.1 ESPI 329 (INTID 4425) interrupt mode!
+    #        Also replace IODelay(2) in UfsWaitStep::Pause with a true hardware cntpct_el0 2us spin so
+    #        early-boot / non-IRQ fallback NEVER blocks on a coalesced XNU timer (fixes R26d CMD #89152 polls=2 panic!).
     #    (b) SM8975 UFSHCI 5.0 bring-up diagnostics + auto-clear REG_UFS_CONFIG.MCQE + DME_HIBERNATE_EXIT
     nufs_cpp = ufs_dir / "NativeUfs.cpp"
     if nufs_cpp.is_file():
         txt = nufs_cpp.read_text()
         txt = txt.replace("0x15000000ULL", "0x02e00000ULL").replace("0xd0000", "0x100000")
-        if "ESPI 329" not in txt:
-            txt = txt.replace(
-                "static void hostEnableInterrupt (void)\n{",
-                "static void hostEnableInterrupt (void)\n{\n  /* SM8975 uses GICv3.1 ESPI 329; keep UFSHCI in pure polling mode! */\n  return;",
-            )
+        txt = txt.replace(
+            "constexpr uint32_t kUfsIrq = 265 + 32;",
+            "constexpr uint32_t kUfsIrq = 4096 + 329; /* SM8975 GICv3.1 ESPI 329 (INTID 4425) */",
+        )
+        # Remove legacy pure-polling stub if present from cached tree
+        txt = txt.replace(
+            "static void hostEnableInterrupt (void)\n{\n  /* SM8975 uses GICv3.1 ESPI 329; keep UFSHCI in pure polling mode! */\n  return;",
+            "static void hostEnableInterrupt (void)\n{",
+        )
+        # Never block on a coalesced XNU timer inside UfsWaitStep::Pause (fixes polls=2 false timeout panic!)
+        old_pause = "  if (step == UfsWaitStep::Pause) {\n    IODelay (2);"
+        new_pause = (
+            "  if (step == UfsWaitStep::Pause) {\n"
+            "    uint64_t t0 = 0, t1 = 0; __asm__ volatile (\"mrs %0, cntpct_el0\" : \"=r\" (t0));\n"
+            "    do { __asm__ volatile (\"yield\\n\\tmrs %0, cntpct_el0\" : \"=r\" (t1)); } while ((t1 - t0) < 38ULL);"
+        )
+        if old_pause in txt:
+            txt = txt.replace(old_pause, new_pause, 1)
         if "nx819jUfsLogPreTakeover" not in txt:
             helper_anchor = "static bool hostBringUp (const char **why)\n{"
             helper_code = """extern "C" void nx819j_ramoops_puts (const char *s) __attribute__((weak_import));

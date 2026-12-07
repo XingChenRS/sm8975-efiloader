@@ -98,6 +98,7 @@ kernel_args = [
   "armcpu-spi-ipi=1",
   "armcpu-self-ipi=1",
   "gpu-addon=1",
+  "fb-gpu=1",
   "nx-gpu=7",
   "nx-panic-reboot=2",
 ]
