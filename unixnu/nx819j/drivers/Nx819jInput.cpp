@@ -755,11 +755,11 @@ void inputWorker(void *, wait_result_t) {
                 }
                 const bool irqMore = ((ctx->tlmm->r32(158ULL * 0x1000ULL + 4ULL) & 1u) == 0u);
                 if (irqMore) {
-                    preciseSleepUs(400ull); // Drain next queued frame with real timestamp spacing (never 0ms dt!)
+                    preciseSleepUs(350ull); // Drain next queued frame with real timestamp spacing (never 0ms dt!)
                 } else if (fingersDown) {
-                    preciseSleepUs(2500ull); // ~400 Hz zero-coalescing active sampling -> smooth fling velocity & lift
+                    preciseSleepUs(1200ull); // ~600 Hz zero-coalescing active sampling -> crisp tracking, fling velocity & lift
                 } else {
-                    IOSleep(10u); // Idle: low power
+                    preciseSleepUs(3000ull); // 3ms zero-coalescing idle poll -> eliminates 30-50ms IOSleep wake lag!
                 }
             }
         };
@@ -782,18 +782,18 @@ void inputWorker(void *, wait_result_t) {
                 btnBound = nx819j_hid_bind_event_driver(btnDev, false);
             }
             const bool volUpRaw = ((tlmm.r32(101ULL * 0x1000ULL + 4ULL) & 1u) == 0u);
-            if (volUpRaw != lastVolUp && (now - volUpChgMs) >= 25ull) {
+            if (volUpRaw != lastVolUp && (now - volUpChgMs) >= 10ull) {
                 lastVolUp = volUpRaw;
                 volUpChgMs = now;
             }
             if (ponOk) {
                 bool pwrRaw = false, volDnRaw = false;
                 if (spmiPon.pollKeys(&pwrRaw, &volDnRaw)) {
-                    if (pwrRaw != lastPwr && (now - pwrChgMs) >= 25ull) {
+                    if (pwrRaw != lastPwr && (now - pwrChgMs) >= 10ull) {
                         lastPwr = pwrRaw;
                         pwrChgMs = now;
                     }
-                    if (volDnRaw != lastVolDn && (now - volDnChgMs) >= 25ull) {
+                    if (volDnRaw != lastVolDn && (now - volDnChgMs) >= 10ull) {
                         lastVolDn = volDnRaw;
                         volDnChgMs = now;
                     }
@@ -822,7 +822,7 @@ void inputWorker(void *, wait_result_t) {
                 }
             }
         }
-        IOSleep(16u);
+        preciseSleepUs(8000ull); // 8ms zero-coalescing button poll -> ~15ms press/release latency (vs 80-120ms IOSleep)
     }
 }
 

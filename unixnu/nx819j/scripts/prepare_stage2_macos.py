@@ -21,9 +21,11 @@ import os
 import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 
@@ -1017,10 +1019,7 @@ def main() -> int:
     # 5. Bundle unchanged Apple IPSW trustcaches into owner-trust.bundle (cached in stage2_cache)!
     trust_cache = stage2_cache / "owner-trust.bundle"
     trust_out = out_root / "owner-trust.bundle"
-    if trust_cache.is_file() and trust_cache.stat().st_size > 1024:
-        shutil.copyfile(trust_cache, trust_out)
-        print(f"[stage2] Reusing cached owner-trust.bundle ({trust_out.stat().st_size} B)")
-    else:
+    if not (trust_cache.is_file() and trust_cache.stat().st_size > 1024):
         tc_files = []
         for comp in ("StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"):
             try:
@@ -1031,8 +1030,63 @@ def main() -> int:
         if not tc_files:
             raise RuntimeError("No TrustCache components extracted from IPSW!")
         run(["python3", unixnu_root / "scripts/bundle-ipsw-trust.py", trust_cache, *tc_files])
+        print(f"[stage2] Bundled {len(tc_files)} Apple trust caches -> {trust_cache} ({trust_cache.stat().st_size} B)")
+    else:
+        print(f"[stage2] Reusing cached Apple owner-trust.bundle ({trust_cache.stat().st_size} B)")
+
+    # 6. If AdrenoMetal gpuaddon.bin + metal-trust.json are staged, prepend the owner Metal trust
+    #    module (strictly sorted v2 CDHashes) to the immutable Apple trust modules & stage gpuaddon.bin!
+    addon_src = stage2_cache / "gpuaddon.bin"
+    metal_trust_src = stage2_cache / "metal-trust.json"
+    if addon_src.is_file() and metal_trust_src.is_file():
+        mt = json.loads(metal_trust_src.read_text())
+        raw_hashes = []
+        for k in ("cdhash", "turnip_cdhash", "daemon_cdhash"):
+            v = mt.get(k)
+            if v:
+                raw_hashes.append(bytes.fromhex(v))
+        hashes = sorted(set(raw_hashes))
+        if not hashes:
+            raise RuntimeError(f"metal-trust.json has no CDHashes: {metal_trust_src}")
+        orig_data = trust_cache.read_bytes()
+        orig_cnt = struct.unpack_from("<I", orig_data, 0)[0]
+        orig_offs = struct.unpack_from(f"<{orig_cnt}I", orig_data, 4)
+        orig_mods = [
+            orig_data[orig_offs[i] : (orig_offs[i + 1] if i + 1 < orig_cnt else len(orig_data))]
+            for i in range(orig_cnt)
+        ]
+        mod_uuid = uuid.uuid5(uuid.NAMESPACE_URL, "org.blu-sharky.adreno-metal:" + "".join(h.hex() for h in hashes))
+        own_mod = struct.pack("<I16sI", 2, mod_uuid.bytes, len(hashes)) + b"".join(h + bytes([2, 0, 0, 0]) for h in hashes)
+        modules = [own_mod, *orig_mods]
+        hdr_bytes = 4 + 4 * len(modules)
+        cursor = hdr_bytes
+        starts = []
+        for m in modules:
+            starts.append(cursor)
+            cursor += len(m)
+        bundle = struct.pack(f"<{1 + len(modules)}I", len(modules), *starts) + b"".join(modules)
+        # Validate identically to DarwinBoot ValidTrustCaches
+        for idx in range(len(modules)):
+            st = struct.unpack_from("<I", bundle, 4 + 4 * idx)[0]
+            en = struct.unpack_from("<I", bundle, 8 + 4 * idx)[0] if idx + 1 < len(modules) else len(bundle)
+            if st < hdr_bytes or (st & 3) or en > len(bundle) or en - st < 24 or struct.unpack_from("<I", bundle, st)[0] != 2:
+                raise RuntimeError(f"Invalid trust bundle module {idx} (start={st}, end={en})")
+            entries = struct.unpack_from("<I", bundle, st + 20)[0]
+            if en - st != 24 + entries * 24:
+                raise RuntimeError(f"Trust bundle module {idx} length mismatch")
+            for ei in range(entries):
+                at = st + 24 + ei * 24
+                if not 1 <= bundle[at + 20] <= 4 or (ei and bundle[at - 24 : at - 4] >= bundle[at : at + 20]):
+                    raise RuntimeError(f"Trust bundle module {idx} entry {ei} invalid or unsorted")
+        trust_out.write_bytes(bundle)
+        shutil.copyfile(addon_src, out_root / "gpuaddon.bin")
+        print(
+            f"[stage2] Staged AdrenoMetal gpuaddon.bin ({addon_src.stat().st_size} B) + "
+            f"{len(modules)}-module owner-trust.bundle ({len(hashes)} Metal CDHashes, {len(bundle)} B)"
+        )
+    else:
         shutil.copyfile(trust_cache, trust_out)
-        print(f"[stage2] Bundled {len(tc_files)} trust caches -> {trust_out} ({trust_out.stat().st_size} B)")
+        print(f"[stage2] No gpuaddon.bin staged -> copied Apple-only owner-trust.bundle ({trust_out.stat().st_size} B)")
     return 0
 
 

@@ -24,16 +24,62 @@
 #include <string.h>
 
 #include "Nx819jGpu.h"
+#include "A830Cp.h"
+#include "A830Fence.h"
+#include "A830Irq.h"
+#include "A830Profile.h"
+#include "A830Regs.h"
+#include "A830Smmu.h"
+#include "Adreno830Status.h"
+#include "AdrenoPM4.h"
+#include "NativeAdrenoABI.h"
+#include "NativeAdrenoGpuContext.h"
+#include "NativeAdrenoPublish.h"
 #include "NativeAdrenoRing.h"
+#include "NativeAdrenoSubmit.h"
+#include "NativeAdrenoTimer.h"
 #include "Nx819jGpuFwSlot.h"
 #include "Nx819jGpuInputs.h"
 #include "Nx819jRpmh.h"
+#include <libkern/OSKextLib.h>
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSSymbol.h>
+#include <mach/kmod.h>
 
+extern kmod_info_t g_kernel_kmod_info;
 extern "C" void nx819j_ramoops_tail_puts(const char *s);
-extern "C" void nx819j_accelerator_start(void);
+extern "C" void native_adreno_accelerator_static_init(void) __asm__("__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp");
+extern "C" IOService *native_adreno_accelerator_allocate(void);
+extern "C" unsigned native_adreno_accelerator_instance_size(void);
 extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                                       uint32_t *readback, uint64_t *router);
 extern "C" IOReturn armcpu_spi_mask(uint32_t intid, bool masked);
+
+// Telemetry exported by NativeAdrenoPublish.cpp & zzy-native-gpu-addon-mount.patch
+extern "C" {
+struct Nx819jMetalDiagView {
+    uint32_t opens, busy, bad, closes, reports, property_reads, foreign_opens, foreign_type, name_reads, calls, last_selector, last_status;
+    uint32_t ext_entries, ext_selector, ext_status, ext_in, ext_out, tunnel_calls, probes, sel_bits[8], mb_maps, mb_calls, marks_total, marks[16];
+    uint32_t chk_macf, chk_res, chk_type, type_pass_lo, type_pass_hi, attach_status, inflight, inflight_since_calls, forced_unmaps;
+    char opener[3][17];
+    char reader[3][17];
+    char name_reader[17];
+    char starter[3][17];
+    char report[64];
+    char report2[64];
+    uint32_t grants;
+};
+extern Nx819jMetalDiagView native_adreno_metal_diag;
+extern volatile uint32_t native_adreno_ngp_stats[5];
+extern volatile int native_gpu_addon_stage;
+extern volatile int native_gpu_addon_status;
+extern volatile int native_gpu_addon_files;
+extern volatile int native_gpu_addon_written;
+extern volatile int native_gpu_addon_same;
+extern volatile int native_gpu_addon_failed;
+extern volatile int native_gpu_addon_error;
+}
 
 namespace {
 
@@ -1053,7 +1099,15 @@ bool runStage4a4HfiAndGxOn(const GpuWin &gmu, const GpuWin &rscc, const GpuWin &
     }
     if (m8 && m8e == 0u) {
         // KGSL/Gen8 design format: bw = 0xFFFF0000 (NO_AB) | bus_level
-        const uint32_t vote[3] = {1u, 2u, 0xffff0001u}; // ack_type=1, level=2 (157 MHz), bw=NO_AB|1
+        // Default level=7 (422 MHz) + DDR bus=5 (8.17 GB/s): cool thermals & 2.7x faster UI rendering!
+        uint32_t gpuLvl = 7u, busLvl = 5u;
+        (void)PE_parse_boot_argn("nx-gpu-lvl", &gpuLvl, sizeof(gpuLvl));
+        (void)PE_parse_boot_argn("nx-gpu-bus", &busLvl, sizeof(busLvl));
+        if (gpuLvl < 1u) gpuLvl = 1u;
+        if (gpuLvl > 10u) gpuLvl = 10u;
+        if (busLvl < 1u) busLvl = 1u;
+        if (busLvl > 11u) busLvl = 11u;
+        const uint32_t vote[3] = {1u, gpuLvl, 0xffff0000u | busLvl};
         m9 = hfi.sendAndWaitAck(30u, vote, 3u, &w2, &w3, &f2hErr, &info);
         m9e = w2;
     }
@@ -1690,12 +1744,487 @@ void gpuGmuIrqStub(void *) {
     (void)armcpu_spi_mask(NX819J_GPU_IRQ_GMU, true);
 }
 
+// Stage-4B (nx-gpu>=6): Full Adreno 850v2 NativeAdrenoABI v2 + A830Smmu + NativeAdrenoGpuContext +
+// A830Cp (UBWC 7.0 / 18 MiB GMEM / BV RTWROVF mask) + ZAP PAS 13 + A830Fence + NativeAdrenoSubmit +
+// NativeAdrenoPublish + AGXAccelerator (MetalPluginName="NativeAdrenoMetal")!
+bool runStage4bAdreno850Publish(const GpuWin &smmu, const GpuWin &kgsl, const GpuWin &gmu, const GpuWin &cxMisc) {
+    char buf[384];
+    const uint32_t sqeLen = gNx819jGpuFwSlot.hdr.sqe_len;
+    const uint32_t aqeLen = gNx819jGpuFwSlot.hdr.aqe_len;
+    const uint32_t zapLen = gNx819jGpuFwSlot.hdr.zap_len;
+    if (sqeLen <= 4u || aqeLen <= 4u || zapLen < 64u ||
+        gNx819jGpuFwSlot.hdr.sqe_off + sqeLen > NX819J_GPUFW_CAPACITY ||
+        gNx819jGpuFwSlot.hdr.aqe_off + aqeLen > NX819J_GPUFW_CAPACITY ||
+        gNx819jGpuFwSlot.hdr.zap_off + zapLen > NX819J_GPUFW_CAPACITY) {
+        gpuLog("[nx-gpu] Stage-4B FAIL: missing SQE/AQE/ZAP firmware in fw-slot\n");
+        return false;
+    }
+
+    adreno830_profile_value = A830ProfileAnnibale;
+
+    static A830Smmu gSmmu;
+    static NativeAdrenoGpuContext gGpuCtx;
+    static NativeAdrenoRing gRing;
+    static A830Cp gCp;
+    static A830Irq gIrq;
+    static A830Fence gFence;
+    static NativeAdrenoTimer gTimer;
+    static NativeAdrenoSubmit gSubmit;
+    static NativeAdrenoAbiDeviceInfo gInfo;
+    static A830SmmuMmio gSmmuMmio;
+    static ArmSmmu4KIo gSmmuIo;
+    static NativeAdrenoRingClock gRingClock;
+    static NativeAdrenoRingIo gRingIo;
+    static A830CpIo gCpIo;
+    static A830CpSmmu gCpSmmu;
+    static NativeAdrenoTimeIo gTimeIo;
+    static IOLock *gMmioLock = IOLockAlloc();
+
+    // 1. Bind & survey GPU SMMU v500, leaving already-running GMU CB2 (SID 5, SMR[1]) completely untouched
+    //    by assigning unused dummy cb_gmu=4, slot_gmu=4, sid_gmu=7.
+    gSmmuMmio = {smmu.base, (size_t)NX819J_GPU_SZ_SMMU};
+    IOReturn r = A830SmmuBindMmio(&gSmmuMmio, &gSmmuIo);
+    if (r != kIOReturnSuccess) {
+        snprintf(buf, sizeof(buf), "[nx-gpu] Stage-4B FAIL: A830SmmuBindMmio rc=0x%x\n", (unsigned)r);
+        gpuLog(buf);
+        return false;
+    }
+    A830SmmuConfig smmuCfg = {};
+    smmuCfg.io = &gSmmuIo;
+    smmuCfg.phys = NX819J_GPU_PA_SMMU;
+    smmuCfg.platform.cookie = nullptr;
+    smmuCfg.platform.now_us = [](void *) -> uint64_t { return nowUs(); };
+    smmuCfg.platform.delay_us = [](void *, uint32_t us) { IODelay(us); };
+    smmuCfg.platform.aperture = [](void *, uint32_t cb, int64_t *x0) -> int {
+        uint64_t x1 = 0;
+        const uint64_t mask = (cb < 32u) ? (0xffff0000ULL | (uint64_t)cb) : 0xffff0000ULL;
+        const int64_t rc = scmCall(0x42000c1bu, 4u, mask, 0xffffffffu, 0xffffffffu, 0xffffffffu, &x1, nullptr);
+        if (x0) *x0 = rc ? rc : (int64_t)x1;
+        return (rc == 0 && (uint32_t)x1 == 0u) ? 0 : -1;
+    };
+    smmuCfg.actlr = A830_SMMU_ACTLR_VALUE;
+    smmuCfg.cb_gpu = 0u;
+    smmuCfg.cb_gmu = 4u;    // unused dummy — preserves live GMU CB2!
+    smmuCfg.slot_gpu = 0u;
+    smmuCfg.slot_lpac = 3u;
+    smmuCfg.slot_gmu = 4u;  // unused dummy — preserves live GMU SMR[1]!
+    smmuCfg.sid_gpu = NX819J_GPU_SID_USER;
+    smmuCfg.sid_lpac = NX819J_GPU_SID_LPAC;
+    smmuCfg.sid_gmu = 7u;   // unused dummy — preserves live GMU SID 5!
+    smmuCfg.status = &adreno830_status;
+
+    A830SmmuSurvey survey = {};
+    if ((r = gSmmu.init(smmuCfg)) != kIOReturnSuccess ||
+        (r = gSmmu.survey(&survey)) != kIOReturnSuccess ||
+        (r = gSmmu.releaseCacheLock()) != kIOReturnSuccess ||
+        (r = gSmmu.clearGlobalFault()) != kIOReturnSuccess ||
+        (r = gSmmu.resetBank(0u)) != kIOReturnSuccess) {
+        const auto &f = gSmmu.failure();
+        snprintf(buf, sizeof(buf), "[nx-gpu] Stage-4B FAIL: SMMU init/survey rc=0x%x step=0x%x reason=%u reg=0x%llx val=0x%llx\n",
+                 (unsigned)r, f.step, f.reason, (unsigned long long)f.reg, (unsigned long long)f.value);
+        gpuLog(buf);
+        return false;
+    }
+
+    // 2. Bring up NativeAdrenoGpuContext (CB0 SID 0 + LPAC SID 1, 16 GiB VA w/ 4 GiB fallback, WC BO pool)
+    uint32_t poolMib = 384u;
+    (void)PE_parse_boot_argn("nx-gpu-pool", &poolMib, sizeof(poolMib));
+    uint32_t vaGib = 16u;
+    (void)PE_parse_boot_argn("nx-gpu-va", &vaGib, sizeof(vaGib));
+    if (vaGib != 2u && vaGib != 4u && vaGib != 16u) vaGib = 16u;
+
+    NativeAdrenoGpuContextConfig ctxCfg = {};
+    ctxCfg.programmer = gSmmu.programmer();
+    ctxCfg.bank = 0u;
+    ctxCfg.asid = 1u;
+    ctxCfg.slot = survey.slot_gpu;
+    ctxCfg.lpac_slot = survey.slot_lpac;
+    ctxCfg.sid = NX819J_GPU_SID_USER;
+    ctxCfg.lpac_sid = NX819J_GPU_SID_LPAC;
+    ctxCfg.output_bits = survey.output_bits;
+    ctxCfg.aperture_gib = vaGib;
+    ctxCfg.pool_mib = poolMib;
+    ctxCfg.write_combined_pool = true;
+
+    NativeAdrenoGmuContextReport ctxRep = {};
+    r = gGpuCtx.bringUp(ctxCfg, nullptr, &ctxRep);
+    if (r != kIOReturnSuccess) {
+        snprintf(buf, sizeof(buf), "[nx-gpu] Stage-4B FAIL: GpuContext bringUp rc=0x%x step=%u mm=%x\n",
+                 (unsigned)r, ctxRep.step, ctxRep.program.mismatch);
+        gpuLog(buf);
+        return false;
+    }
+    (void)gSmmu.grantAperture(0u);
+    int64_t apX0 = 0;
+    const uint32_t apState = gSmmu.apertureState(&apX0);
+
+    NativeAdrenoGpuBuffer bufs[GpuBufferCount] = {};
+    if ((r = gGpuCtx.buffers(bufs)) != kIOReturnSuccess) {
+        snprintf(buf, sizeof(buf), "[nx-gpu] Stage-4B FAIL: GpuContext buffers rc=0x%x\n", (unsigned)r);
+        gpuLog(buf);
+        return false;
+    }
+    snprintf(buf, sizeof(buf),
+             "[nx-gpu] Stage-4B CB0 OK: va=%uGiB in=%ub out=%ub pool=%uMiB tables=%u slots=%u/%u ap=%u(%lld)\n",
+             (unsigned)(gGpuCtx.apertureBytes() >> 30), gGpuCtx.inputBits(), gGpuCtx.outputBits(),
+             gGpuCtx.poolMib(), ctxRep.table_pages, survey.slot_gpu, survey.slot_lpac, apState, (long long)apX0);
+    gpuLog(buf);
+
+    // 3. Stage SQE & AQE microcode into WC GPU kernel buffers
+    size_t sqeCopied = 0, aqeCopied = 0;
+    const uint8_t *sqeSrc = const_cast<const uint8_t *>(
+        reinterpret_cast<const volatile uint8_t *>(&gNx819jGpuFwSlot.payload[gNx819jGpuFwSlot.hdr.sqe_off]));
+    const uint8_t *aqeSrc = const_cast<const uint8_t *>(
+        reinterpret_cast<const volatile uint8_t *>(&gNx819jGpuFwSlot.payload[gNx819jGpuFwSlot.hdr.aqe_off]));
+    if ((r = A830Cp::stageMicrocode(sqeSrc, sqeLen, const_cast<void *>(bufs[GpuBufferSqe].cpu),
+                                    (size_t)bufs[GpuBufferSqe].bytes, &sqeCopied)) != kIOReturnSuccess ||
+        (r = A830Cp::stageMicrocode(aqeSrc, aqeLen, const_cast<void *>(bufs[GpuBufferAqe].cpu),
+                                    (size_t)bufs[GpuBufferAqe].bytes, &aqeCopied)) != kIOReturnSuccess) {
+        snprintf(buf, sizeof(buf), "[nx-gpu] Stage-4B FAIL: stageMicrocode rc=0x%x sqe=%u/%llu aqe=%u/%llu\n",
+                 (unsigned)r, sqeLen, (unsigned long long)bufs[GpuBufferSqe].bytes,
+                 aqeLen, (unsigned long long)bufs[GpuBufferAqe].bytes);
+        gpuLog(buf);
+        return false;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    // 4. Attach NativeAdrenoRing + A830Cp (routing GPU <0x10000 -> kgsl, GMU >=0xDC00 -> gmu)
+    struct CpWins { const GpuWin *kgsl; const GpuWin *gmu; };
+    static CpWins gCpWins = {&kgsl, &gmu};
+
+    gRingIo = {};
+    gRingIo.cookie = &gCpWins;
+    gRingIo.write32 = [](void *c, uint32_t reg, uint32_t val) -> int {
+        static_cast<CpWins *>(c)->kgsl->w32((uint64_t)reg * 4ULL, val);
+        return 0;
+    };
+    gRingIo.read32 = [](void *c, uint32_t reg, uint32_t *val) -> int {
+        *val = static_cast<CpWins *>(c)->kgsl->r32((uint64_t)reg * 4ULL);
+        return 0;
+    };
+    gRingIo.barrier = [](void *) -> int { __asm__ volatile("dsb sy" ::: "memory"); return 0; };
+    gRingIo.fence_cookie = &gCpWins;
+    gRingIo.fence_status = [](void *c, int clear, uint32_t *st) -> int {
+        const GpuWin *gm = static_cast<CpWins *>(c)->gmu;
+        *st = gm->r32(A830_GMU_REG_BYTE(A8XX_GMUAO_AHB_FENCE_STATUS));
+        if (clear && (*st & 1u)) gm->w32(A830_GMU_REG_BYTE(A8XX_GMUAO_AHB_FENCE_STATUS_CLR), 1u);
+        return 0;
+    };
+    gRingIo.delay_us = [](void *, uint32_t us) { IODelay(us); };
+
+    if ((r = gRing.attach(&gRingIo, nullptr,
+                          const_cast<void *>(bufs[GpuBufferRing].cpu), (size_t)bufs[GpuBufferRing].bytes, bufs[GpuBufferRing].iova,
+                          const_cast<void *>(bufs[GpuBufferMemptrs].cpu), (size_t)bufs[GpuBufferMemptrs].bytes, bufs[GpuBufferMemptrs].iova)) != kIOReturnSuccess) {
+        snprintf(buf, sizeof(buf), "[nx-gpu] Stage-4B FAIL: ring.attach rc=0x%x\n", (unsigned)r);
+        gpuLog(buf);
+        return false;
+    }
+
+    gCpIo = {};
+    gCpIo.cookie = &gCpWins;
+    gCpIo.write32 = [](void *c, uint32_t reg, uint32_t val) -> int {
+        auto *w = static_cast<CpWins *>(c);
+        if (A830_GPU_REG_IN_WINDOW(reg)) w->kgsl->w32(A830_GPU_REG_BYTE(reg), val);
+        else if (A830_GMU_REG_IN_WINDOW(reg)) w->gmu->w32(A830_GMU_REG_BYTE(reg), val);
+        else return -1;
+        return 0;
+    };
+    gCpIo.read32 = [](void *c, uint32_t reg, uint32_t *val) -> int {
+        auto *w = static_cast<CpWins *>(c);
+        if (A830_GPU_REG_IN_WINDOW(reg)) *val = w->kgsl->r32(A830_GPU_REG_BYTE(reg));
+        else if (A830_GMU_REG_IN_WINDOW(reg)) *val = w->gmu->r32(A830_GMU_REG_BYTE(reg));
+        else return -1;
+        return 0;
+    };
+    gCpIo.barrier = [](void *) -> int { __asm__ volatile("dsb sy" ::: "memory"); return 0; };
+    gCpIo.sleep_us = [](void *, uint32_t us) { IODelay(us); };
+    gCpIo.delay_us = [](void *, uint32_t us) { IODelay(us); };
+    gCpIo.now_us = [](void *) -> uint64_t { return nowUs(); };
+    gCpIo.lock = [](void *) { if (gMmioLock) IOLockLock(gMmioLock); };
+    gCpIo.unlock = [](void *) { if (gMmioLock) IOLockUnlock(gMmioLock); };
+
+    gCpSmmu = {};
+    gCpSmmu.cookie = &gSmmu;
+    gCpSmmu.lpacRoute = [](void *c, uint32_t *rb) -> IOReturn { return static_cast<A830Smmu *>(c)->lpacRouted(rb); };
+    gCpSmmu.recordSticky = [](void *c) { static_cast<A830Smmu *>(c)->recordSticky(); };
+
+    A830HwInitConfig hwCfg = A830HwInitDefaults();
+    hwCfg.ubwc_mode = NX819J_GPU_UBWC_MODE; // UBWC 7.0 (Hawi)
+    hwCfg.highest_bank_bit = 16u;
+    hwCfg.min_access_length = 32u;
+    hwCfg.gmem_base = GpuGmemIova;
+    hwCfg.uche_trap_base = A830_UCHE_TRAP_ADDR;
+    hwCfg.llcc_scid = 0u;
+
+    uint32_t meFence = 0;
+    if ((r = gCp.attach(&gCpIo, &gRing, &gCpSmmu)) != kIOReturnSuccess ||
+        (r = gCp.hwInit(hwCfg)) != kIOReturnSuccess ||
+        (r = gCp.loadMicrocode(GpuSqeIova, GpuAqeIova)) != kIOReturnSuccess ||
+        (r = gCp.startRing(GpuRingIova, GpuRingBytes, GpuMemptrsIova)) != kIOReturnSuccess ||
+        (r = gCp.startCp(GpuPwrupIova, &meFence)) != kIOReturnSuccess) {
+        const auto &f = gCp.failure();
+        gCp.dumpStall(&adreno830_status);
+        const auto &st = gCp.stall();
+        snprintf(buf, sizeof(buf),
+                 "[nx-gpu] Stage-4B FAIL: CP init/start rc=0x%x step=0x%x reason=%u reg=0x%llx val=0x%llx exp=0x%llx "
+                 "rp=%u/%u rbbm=%08x int0=%08x pc=%x\n",
+                 (unsigned)r, f.step, f.reason, (unsigned long long)f.reg, (unsigned long long)f.value,
+                 (unsigned long long)f.expect, st.rptr, st.shadow_rptr, st.rbbm_status, st.int0_status,
+                 st.pipe[0].sqe_stat[0]);
+        gpuLog(buf);
+        return false;
+    }
+
+    // 5. Authenticate ZAP PAS 13 (gen81100_zap.mbn -> 0x9959c000) & finishSecure (CP_SET_SECURE_MODE 0 + GMEM_PROTECT + pwrup)
+    int64_t zapInitRc = -99, zapMemRc = -99, zapAuthRc = -99;
+    uint64_t zapInitX1 = 0, zapMemX1 = 0, zapAuthX1 = 0;
+    {
+        const volatile uint8_t *zf = &gNx819jGpuFwSlot.payload[gNx819jGpuFwSlot.hdr.zap_off];
+        const uint32_t phoff = rdLe32(zf + 28u);
+        const uint32_t phnum = (uint32_t)(zf[44] | ((uint32_t)zf[45] << 8));
+        uint32_t hdrSz = 0, hashOff = 0, hashSz = 0, loadOff = 0, loadFsz = 0, loadMsz = 0;
+        for (uint32_t i = 0; i < phnum && i < 8u; ++i) {
+            const uint32_t po = phoff + i * 32u;
+            const uint32_t pt = rdLe32(zf + po + 0u);
+            const uint32_t pof = rdLe32(zf + po + 4u);
+            const uint32_t fsz = rdLe32(zf + po + 16u);
+            const uint32_t msz = rdLe32(zf + po + 20u);
+            const uint32_t flg = rdLe32(zf + po + 24u);
+            if (i == 0u) hdrSz = fsz;
+            else if ((flg & (7u << 24)) == (2u << 24)) { hashOff = pof; hashSz = fsz; }
+            else if (pt == 1u && msz > 0u) { loadOff = pof; loadFsz = fsz; loadMsz = msz; }
+        }
+        ContigBuf metaBuf;
+        if (hdrSz > 0u && hashSz > 0u && hdrSz + hashSz <= 4096u && loadFsz > 0u && loadMsz <= NX819J_GPU_SZ_ZAP &&
+            metaBuf.alloc(4096u)) {
+            for (uint32_t i = 0; i < hdrSz; ++i) metaBuf.va[i] = zf[i];
+            for (uint32_t i = 0; i < hashSz; ++i) metaBuf.va[hdrSz + i] = zf[hashOff + i];
+            cleanDcacheRange(metaBuf.va, 4096u);
+            zapInitRc = scmCall(0x42000201u, 0x82u, 13ULL, metaBuf.pa, 0, 0, &zapInitX1, nullptr);
+            if (zapInitRc == 0 && (uint32_t)zapInitX1 == 0u) {
+                GpuWin zapMem;
+                if (zapMem.open(NX819J_GPU_PA_ZAP, NX819J_GPU_SZ_ZAP)) {
+                    for (uint32_t i = 0; i < 4096u; ++i) zapMem.base[i] = 0u;
+                    for (uint32_t i = 0; i < loadFsz; ++i) zapMem.base[i] = zf[loadOff + i];
+                    __asm__ volatile("dsb sy" ::: "memory");
+                    zapMemRc = scmCall(0x42000202u, 3u, 13ULL, NX819J_GPU_PA_ZAP, 0x1000ULL, 0, &zapMemX1, nullptr);
+                    if (zapMemRc == 0 && (uint32_t)zapMemX1 == 0u) {
+                        zapAuthRc = scmCall(0x42000205u, 1u, 13ULL, 0, 0, 0, &zapAuthX1, nullptr);
+                    }
+                }
+            }
+        }
+    }
+    if (zapAuthRc != 0 || (uint32_t)zapAuthX1 != 0u) {
+        snprintf(buf, sizeof(buf), "[nx-gpu] Stage-4B FAIL: ZAP PAS 13 init=%lld/%x mem=%lld/%x auth=%lld/%x\n",
+                 (long long)zapInitRc, (uint32_t)zapInitX1, (long long)zapMemRc, (uint32_t)zapMemX1,
+                 (long long)zapAuthRc, (uint32_t)zapAuthX1);
+        gpuLog(buf);
+        return false;
+    }
+    r = gCp.finishSecure(const_cast<void *>(bufs[GpuBufferPwrup].cpu), A830_T_CP_IDLE_US);
+    if (r != kIOReturnSuccess) {
+        const auto &f = gCp.failure();
+        snprintf(buf, sizeof(buf), "[nx-gpu] Stage-4B FAIL: finishSecure rc=0x%x step=0x%x reason=%u reg=0x%llx\n",
+                 (unsigned)r, f.step, f.reason, (unsigned long long)f.reg);
+        gpuLog(buf);
+        return false;
+    }
+
+    // 6. Start A830Irq (polled mode -> sub-ms A830Fence poll slice, zero ESPI storm risk) + A830Fence + Timer + Submit
+    A830IrqConfig irqCfg = {};
+    irqCfg.gpu = a830MmioDirect(kgsl.base);
+    irqCfg.gmu = a830MmioDirect(gmu.base);
+    irqCfg.cx_misc = a830MmioDirect(cxMisc.base);
+    irqCfg.fence = &gFence;
+    irqCfg.hooks.lockMmio = [](void *) { if (gMmioLock) IOLockLock(gMmioLock); };
+    irqCfg.hooks.unlockMmio = [](void *) { if (gMmioLock) IOLockUnlock(gMmioLock); };
+    irqCfg.hooks.retire = [](void *, uint32_t) { native_adreno_retire_completed(); };
+    irqCfg.hooks.smmuSnapshot = [](void *, uint32_t *fsr, uint64_t *far) {
+        uint32_t fs[2] = {};
+        uint64_t fa[2] = {};
+        gSmmu.snapshot(fs, fa);
+        if (fsr) *fsr = fs[0];
+        if (far) *far = fa[0];
+    };
+    irqCfg.own_mask = 0u;
+    if ((r = gIrq.start(irqCfg)) != kIOReturnSuccess) {
+        snprintf(buf, sizeof(buf), "[nx-gpu] Stage-4B FAIL: irq.start rc=0x%x\n", (unsigned)r);
+        gpuLog(buf);
+        return false;
+    }
+    const A830FenceConfig fenceCfg = {
+        reinterpret_cast<volatile uint32_t *>(const_cast<void *>(bufs[GpuBufferMemptrs].cpu)),
+        &gIrq, 0u, 0u, 0u
+    };
+    if ((r = gFence.start(fenceCfg)) != kIOReturnSuccess) {
+        snprintf(buf, sizeof(buf), "[nx-gpu] Stage-4B FAIL: fence.start rc=0x%x\n", (unsigned)r);
+        gpuLog(buf);
+        return false;
+    }
+    const NativeAdrenoRingWaiter waiter = {&gFence, A830Fence::ringWaiter, A830Fence::ringStamp};
+    gRing.setWaiter(&waiter);
+
+    gTimeIo = {};
+    gTimeIo.cookie = &gCpWins;
+    gTimeIo.read32 = [](void *c, uint32_t addr, uint32_t *val) -> int {
+        *val = static_cast<CpWins *>(c)->gmu->r32(addr);
+        return 0;
+    };
+    if ((r = gTimer.attach(&gTimeIo, NativeAdrenoTimeGmu)) != kIOReturnSuccess) {
+        snprintf(buf, sizeof(buf), "[nx-gpu] Stage-4B FAIL: timer.attach rc=0x%x\n", (unsigned)r);
+        gpuLog(buf);
+        return false;
+    }
+
+    // 7. Quick fenced CP_MEM_WRITE self-test through NativeAdrenoRing + A830Fence!
+    volatile uint32_t *scratch = reinterpret_cast<volatile uint32_t *>(const_cast<void *>(bufs[GpuBufferScratch].cpu));
+    scratch[0] = 0xdeadbeefu;
+    __asm__ volatile("dsb sy" ::: "memory");
+    uint32_t testWords[4] = {};
+    (void)AdrenoPM4Type7(A8XX_PM4_CP_MEM_WRITE, 3u, &testWords[0]);
+    testWords[1] = (uint32_t)GpuScratchIova;
+    testWords[2] = (uint32_t)(GpuScratchIova >> 32);
+    testWords[3] = 0x4e583236u; // "NX26"
+    uint32_t testFence = 0;
+    r = gRing.submit(testWords, 4u, &testFence);
+    IOReturn waitRc = (r == kIOReturnSuccess) ? gFence.waitNs(testFence, 250000000ULL) : r;
+    __asm__ volatile("dsb sy" ::: "memory");
+    const uint32_t scratchVal = scratch[0];
+    uint64_t aoTicks = 0;
+    (void)gTimer.read(&aoTicks);
+    uint32_t fsr2[2] = {};
+    uint64_t far2[2] = {};
+    gSmmu.snapshot(fsr2, far2);
+    snprintf(buf, sizeof(buf),
+             "[nx-gpu] Stage-4B SELFTEST: sub=0x%x wait=0x%x fence=%u/%u val=%08x ao=%llu cb0_fsr=%08x\n",
+             (unsigned)r, (unsigned)waitRc, testFence, gFence.completed(), scratchVal,
+             (unsigned long long)aoTicks, fsr2[0]);
+    gpuLog(buf);
+    if (waitRc != kIOReturnSuccess || scratchVal != 0x4e583236u) {
+        return false;
+    }
+
+    // 8. Build DeviceInfo + attach Submit + prepare AGXAccelerator + native_adreno_publish + registerService!
+    gInfo = {};
+    gInfo.chip_id = NX819J_GPU_CHIP_ID;
+    gInfo.gmem_bytes = (uint32_t)GpuGmemBytes; // 18 MiB (0x1200000)
+    gInfo.gmem_base = GpuGmemIova;
+    gInfo.uche_trap_base = A830_UCHE_TRAP_ADDR;
+    gInfo.va_start = GpuClientBase;
+    const uint64_t apBytes = gGpuCtx.apertureBytes();
+    gInfo.va_size = ((apBytes > 0x100000000ULL) ? 0x3FFFFE000ULL :
+                     (apBytes > 0x80000000ULL) ? 0xFFFFE000ULL : 0x80000000ULL) - GpuClientBase;
+    gInfo.highest_bank_bit = 16u;
+    gInfo.ubwc_swizzle = A830_UBWC_SWIZZLE;
+    gInfo.macrotile_mode = A830_UBWC_MACROTILE_MODE;
+    gInfo.ubwc_version = NX819J_GPU_UBWC_MODE;
+    gInfo.flags = NativeAdrenoDeviceClientIova;
+
+    if ((r = gSubmit.attach(gGpuCtx.vm(), &gRing)) != kIOReturnSuccess) {
+        snprintf(buf, sizeof(buf), "[nx-gpu] Stage-4B FAIL: submit.attach rc=0x%x\n", (unsigned)r);
+        gpuLog(buf);
+        return false;
+    }
+
+    // Prepare AGXAccelerator before publishing so nothing is exposed if IOGPUFamily fails
+    const OSReturn kextRc = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily");
+    const OSSymbol *esSym = OSSymbol::withCString("IOAcceleratorES");
+    const OSMetaClass *parentMeta = esSym ? OSMetaClass::getMetaClassWithName(esSym) : nullptr;
+    if (esSym) esSym->release();
+    const uint32_t parentSz = parentMeta ? parentMeta->getClassSize() : 0u;
+    void *modHandle = (kextRc == kOSReturnSuccess && parentSz == 136u) ? OSMetaClass::preModLoad(g_kernel_kmod_info.name) : nullptr;
+    OSReturn postRc = kOSReturnError;
+    if (modHandle) {
+        native_adreno_accelerator_static_init();
+        postRc = OSMetaClass::postModLoad(modHandle);
+    }
+    IOService *accel = (postRc == kOSReturnSuccess && native_adreno_accelerator_instance_size() == 136u)
+                           ? native_adreno_accelerator_allocate()
+                           : nullptr;
+    if (!accel || !accel->init()) {
+        if (accel) accel->release();
+        snprintf(buf, sizeof(buf), "[nx-gpu] Stage-4B FAIL: AGXAccelerator prep kext=0x%x parent=%u post=0x%x\n",
+                 (unsigned)kextRc, parentSz, (unsigned)postRc);
+        gpuLog(buf);
+        return false;
+    }
+
+    // Include SpringBoard alongside NativeAdrenoSandboxGrantList for zzw-native-adreno-sandbox-grant.patch!
+    static char kGrantList[768];
+    snprintf(kGrantList, sizeof(kGrantList), "%s,SpringBoard", NativeAdrenoSandboxGrantList);
+    accel->setProperty("MetalPluginName", "NativeAdrenoMetal");
+    accel->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
+    accel->setProperty("NativeSandboxGrantProcess", kGrantList);
+    accel->setProperty("NativeSandboxGrantAll", kOSBooleanTrue);
+
+    gRingClock = {};
+    gRingClock.now_us = [](void *) -> uint64_t { return nowUs(); };
+    gRingClock.idle = [](void *) -> int { IODelay(50); return 0; };
+
+    r = native_adreno_publish(gGpuCtx.vm(), &gSubmit, &gRing, &gRingClock, &gTimer, &gInfo,
+                              gGpuCtx.inputBits(), gSmmu.outputBits());
+    if (r != kIOReturnSuccess) {
+        accel->release();
+        snprintf(buf, sizeof(buf), "[nx-gpu] Stage-4B FAIL: native_adreno_publish rc=0x%x\n", (unsigned)r);
+        gpuLog(buf);
+        return false;
+    }
+    if (!accel->attach(IOService::getPlatform())) {
+        accel->release();
+        native_adreno_device_lost(A830ReasonPublish);
+        gpuLog("[nx-gpu] Stage-4B FAIL: AGXAccelerator attach failed\n");
+        return false;
+    }
+    accel->registerService();
+
+    snprintf(buf, sizeof(buf),
+             "[nx-gpu] Stage-4B PUBLISHED! AGXAccelerator + NativeAdrenoGpu LIVE (chip=%08x gmem=%uMiB va=%uGiB "
+             "ubwc=%u addon=st%d/rc%d/f%d/w%d/s%d/e%d)\n",
+             gInfo.chip_id, gInfo.gmem_bytes >> 20, (unsigned)(apBytes >> 30), gInfo.ubwc_version,
+             native_gpu_addon_stage, native_gpu_addon_status, native_gpu_addon_files,
+             native_gpu_addon_written, native_gpu_addon_same, native_gpu_addon_error);
+    gpuLog(buf);
+
+    // 9. Housekeeping & live Metal X-ray telemetry loop (keeps all MMIO windows alive & retires completed jobs)
+    uint32_t prevOpens = 0xffffffffu, prevCalls = 0xffffffffu, prevSubs = 0xffffffffu, prevFsr = 0u;
+    for (uint32_t tick = 0;; ++tick) {
+        IOSleep(1000u);
+        native_adreno_retire_completed();
+        gSmmu.poll();
+        uint32_t fs[2] = {};
+        uint64_t fa[2] = {};
+        gSmmu.snapshot(fs, fa);
+        const auto st = gSubmit.stats();
+        const auto &d = native_adreno_metal_diag;
+        const bool changed = (d.opens != prevOpens) || (d.calls != prevCalls) ||
+                             (st.submissions != prevSubs) || (fs[0] != prevFsr);
+        if (changed || (tick < 15u && (tick % 3u) == 0u) || (tick % 30u) == 0u) {
+            prevOpens = d.opens;
+            prevCalls = d.calls;
+            prevSubs = st.submissions;
+            prevFsr = fs[0];
+            snprintf(buf, sizeof(buf),
+                     "[nx-gpu] metal t=%us: addon=%d/%d opens=%u(g=%u,b=%u,c=%u) nr=%u calls=%u(ls=%u,rc=%x) "
+                     "sub=%u/%u ngp=%u/%u/%u fsr=%08x/%llx rbbm=%08x | op='%s' st='%s' r1='%s' r2='%s'\n",
+                     tick, native_gpu_addon_stage, native_gpu_addon_status,
+                     d.opens, d.grants, d.bad, d.closes, d.name_reads, d.calls, d.last_selector, d.last_status,
+                     st.submissions, st.completed, native_adreno_ngp_stats[0], native_adreno_ngp_stats[1],
+                     native_adreno_ngp_stats[2], fs[0], (unsigned long long)fa[0], kgsl.r32(NX819J_RBBM_STATUS),
+                     d.opener[0][0] ? d.opener[0] : "-", d.starter[0][0] ? d.starter[0] : "-",
+                     d.report[0] ? d.report : "-", d.report2[0] ? d.report2 : "-");
+            gpuLog(buf);
+        }
+    }
+    return true;
+}
+
 void gpuBringupThread(void *arg, wait_result_t) {
     thread_set_thread_name(current_thread(), "nx819j-gpu");
     const uint32_t level = (uint32_t)(uintptr_t)arg;
 
-    // Wait briefly so early boot / UFS / display settle cleanly first.
-    IOSleep(3000);
+    // Wait briefly so early UFS/display settle, while ensuring AGXAccelerator publishes BEFORE backboardd!
+    IOSleep(500);
 
     char buf[256];
     snprintf(buf, sizeof(buf), "[nx-gpu] Stage-4A Adreno 850v2 (chipid=%08x, ubwc=%u) bring-up level=%u\n",
@@ -1727,8 +2256,9 @@ void gpuBringupThread(void *arg, wait_result_t) {
     gpuLog(buf);
     dumpCmdDbGpuTables();
 
-    // 2. Map GCC & GPUCC; enable GCC_GPU_CFG_AHB + GCC_GPU_RSC_CORE before touching GPUCC!
-    GpuWin gcc, gpucc, gxclk;
+    // Persistent MMIO windows (kept alive for the entire OS lifetime once GPU is published!)
+    static GpuWin gcc, gpucc, gxclk;
+    static GpuWin smmu, gmu, rscc, cxMisc, kgsl;
     if (!gcc.open(NX819J_GPU_PA_GCC, NX819J_GPU_SZ_GCC) ||
         !gpucc.open(NX819J_GPU_PA_GPUCC, NX819J_GPU_SZ_GPUCC)) {
         gpuLog("[nx-gpu] FAIL: could not map GCC or GPUCC\n");
@@ -1823,7 +2353,6 @@ void gpuBringupThread(void *arg, wait_result_t) {
     (void)gemnocOk; (void)gccSmmuOk; (void)hubAonOk; (void)hubRcgOk; (void)hubCxOk; (void)memnocOk;
 
     // 4. GPU SMMU v500 read-only inventory
-    GpuWin smmu;
     uint32_t smmuIdr1 = 0;
     bool smmuReady = false;
     if (cxGdscOk && gpuSmmuOk && smmu.open(NX819J_GPU_PA_SMMU, NX819J_GPU_SZ_SMMU)) {
@@ -1845,7 +2374,6 @@ void gpuBringupThread(void *arg, wait_result_t) {
     }
 
     // 5. GMU + RSCC + CX_MISC live register readback
-    GpuWin gmu, rscc, cxMisc, kgsl;
     bool gmuMapped = false;
     if (cxGdscOk && ahbOk && cxGmuOk &&
         gmu.open(NX819J_GPU_PA_GMU, NX819J_GPU_SZ_GMU) &&
@@ -1897,9 +2425,10 @@ void gpuBringupThread(void *arg, wait_result_t) {
         const bool gmuOk = runStage4a3GmuColdStart(smmu, smmuIdr1, gmu, rscc, kgsl);
         if (level >= 4u && gmuOk) {
             const bool gxOk = runStage4a4HfiAndGxOn(gmu, rscc, gxclk, kgsl, cxMisc);
-            if (level >= 5u && gxOk) {
-                if (runStage4a5CpAndZap(smmu, smmuIdr1, kgsl, gmu, level >= 7u) && level >= 6u)
-                    nx819j_accelerator_start();
+            if (level >= 6u && gxOk) {
+                (void)runStage4bAdreno850Publish(smmu, kgsl, gmu, cxMisc);
+            } else if (level == 5u && gxOk) {
+                (void)runStage4a5CpAndZap(smmu, smmuIdr1, kgsl, gmu, false);
             }
         }
     }

@@ -605,14 +605,139 @@ public:
     compile_c(gpu_dir / "Nx819jGpuFwSlot.c", out_dir / "Nx819jGpuFwSlot.o", inc_flags)
     ring_src = drv_dir / "Adreno830"
     pm4_src = unixnu_checkout / "kits/AdrenoPM4"
-    compile_c(pm4_src / "AdrenoPM4.c", out_dir / "AdrenoPM4.o")
-    compile_cpp(ring_src / "NativeAdrenoRing.cpp", out_dir / "NativeAdrenoRing.o", ("-I", str(pm4_src)))
-    compile_cpp(gpu_dir / "Nx819jGpu.cpp", out_dir / "Nx819jGpu.o", (*inc_flags, "-I", str(ring_src)))
-    accel_obj = out_dir / "Nx819jAccelerator.o"
-    accel_late = out_dir / "Nx819jAccelerator.late.o"
-    compile_cpp(gpu_dir / "Nx819jAccelerator.cpp", accel_obj, inc_flags)
-    run([objcopy, "--remove-section=__DATA,__mod_init_func", "--globalize-symbol=__GLOBAL__sub_I_Nx819jAccelerator.cpp",
+    smmu_src = unixnu_checkout / "kits/ArmSmmu4K"
+    require(ring_src.is_dir(), f"Missing Adreno830 checkout at {ring_src}")
+    require(pm4_src.is_dir(), f"Missing AdrenoPM4 kit at {pm4_src}")
+    require(smmu_src.is_dir(), f"Missing ArmSmmu4K kit at {smmu_src}")
+
+    # Stage a clean A850-adjusted build copy of Adreno830 + OriginalAcceleratorABI.h
+    a850_stage = out_dir / "adreno830_a850"
+    a850_dir = a850_stage / "Adreno830"
+    a850_metal_dir = a850_stage / "AdrenoMetal"
+    if a850_stage.exists():
+        shutil.rmtree(a850_stage)
+    shutil.copytree(ring_src, a850_dir, ignore=shutil.ignore_patterns(".git", "tests", "docs"))
+    a850_metal_dir.mkdir(parents=True, exist_ok=True)
+    (a850_metal_dir / "OriginalAcceleratorABI.h").write_text(r"""// SPDX-License-Identifier: MIT
+#pragma once
+#include <IOKit/IOService.h>
+class IOAcceleratorES : public IOService {
+    OSDeclareAbstractStructors(IOAcceleratorES)
+};
+static_assert(sizeof(IOService) == 136 && sizeof(IOAcceleratorES) == 136, "IOAcceleratorES extent");
+""")
+
+    # Apply verified Adreno 850v2 (0x44051401 / SM8975 Hawi) hardware facts:
+    #  1) gen81100_sqe.fw = 136468 B (256 KiB slot), gen81100_aqe.fw = 54144 B (64 KiB slot), GMEM = 18 MiB (0x1200000)
+    gpu_ctx_h = a850_dir / "NativeAdrenoGpuContext.h"
+    gtxt = gpu_ctx_h.read_text()
+    require("GpuGmemBytes=0xC00000" in gtxt and "GpuSqeBytes=0x1C000" in gtxt, "Unexpected NativeAdrenoGpuContext.h layout")
+    gtxt = gtxt.replace("GpuGmemIova=0x4000000, GpuGmemBytes=0xC00000,", "GpuGmemIova=0x4000000, GpuGmemBytes=0x1200000,", 1)
+    gtxt = gtxt.replace("GpuSqeBytes=0x1C000, GpuAqeBytes=0x7000,", "GpuSqeBytes=0x40000, GpuAqeBytes=0x10000,", 1)
+    gpu_ctx_h.write_text(gtxt)
+
+    #  2) A850 18 MiB GMEM protect (Linux a8xx_catalog.c a850_nonctxt_regs: RB_GC_GMEM_PROTECT = 0x12000000)
+    hwinit_h = a850_dir / "A830HwInit.h"
+    htxt = hwinit_h.read_text()
+    require("0x0c000000u" in htxt, "Unexpected A830HwInit.h layout")
+    htxt = htxt.replace("{0x08e09u, 0x0c000000u, 0x02u},", "{0x08e09u, 0x12000000u, 0x02u},", 1)
+    htxt = htxt.replace("#define A830_HWINIT_GMEM_PROTECT_VALUE 0x0c000000u", "#define A830_HWINIT_GMEM_PROTECT_VALUE 0x12000000u", 1)
+    hwinit_h.write_text(htxt)
+
+    #  3) Linux a8xx_gpu.c UBWC 6.0 / 7.0 (qcom,hawi UBWC_7_0: mode=6, yuvnotcomptofc=1<<6), CP_MULTIDRAW_CNTL=1,
+    #     and A850 BV pipe spurious RTWROVF (bit 23) interrupt mask!
+    cp_cpp = a850_dir / "A830Cp.cpp"
+    ctxt = cp_cpp.read_text()
+    old_ubwc = """        uint32_t mode=0,amsbc=0,rgb565=0,fp16=0,rgba8888=0;
+        switch(config.ubwc_mode) {
+        case 5:amsbc=1;rgb565=1;mode=4;break;
+        case 4:amsbc=1;rgb565=1;fp16=1;rgba8888=1;mode=2;break;
+        case 3:amsbc=1;mode=1;break;
+        default:break;
+        }
+        const uint32_t hbb=config.highest_bank_bit-13,hbbLo=hbb&3,hbbHi=(hbb>>2)&1,mal=config.min_access_length==64?1:0;
+        const uint32_t gras=(hbb&0xf)<<5,ccu=hbbHi<<3|hbbLo<<1,
+            cmp=mode<<15|rgba8888<<4|fp16<<3|rgb565<<2|amsbc<<1|mal,"""
+    new_ubwc = """        uint32_t mode=0,amsbc=0,rgb565=0,fp16=0,rgba8888=0,yuvnotcomptofc=0;
+        switch(config.ubwc_mode) {
+        case 7:amsbc=1;rgb565=1;yuvnotcomptofc=1;mode=6;break;
+        case 6:amsbc=1;rgb565=1;yuvnotcomptofc=1;mode=5;break;
+        case 5:amsbc=1;rgb565=1;mode=4;break;
+        case 4:amsbc=1;rgb565=1;fp16=1;rgba8888=1;mode=2;break;
+        case 3:amsbc=1;mode=1;break;
+        default:break;
+        }
+        const uint32_t hbb=config.highest_bank_bit-13,hbbLo=hbb&3,hbbHi=(hbb>>2)&1,mal=config.min_access_length==64?1:0;
+        const uint32_t gras=(hbb&0xf)<<5,ccu=hbbHi<<3|hbbLo<<1,
+            cmp=mode<<15|yuvnotcomptofc<<6|rgba8888<<4|fp16<<3|rgb565<<2|amsbc<<1|mal,"""
+    require(old_ubwc in ctxt, "Unexpected UBWC block in A830Cp.cpp")
+    ctxt = ctxt.replace(old_ubwc, new_ubwc, 1)
+
+    old_nonctxt_end = "    A830_TRY(aperture(A830CpStepNonctxt,A8XX_PIPE_NONE));"
+    new_nonctxt_end = "    A830_TRY(aperture(A830CpStepNonctxt,A8XX_PIPE_NONE));\n    A830_TRY(write(A830CpStepNonctxt,0x0084au,1u)); /* A850 CP_MULTIDRAW_CNTL */"
+    require(old_nonctxt_end in ctxt, "Unexpected nonctxt end in A830Cp.cpp")
+    ctxt = ctxt.replace(old_nonctxt_end, new_nonctxt_end, 1)
+
+    old_pipe_mask = "        A830_TRY(pipeWrite(A830CpStepPipeMasks,pipe,A8XX_CP_INTERRUPT_STATUS_MASK_PIPE,A830_CP_INTERRUPT_STATUS_MASK_PIPE_VALUE));"
+    new_pipe_mask = "        const uint32_t pipeIntMask=(pipe==A8XX_PIPE_BV)?(A830_CP_INTERRUPT_STATUS_MASK_PIPE_VALUE & ~(1u<<23)):A830_CP_INTERRUPT_STATUS_MASK_PIPE_VALUE;\n        A830_TRY(pipeWrite(A830CpStepPipeMasks,pipe,A8XX_CP_INTERRUPT_STATUS_MASK_PIPE,pipeIntMask));"
+    require(old_pipe_mask in ctxt, "Unexpected pipe mask in A830Cp.cpp")
+    ctxt = ctxt.replace(old_pipe_mask, new_pipe_mask, 1)
+    cp_cpp.write_text(ctxt)
+
+    # Compile ArmSmmu4K & AdrenoPM4 kits + Adreno830 ABI v2 core
+    adreno_inc = (
+        "-I", str(a850_dir),
+        "-I", str(a850_dir / "platform/sm8750"),
+        "-I", str(pm4_src),
+        "-I", str(smmu_src),
+        "-I", str(a850_stage),
+    )
+    gpu_objs: list[Path] = []
+    compile_c(pm4_src / "AdrenoPM4.c", out_dir / "AdrenoPM4.o", ("-I", str(pm4_src)))
+    gpu_objs.append(out_dir / "AdrenoPM4.o")
+    for c_file in sorted(smmu_src.glob("ArmSmmu4K*.c")):
+        obj = out_dir / (c_file.stem + ".o")
+        compile_c(c_file, obj, ("-I", str(smmu_src)))
+        gpu_objs.append(obj)
+
+    adreno_cpp_files = (
+        "Adreno830Status.cpp",
+        "A830PowerState.cpp",
+        "A830Smmu.cpp",
+        "A830Cp.cpp",
+        "A830Fence.cpp",
+        "A830Irq.cpp",
+        "NativeAdrenoCpu.cpp",
+        "NativeAdrenoKernelTime.cpp",
+        "NativeAdrenoMemory.cpp",
+        "NativeAdrenoSmmuMemory.cpp",
+        "NativeAdrenoSmmuContext.cpp",
+        "NativeAdrenoVm.cpp",
+        "NativeAdrenoGpuContext.cpp",
+        "NativeAdrenoPwrup.cpp",
+        "NativeAdrenoRing.cpp",
+        "NativeAdrenoTimer.cpp",
+        "NativeAdrenoSubmit.cpp",
+        "NativeAdrenoUserClient.cpp",
+        "NativeAdrenoPublish.cpp",
+    )
+    for cpp_name in adreno_cpp_files:
+        src = a850_dir / cpp_name
+        require(src.is_file(), f"Missing Adreno830 source {src}")
+        obj = out_dir / (src.stem + ".o")
+        compile_cpp(src, obj, adreno_inc)
+        gpu_objs.append(obj)
+
+    accel_obj = out_dir / "NativeAdrenoAccelerator.o"
+    accel_late = out_dir / "NativeAdrenoAccelerator.late.o"
+    compile_cpp(a850_dir / "NativeAdrenoAccelerator.cpp", accel_obj, adreno_inc)
+    run([objcopy, "--remove-section=__DATA,__mod_init_func",
+         "--globalize-symbol=__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp",
          accel_obj, accel_late])
+    gpu_objs.append(accel_late)
+
+    compile_cpp(gpu_dir / "Nx819jGpu.cpp", out_dir / "Nx819jGpu.o", (*inc_flags, *adreno_inc))
+    gpu_objs.append(out_dir / "Nx819jGpu.o")
 
     probe_src = ROOT / "kits/sheng/LegacyDisplayProbe.cpp"
     compile_cpp(probe_src, out_dir / "LegacyDisplayProbe.o")
@@ -621,6 +746,7 @@ public:
     support = out_dir / "LegacyDisplaySupport27.cpp"
     support.write_text(r"""// SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <IOKit/IOMemoryDescriptor.h>
+#include <kern/task.h>
 #include <libkern/libkern.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
@@ -696,6 +822,25 @@ void sheng_dpu_probe(void) {}
 void native_touch_probe(void) {}
 void native_hid_input_probe(void) {}
 void native_iogpu_load_probe(void) {}
+
+// Strong Stage-4B Adreno830 optional hooks (prevents dangling weak definitions under -fixup_chains)
+extern void nx819j_ramoops_tail_puts(const char *s);
+extern IOReturn armcpu_spi_mask(uint32_t intid, bool masked);
+volatile uint32_t adreno830_profile_value = 1u; // A830ProfileAnnibale
+void native_gop_handoff_closed(task_t) {}
+int boot_log_export_put(uint32_t, uint32_t, uint32_t, const void *, uint32_t) { return -1; }
+void adreno830_dcvs_submit(void) {}
+void boot_progress_gpu_rows(const char (*)[68], unsigned) {}
+void boot_progress_display_status(const char *, uint32_t) {}
+int boot_progress_trace_enabled(void) { return 1; }
+void boot_progress_trace(const char *s) {
+    if (!s || !s[0]) return;
+    nx819j_ramoops_tail_puts("[gpu-trace] ");
+    nx819j_ramoops_tail_puts(s);
+    nx819j_ramoops_tail_puts("\n");
+}
+IOReturn armcpu_spi_disable(uint32_t intid) { return armcpu_spi_mask(intid, true); }
+IOReturn armcpu_spi_enable(uint32_t intid) { return armcpu_spi_mask(intid, false); }
 
 // RamBlock & NativeLegacyDisplay hooks:
 // Return true with zero submitted/retired fences so CPU GOP scanout never stalls waiting on an unlinked GPU!
@@ -950,10 +1095,7 @@ extern "C" void nx819j_stage3_peripherals_start(void) {
         out_dir / "Nx819jRpmh.o",
         out_dir / "Nx819jInput.o",
         out_dir / "Nx819jGpuFwSlot.o",
-        out_dir / "Nx819jGpu.o",
-        out_dir / "AdrenoPM4.o",
-        out_dir / "NativeAdrenoRing.o",
-        accel_late,
+        *gpu_objs,
         gop_late,
         out_dir / "KeyStoreProbe.o",
         keyevents_late,
