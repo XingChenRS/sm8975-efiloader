@@ -886,11 +886,12 @@ extern "C" void nx819j_stage3_peripherals_start(void) {
         return;
     }
     // Silence on-screen scrolling kernel text once iOS graphics takes over
-    // (ramoops@0xD7D00000 still captures 100% of _cnputc & kprintf unconditionally).
+    // (kPEDisableScreen stops video_console + 13 MiB WC framebuffer memmove stalls;
+    //  ramoops@0xD7D00000 still captures 100% of _cnputc & kprintf unconditionally).
     uint32_t keepTextConsole = 0;
     (void)PE_parse_boot_argn("nx-text-console", &keepTextConsole, sizeof(keepTextConsole));
     if (!keepTextConsole) {
-        (void)PE_initialize_console(nullptr, kPEGraphicsMode);
+        (void)PE_initialize_console(nullptr, kPEDisableScreen);
     }
     startBatteryService();
     nx819j_input_start();

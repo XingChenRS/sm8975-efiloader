@@ -548,11 +548,44 @@ struct HfiClient {
     const GpuWin *gmu = nullptr;
     uint32_t *base = nullptr;
     uint16_t seq = 0;
+    uint32_t dbgCount = 0;
+    uint32_t lastDbg[6] = {};
 
     uint32_t *qhdr(uint32_t q) const { return base + 6u + q * 12u; }
     uint32_t *qring(uint32_t q) const { return base + (0x1000u + q * 0x1000u) / 4u; }
 
     void syncCache() const { cleanDcacheRange(base, NX819J_GMU_HFI_BYTES); }
+
+    void drainDbgQueue() {
+        uint32_t *dh = qhdr(2u);
+        uint32_t *dr = qring(2u);
+        while (dh[10] != dh[11]) {
+            uint32_t drd = dh[10];
+            const uint32_t dwr = dh[11];
+            if (drd >= 1024u || dwr >= 1024u) {
+                if (dwr < 1024u) dh[10] = dwr;
+                syncCache();
+                break;
+            }
+            const uint32_t first = dr[drd];
+            const uint32_t sz = (first >> 8) & 0xffu;
+            const uint32_t avail = (dwr + 1024u - drd) % 1024u;
+            if (sz == 0u || sz > avail) {
+                dh[10] = dwr;
+                syncCache();
+                break;
+            }
+            ++dbgCount;
+            for (uint32_t i = 0; i < 6u; ++i) lastDbg[i] = 0u;
+            for (uint32_t i = 0; i < sz; ++i) {
+                if (i < 6u) lastDbg[i] = dr[drd];
+                drd = (drd + 1u) % 1024u;
+            }
+            drd = ((drd + 3u) & ~3u) % 1024u;
+            dh[10] = drd;
+            syncCache();
+        }
+    }
 
     bool sendAndWaitAck(uint8_t id, const uint32_t *payload, uint32_t payloadDwords,
                         uint32_t *outAckW2, uint32_t *outAckW3, uint32_t *outF2hErr, uint32_t *outInfo) {
@@ -622,27 +655,206 @@ struct HfiClient {
                 if (mtype == 1u && sz >= 2u && ((words[1] & ~(1u << 19)) == (hdr & ~(1u << 19)))) {
                     if (outAckW2) *outAckW2 = (sz > 2u) ? words[2] : 0u;
                     if (outAckW3) *outAckW3 = (sz > 3u) ? words[3] : 0u;
+                    drainDbgQueue();
                     return true;
                 }
                 if (mtype == 0u && mid == 100u) { // F2H_ERR
                     if (outF2hErr) *outF2hErr = (sz > 1u) ? words[1] : first;
+                    drainDbgQueue();
                     return false;
                 }
             }
-            // Also drain DBGQ (q=2) if any messages arrived so it never fills
-            uint32_t *dh = qhdr(2u);
-            if (dh[10] != dh[11] && dh[11] < 1024u) {
-                dh[10] = dh[11];
-                syncCache();
-            }
+            drainDbgQueue();
             if (gmu->r32(NX819J_GMU_FW_INIT_RESULT) & 0xe00u) return false;
             IODelay(200);
         }
+        syncCache();
+        drainDbgQueue();
         return false;
     }
 };
 
-void runStage4a4HfiAndGxOn(const GpuWin &gmu, const GpuWin &gxclk, const GpuWin &kgsl, const GpuWin &cxMisc) {
+// --- System Host DDR/CN0 Boost (RPMh DRV-2) & SM8975 Oryon CPU SCMI PERF Boost (pdp-scmi) ---
+bool voteHostDdrAndCn0(uint32_t kbps, int *outCn0Rc, int *outDdrRc) {
+    BcmInfo sh0, mc0, acv, cn0;
+    if (outCn0Rc) *outCn0Rc = -19;
+    if (outDdrRc) *outDdrRc = -19;
+    if (!loadBcmInfo("CN0", &cn0) || !loadBcmInfo("SH0", &sh0) ||
+        !loadBcmInfo("MC0", &mc0) || !loadBcmInfo("ACV", &acv)) {
+        return false;
+    }
+    const Nx819jRpmhCmd cn0Cmd = {cn0.addr, 0x60000001u};
+    Nx819jRpmhResult res = {};
+    const int cn0Rc = nx819j_rpmh_send_active(&cn0Cmd, 1u, 1u, &res);
+    if (outCn0Rc) *outCn0Rc = cn0Rc;
+
+    // Host DDR vote (Sm8750RpmhHostDdr): x = y = peak * 1000 / unit, ACV = BIT(0) (HLOS enable)
+    const uint32_t c0 = (sh0.vcd != mc0.vcd) ? 1u : 0u;
+    const uint32_t c1 = (mc0.vcd != acv.vcd) ? 1u : 0u;
+    const uint32_t c2 = 1u;
+    const uint32_t waitMask = (c0 << 0) | (c1 << 1) | (c2 << 2);
+
+    uint64_t shVote = (sh0.unit ? (((uint64_t)kbps * sh0.width / 16ULL) * 1000ULL / sh0.unit) : 1ULL);
+    if (shVote == 0ULL) shVote = 1ULL;
+    if (shVote > 0x3fffULL) shVote = 0x3fffULL;
+
+    uint64_t mcVote = (mc0.unit ? (((uint64_t)kbps * mc0.width / 4ULL) * 1000ULL / mc0.unit) : 1ULL);
+    if (mcVote == 0ULL) mcVote = 1ULL;
+    if (mcVote > 0x3fffULL) mcVote = 0x3fffULL;
+
+    const Nx819jRpmhCmd ddrCmds[3] = {
+        {sh0.addr, bcmTcsCmd(c0, 1u, (uint32_t)shVote, (uint32_t)shVote)},
+        {mc0.addr, bcmTcsCmd(c1, 1u, (uint32_t)mcVote, (uint32_t)mcVote)},
+        {acv.addr, bcmTcsCmd(c2, 1u, 0u, 1u)}, // ACV HLOS_ENABLE = BIT(0)
+    };
+    const int ddrRc = nx819j_rpmh_send_active(ddrCmds, 3u, waitMask, &res);
+    if (outDdrRc) *outDdrRc = ddrRc;
+    return cn0Rc == 0 && ddrRc == 0;
+}
+
+void boostOryonCpuScmi() {
+    // Verified directly from SM8975 vendor_boot_a.img DTB[0]:
+    //   /soc/qcom,pdp-scmi (protocol@13 PERF, referenced by all 8 Oryon /cpus/cpu@* clocks):
+    //   mboxes = <&pdp0 (0x19990000) chan 0> -> doorbell = 0x19990000 + 0x100 + 8*0 + 4 = 0x19990104
+    //   shmem  = pdp-sram@81f08000/scmi-shmem@80 -> PA 0x81f08080, size 0x80 (128 B)
+    uint32_t targetPct = 85u;
+    (void)PE_parse_boot_argn("nx-cpufreq", &targetPct, sizeof(targetPct));
+    if (targetPct == 0u) return;
+    if (targetPct > 100u) targetPct = 100u;
+
+    GpuWin pdpTx, pdpSram;
+    if (!pdpTx.open(0x19990000ULL, 0x1000ULL) || !pdpSram.open(0x81f08000ULL, 0x1000ULL)) {
+        gpuLog("[nx-perf] pdp-scmi map failed\n");
+        return;
+    }
+    constexpr uint64_t kShmemOff = 0x80ULL;
+    constexpr uint64_t kDoorbell = 0x104ULL;
+    uint32_t seq = 0;
+
+    auto scmiXfer = [&](uint32_t proto, uint32_t msg, const uint32_t *tx, uint32_t txW,
+                        uint32_t *rx, uint32_t rxMaxW, uint32_t *outBytes) -> int32_t {
+        if (outBytes) *outBytes = 0;
+        const uint64_t tWait = nowUs();
+        while ((pdpSram.r32(kShmemOff + 0x04ULL) & 1u) == 0u) {
+            if ((nowUs() - tWait) > 30000ull) return -110;
+            IODelay(20);
+        }
+        seq = (seq + 1u) ? (seq + 1u) : 1u;
+        const uint32_t tok = seq & 0x3ffu;
+        const uint32_t hdr = (msg & 0xffu) | ((proto & 0xffu) << 10) | (tok << 18);
+        pdpSram.w32(kShmemOff + 0x04ULL, 0u);             // channel_status = busy
+        pdpSram.w32(kShmemOff + 0x10ULL, 0u);             // flags = polled
+        pdpSram.w32(kShmemOff + 0x14ULL, 4u + 4u * txW);  // length
+        pdpSram.w32(kShmemOff + 0x18ULL, hdr);
+        for (uint32_t i = 0; i < txW; ++i) {
+            pdpSram.w32(kShmemOff + 0x1cULL + 4u * i, tx[i]);
+        }
+        pdpTx.w32(kDoorbell, seq);
+
+        const uint64_t t0 = nowUs();
+        uint32_t st = 0;
+        for (;;) {
+            st = pdpSram.r32(kShmemOff + 0x04ULL);
+            if ((st & 3u) && (((pdpSram.r32(kShmemOff + 0x18ULL) >> 18) & 0x3ffu) == tok)) break;
+            if ((nowUs() - t0) > 30000ull) return -111;
+            IODelay(20);
+        }
+        if (st & 2u) return -5;
+        const uint32_t len = pdpSram.r32(kShmemOff + 0x14ULL);
+        if (len < 8u || len > 0x68u) return -22;
+        const int32_t code = (int32_t)pdpSram.r32(kShmemOff + 0x1cULL);
+        if (code != 0) return code;
+        const uint32_t bytes = len - 8u;
+        if (outBytes) *outBytes = bytes;
+        const uint32_t words = ((bytes + 3u) / 4u < rxMaxW) ? ((bytes + 3u) / 4u) : rxMaxW;
+        for (uint32_t i = 0; i < words; ++i) {
+            rx[i] = pdpSram.r32(kShmemOff + 0x20ULL + 4u * i);
+        }
+        return 0;
+    };
+
+    uint32_t rx[24] = {}, rbytes = 0;
+    uint32_t perfVer = 0, numDom = 0;
+    const int32_t vrc = scmiXfer(0x13u, 0x0u, nullptr, 0u, rx, 2u, &rbytes);
+    if (vrc == 0) perfVer = rx[0];
+    const int32_t arc = (vrc == 0) ? scmiXfer(0x13u, 0x1u, nullptr, 0u, rx, 4u, &rbytes) : vrc;
+    if (arc == 0) numDom = rx[0] & 0xffffu;
+
+    char buf[256];
+    if (arc != 0 || numDom == 0u) {
+        snprintf(buf, sizeof(buf), "[nx-perf] pdp-scmi probe failed: vrc=%d arc=%d ver=%08x dom=%u\n",
+                 vrc, arc, perfVer, numDom);
+        gpuLog(buf);
+        return;
+    }
+
+    const bool v4 = ((perfVer >> 16) >= 4u);
+    const uint32_t entryW = v4 ? 5u : 3u;
+    size_t pos = (size_t)snprintf(buf, sizeof(buf), "[nx-perf] pdp-scmi ver=%08x dom=%u pct=%u%%:",
+                                  perfVer, numDom, targetPct);
+
+    for (uint32_t d = 0; d < numDom && d < 6u; ++d) {
+        uint32_t dRx[8] = {}, dBytes = 0;
+        if (scmiXfer(0x13u, 0x3u, &d, 1u, dRx, 8u, &dBytes) != 0 || dBytes < 16u) continue;
+        const uint32_t flags = dRx[0];
+        const uint32_t sustKhz = dRx[2];
+        const uint32_t sustPerf = dRx[3];
+        const bool indexing = v4 && ((flags & (1u << 25)) != 0u);
+
+        uint32_t curLvl = 0;
+        (void)scmiXfer(0x13u, 0x8u, &d, 1u, &curLvl, 1u, &dBytes);
+
+        // Enumerate performance levels (capped at 40)
+        uint32_t lvlVal[40] = {};
+        uint32_t lvlKhz[40] = {};
+        uint32_t cnt = 0;
+        for (uint32_t round = 0; round < 16u && cnt < 40u; ++round) {
+            const uint32_t req[2] = {d, cnt};
+            uint32_t lRx[24] = {}, lBytes = 0;
+            if (scmiXfer(0x13u, 0x4u, req, 2u, lRx, 24u, &lBytes) != 0 || lBytes < 4u) break;
+            const uint32_t ret = lRx[0] & 0xfffu;
+            const uint32_t rem = (lRx[0] >> 16) & 0xffffu;
+            if (ret == 0u) break;
+            for (uint32_t i = 0; i < ret && cnt < 40u; ++i) {
+                const uint32_t baseW = 1u + i * entryW;
+                if (baseW + entryW > 24u) break;
+                const uint32_t perf = lRx[baseW + 0u];
+                const uint32_t indKhz = v4 ? lRx[baseW + 3u] : 0u;
+                const uint32_t idx = v4 ? lRx[baseW + 4u] : cnt;
+                lvlVal[cnt] = indexing ? idx : perf;
+                if (indKhz) {
+                    lvlKhz[cnt] = indKhz;
+                } else if (sustKhz && sustPerf) {
+                    lvlKhz[cnt] = (uint32_t)(((uint64_t)perf * sustKhz) / sustPerf);
+                } else {
+                    lvlKhz[cnt] = perf;
+                }
+                ++cnt;
+            }
+            if (rem == 0u) break;
+        }
+
+        uint32_t setTarget = curLvl;
+        uint32_t setKhz = 0, maxKhz = (cnt ? lvlKhz[cnt - 1u] : 0u);
+        int32_t setRc = -1;
+        if (cnt > 0u && (flags & (1u << 30))) {
+            uint32_t pick = (cnt - 1u) * targetPct / 100u;
+            if (pick >= cnt) pick = cnt - 1u;
+            setTarget = lvlVal[pick];
+            setKhz = lvlKhz[pick];
+            const uint32_t setReq[2] = {d, setTarget};
+            setRc = scmiXfer(0x13u, 0x7u, setReq, 2u, rx, 1u, &dBytes);
+        }
+        int n = snprintf(buf + pos, sizeof(buf) - pos, " d%u(%u:%u->%u/%uMHz,rc=%d)",
+                         d, cnt, curLvl, setKhz / 1000u, maxKhz / 1000u, setRc);
+        if (n > 0 && pos + (size_t)n < sizeof(buf) - 2u) pos += (size_t)n;
+    }
+    snprintf(buf + pos, sizeof(buf) - pos, "\n");
+    gpuLog(buf);
+}
+
+void runStage4a4HfiAndGxOn(const GpuWin &gmu, const GpuWin &rscc, const GpuWin &gxclk,
+                           const GpuWin &kgsl, const GpuWin &cxMisc) {
     char buf[256];
     ArcLevels gfx, gmxc, cx, mx;
     BcmInfo sh0, mc0, acv, cn0;
@@ -770,7 +982,8 @@ void runStage4a4HfiAndGxOn(const GpuWin &gmu, const GpuWin &gxclk, const GpuWin 
         m8e = w2;
     }
     if (m8 && m8e == 0u) {
-        const uint32_t vote[3] = {1u, 2u, 1u}; // ack_type=1, level=2 (157 MHz), bw=1 (no-AB)
+        // KGSL/Gen8 design format: bw = 0xFFFF0000 (NO_AB) | bus_level
+        const uint32_t vote[3] = {1u, 2u, 0xffff0001u}; // ack_type=1, level=2 (157 MHz), bw=NO_AB|1
         m9 = hfi.sendAndWaitAck(30u, vote, 3u, &w2, &w3, &f2hErr, &info);
         m9e = w2;
     }
@@ -823,9 +1036,18 @@ void runStage4a4HfiAndGxOn(const GpuWin &gmu, const GpuWin &gxclk, const GpuWin 
 
     snprintf(buf, sizeof(buf),
              "[nx-gpu] Stage-4A-4 HFI: m1=%d(%x) m2=%d(%x) m5=%d(%x/%x) m6=%d(%x) m8=%d(%x) m9=%d(%x) "
-             "f2h=%x info=%08x\n",
-             m1, m1e, m2, m2e, m5, m5v, m5e, m6, m6e, m8, m8e, m9, m9e, f2hErr, info);
+             "f2h=%x info=%08x ao=%08x rsc=%08x/%08x\n",
+             m1, m1e, m2, m2e, m5, m5v, m5e, m6, m6e, m8, m8e, m9, m9e, f2hErr, info,
+             gmu.r32(NX819J_GMU_AO_HOST_INTR_STS), rscc.r32(NX819J_RSCC_STATUS0_DRV0),
+             rscc.r32(NX819J_RSCC_SEQ_BUSY_DRV0));
     gpuLog(buf);
+    if (hfi.dbgCount > 0u) {
+        snprintf(buf, sizeof(buf),
+                 "[nx-gpu] Stage-4A-4 DBGQ(n=%u): %08x %08x %08x %08x %08x %08x\n",
+                 hfi.dbgCount, hfi.lastDbg[0], hfi.lastDbg[1], hfi.lastDbg[2],
+                 hfi.lastDbg[3], hfi.lastDbg[4], hfi.lastDbg[5]);
+        gpuLog(buf);
+    }
     snprintf(buf, sizeof(buf),
              "[nx-gpu] Stage-4A-4 GX: oob=%d(%uus) gx_on=%d(%uus) gfx_pwr=%08x rpmh=%08x cx_gx=%08x "
              "gx_gdsc=%08x rbbm=%08x/%08x\n",
@@ -1068,6 +1290,19 @@ void gpuBringupThread(void *arg, wait_result_t) {
              NX819J_GPU_CHIP_ID, NX819J_GPU_UBWC_MODE, level);
     gpuLog(buf);
 
+    // 0. System Performance Tuning (runs on every boot unless nx-perf=0):
+    //    - Host DDR + CN0 bandwidth boost via RPMh DRV-2 (16.5 GB/s + ACV BIT0 + CN0)
+    //    - SM8975 Oryon CPU frequency boost via pdp-scmi protocol 0x13 (all 3 clusters)
+    uint32_t perfEn = 1u;
+    (void)PE_parse_boot_argn("nx-perf", &perfEn, sizeof(perfEn));
+    if (perfEn) {
+        int cn0Rc = -19, ddrRc = -19;
+        (void)voteHostDdrAndCn0(16500000u, &cn0Rc, &ddrRc);
+        snprintf(buf, sizeof(buf), "[nx-perf] host-ddr(16.5GB/s): cn0=%d ddr=%d\n", cn0Rc, ddrRc);
+        gpuLog(buf);
+        boostOryonCpuScmi();
+    }
+
     // 1. Read QFPROM 9-bit gpu_speed_bin + CMD-DB GPU ARC/BCM tables
     GpuWin qfprom;
     uint32_t speedBin = 0xffffffffu;
@@ -1233,26 +1468,19 @@ void gpuBringupThread(void *arg, wait_result_t) {
              NX819J_GPU_IRQ_GMU, rcGmu, rbGmu, (unsigned long long)rtGmu);
     gpuLog(buf);
 
-    // 7. Stage-4A-3/4 (nx-gpu>=3): Optional SCM GPU_INIT_REGS + host CN0 vote (level>=4),
+    // 7. Stage-4A-3/4 (nx-gpu>=3): Optional SCM GPU_INIT_REGS (level>=4; Host CN0/DDR already voted in step 0),
     //    then SMMU CB2 + gen81100_gmu.bin load + CM3 cold start + HFI init, then Stage-4A-4 HFI M1..M9 + OOB_GPU + GX ON!
     if (level >= 3u && smmuReady && gmuMapped) {
         if (level >= 4u) {
             uint32_t scmCalls = 0;
             const int64_t scmRc = scmGpuInitRegs(0x9u, &scmCalls);
-            BcmInfo cn0Info;
-            int cn0Rc = -19;
-            if (loadBcmInfo("CN0", &cn0Info)) {
-                const Nx819jRpmhCmd cn0Cmd = {cn0Info.addr, 0x60000001u};
-                Nx819jRpmhResult cn0Res = {};
-                cn0Rc = nx819j_rpmh_send_active(&cn0Cmd, 1u, 1u, &cn0Res);
-            }
-            snprintf(buf, sizeof(buf), "[nx-gpu] Stage-4A-4 pre: scm_init_regs=%lld(calls=%u) host_cn0=%d\n",
-                     (long long)scmRc, scmCalls, cn0Rc);
+            snprintf(buf, sizeof(buf), "[nx-gpu] Stage-4A-4 pre: scm_init_regs=%lld(calls=%u)\n",
+                     (long long)scmRc, scmCalls);
             gpuLog(buf);
         }
         const bool gmuOk = runStage4a3GmuColdStart(smmu, smmuIdr1, gmu, rscc, kgsl);
         if (level >= 4u && gmuOk) {
-            runStage4a4HfiAndGxOn(gmu, gxclk, kgsl, cxMisc);
+            runStage4a4HfiAndGxOn(gmu, rscc, gxclk, kgsl, cxMisc);
         }
     }
 
