@@ -1,0 +1,15 @@
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -99,6 +99,11 @@
+ #else
+ extern void __attribute__((noreturn)) arm64_prepare_for_sleep(boolean_t deep_sleep);
+ #endif
++
++/* NX819J (SM8975): satisfy arm64e non-weak symbol reference from ArmCpu.cpp */
++void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;
++__attribute__((unused))
++static void *nx819j_sleep_hook_ref = (void *)&arm64_platform_sleep_hook;
+ extern void arm64_force_wfi_clock_gate(void);
+ #if defined(APPLETYPHOON)
+ // <rdar://problem/15827409>

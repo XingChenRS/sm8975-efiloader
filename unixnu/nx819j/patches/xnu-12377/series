@@ -1,0 +1,46 @@
+# SM8975 (NX819J) XNU 12377 (iOS/iPadOS 27 arm64e) board-specific patch stack
+# See docs/BRINGUP_STATUS.md for full root-cause notes and bring-up history.
+
+# 1. Zero 2MB ramoops in _start, keep full 2GB boot_args->memSize & arm64e PAC SCTLR_EL1_DEFAULT,
+#    map 0xD7D00000 (0xfffffff0c0100000) + GOP (0xfffffff10007a000) as Normal Non-Cacheable (0x605),
+#    clean pagetable cachelines (dc civac), and dump ESR/ELR/FAR on early EL1 exceptions (TPIDR_EL1==0).
+nx819j-early-ramoops-map.patch
+
+# 2. Lockless ASCII ramoops logger across arm_init -> ml_io_map_wcomb, kprintf/console/early-panic hooks,
+#    live 2x-scaled GOP text console (kPETextMode + VM_WIMG_WCOMB), and _unixnu_kernel_stack_shift=15 for AMFI.
+nx819j-ramoops-console.patch
+
+# 3. Darwin 26/27 (24A446) userspace launch compatibility: 0x100-byte _posix_spawnattr layout translation,
+#    security.mac.lockdown_mode_state_public sysctl, sandboxed hw.pagesize read, and critical daemon exit logs.
+nx819j-darwin27-userspace-abi.patch
+
+# 4. Provide non-weak arm64_platform_sleep_hook symbol referenced by ArmCpu.cpp on arm64e builds.
+nx819j-platform-sleep.patch
+
+# 5. Invoke native_source_storage_start() right after vfsinit() in bsd_init() so ShengUfs/SourceStorage/RamBlock attach.
+source-storage-runtime.patch
+
+# 6. iOS 27 (24A446) arm64e 4K-kernel bring-up: 47-bit T0SZ_USER 4-level user pmaps, 16-bit ASIDs,
+#    4K->16K vm_dyld_pager fixup assembly, IOUserClient2022 probe guard, bindfs_vget, owner-dataprotect,
+#    SIGPdisabled recovery, and launchd user-exception register/frame trace dump.
+nx819j-ios27-stage2-bringup.patch
+
+# 7. Release dyld pager source page before peeking remaining 4K sub-pages of a 16K fixup block (prevents APFS UPL deadlock).
+vmwait-dyld-pager-source-release.patch
+
+# 8. Plan C precision auto-reboot (panic_spin_forever -> PSCI warm reset via nx-panic-reboot=<sec>) and
+#    zero-false-positive activity-aware milestone watchdog (nx-wdog=<stall_sec>, nx-wdog-max=<cap>, nx-wdog-goal=<1|2|3>).
+nx819j-autoloop-watchdog.patch
+
+# 9. Align 4 KiB guarded kernel stacks (kernel_stack_size + 3 guard pages -> 32 KiB) and export unixnu_kernel_stack_shift
+#    from osfmk/kern/stack.c (fixes AMFI OSEntitlements.cpp:863 OSDictionary copy error 14).
+nx819j-kernel-stack-alignment.patch
+
+# 10. Avoid 19.2 MHz arch timer truncation in absolutetime_to_microtime (prevents microtime drift / APFS negative tx_flush).
+nx819j-oryon-19m2-rtclock.patch
+
+# 11. Force SM8975 splash/GOP framebuffer (0xf8c60000..0xfb760000) to Normal Write-Combine (~70-100x faster frame copies).
+nx819j-scanout-writecombine.patch
+
+# 12. Raise 4K bootstrap table pool to 48 pages and lower ZONE_MAP_VA_SIZE to 16 GiB for 6-12 GiB RAM.
+nx819j-bootstrap-tables-16g.patch

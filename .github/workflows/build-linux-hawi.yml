@@ -33,14 +33,24 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential bc bison flex libssl-dev libelf-dev dwarves \
-            device-tree-compiler cpio gzip curl ca-certificates \
+            build-essential ccache bc bison flex libssl-dev libelf-dev dwarves \
+            device-tree-compiler cpio gzip busybox-static curl ca-certificates \
             grub-efi-arm64-bin grub-common xz-utils
+
+      - name: Cache ccache for fast incremental kernel builds
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: linux-hawi-ccache-${{ inputs.kernel_ref }}-${{ inputs.page_size }}-${{ hashFiles('repo/linux/dts/hawi-redmagic-nx819j.dts') }}
+          restore-keys: |
+            linux-hawi-ccache-${{ inputs.kernel_ref }}-${{ inputs.page_size }}-
+            linux-hawi-ccache-${{ inputs.kernel_ref }}-
+            linux-hawi-ccache-
 
       - name: Shallow clone mainline Linux (${{ inputs.kernel_ref }})
         run: |
           git clone --depth=1 --branch "${{ inputs.kernel_ref }}" \
-            https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git linux-src
+            https://github.com/torvalds/linux.git linux-src
 
       - name: Stage hawi-redmagic-nx819j.dts into kernel tree
         run: |
@@ -66,10 +76,23 @@ jobs:
           ./scripts/config \
             --enable CONFIG_EFI \
             --enable CONFIG_EFI_STUB \
-            --enable CONFIG_FB \
-            --enable CONFIG_FB_SIMPLE \
+            --enable CONFIG_EFI_EARLYCON \
+            --enable CONFIG_SYSFB \
+            --enable CONFIG_SYSFB_SIMPLEFB \
+            --enable CONFIG_DRM \
+            --enable CONFIG_DRM_CLIENT_SETUP \
+            --enable CONFIG_DRM_FBDEV_EMULATION \
             --enable CONFIG_DRM_SIMPLEDRM \
+            --enable CONFIG_FB \
+            --enable CONFIG_FB_CORE \
+            --enable CONFIG_FB_SIMPLE \
+            --enable CONFIG_FB_EFI \
+            --enable CONFIG_VT \
+            --enable CONFIG_VT_CONSOLE \
             --enable CONFIG_FRAMEBUFFER_CONSOLE \
+            --enable CONFIG_FONTS \
+            --enable CONFIG_FONT_8x16 \
+            --enable CONFIG_FONT_TER16x32 \
             --enable CONFIG_PSTORE \
             --enable CONFIG_PSTORE_CONSOLE \
             --enable CONFIG_PSTORE_RAM \
@@ -100,29 +123,46 @@ jobs:
             ./scripts/config --enable CONFIG_ARM64_4K_PAGES --disable CONFIG_ARM64_16K_PAGES
           fi
           make olddefconfig
+          echo "=== VERIFY DISPLAY/FB BUILT-IN CONFIGS ==="
+          grep -E "^CONFIG_(DRM|DRM_SIMPLEDRM|DRM_FBDEV_EMULATION|FB|FB_SIMPLE|FB_EFI|SYSFB_SIMPLEFB|FRAMEBUFFER_CONSOLE|EFI_EARLYCON|FONT_TER16x32)=" .config || true
 
       - name: Build Image & hawi-redmagic-nx819j.dtb
         working-directory: linux-src
         run: |
-          make -j"$(nproc)" Image qcom/hawi-redmagic-nx819j.dtb
+          ccache -M 4G
+          ccache -z
+          make -j"$(nproc)" CC="ccache gcc" Image qcom/hawi-redmagic-nx819j.dtb
+          ccache -s
 
-      - name: Build minimal ARM64 Alpine debug initramfs
+      - name: Build minimal native ARM64 BusyBox debug initramfs
         run: |
-          mkdir -p initramfs
-          curl -fsSL https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/alpine-minirootfs-3.21.3-aarch64.tar.gz \
-            | tar -xz -C initramfs
+          mkdir -p initramfs/{bin,sbin,etc,proc,sys,dev,usr/bin,usr/sbin,mnt,root}
+          cp /bin/busybox initramfs/bin/busybox
+          chmod 755 initramfs/bin/busybox
+          for cmd in sh ash ls cat dmesg mount umount mkdir mknod echo grep sed awk \
+                     uname ip ifconfig ps top free sleep reboot poweroff clear \
+                     lsblk blkid fdisk mdev vi less head tail; do
+            ln -sf busybox "initramfs/bin/$cmd"
+          done
           cat > initramfs/init << 'EOF'
           #!/bin/sh
+          /bin/busybox --install -s /bin
           mount -t proc proc /proc
           mount -t sysfs sysfs /sys
           mount -t devtmpfs devtmpfs /dev
-          echo "=== SM8975 (NX819J) Mainline Linux Stage-1 Initramfs ===" > /dev/kmsg
-          uname -a > /dev/kmsg
-          lsblk 2>/dev/null > /dev/kmsg || cat /proc/partitions > /dev/kmsg
+          echo ""
+          echo "============================================================"
+          echo " SM8975 (RedMagic NX819J / Hawi) Mainline Linux Bring-up!"
+          echo "============================================================"
+          uname -a
+          cat /proc/cmdline
+          cat /proc/partitions
+          echo "=== SM8975 (NX819J) Mainline Linux Stage-1 Initramfs OK ===" > /dev/kmsg
           exec /bin/sh
           EOF
           chmod +x initramfs/init
           (cd initramfs && find . -print0 | cpio --null -ov --format=newc | gzip -9) > initramfs.cpio.gz
+          ls -lh initramfs.cpio.gz
 
       - name: Assemble efi_esp overlay with GRUB ARM64
         run: |
@@ -133,17 +173,25 @@ jobs:
           cp initramfs.cpio.gz esp_overlay/EFI/LINUX/initramfs.cpio.gz
 
           cat > esp_overlay/EFI/BOOT/grub.cfg << 'EOF'
-          set timeout=5
+          set timeout=3
           set default=0
+          set gfxpayload=keep
+
+          # grub-mkstandalone defaults $root to (memdisk); locate the real FAT32 efi_esp!
+          search --no-floppy --file --set=root /EFI/LINUX/Image
 
           menuentry "Mainline Linux (SM8975 NX819J - Initramfs Bring-up)" {
-              linux /EFI/LINUX/Image clk_ignore_unused pd_ignore_unused efi=novamap console=tty0 console=ttyMSM0,115200n8 earlycon loglevel=7
+              echo "Loading SM8975 Hawi mainline Linux Image..."
+              linux /EFI/LINUX/Image clk_ignore_unused pd_ignore_unused regulator_ignore_unused efi=novamap earlycon=efifb console=tty0 fbcon=font:TER16x32 loglevel=7
+              echo "Loading BusyBox ARM64 initramfs..."
               initrd /EFI/LINUX/initramfs.cpio.gz
+              echo "Loading hawi-redmagic-nx819j.dtb..."
               devicetree /DTBS/hawi-redmagic-nx819j.dtb
+              echo "Booting kernel..."
           }
 
           menuentry "Mainline Linux (SM8975 NX819J - alt_os EXT4 Root)" {
-              linux /EFI/LINUX/Image root=PARTLABEL=alt_os rw rootwait clk_ignore_unused pd_ignore_unused efi=novamap console=tty0 console=ttyMSM0,115200n8 loglevel=7
+              linux /EFI/LINUX/Image root=PARTLABEL=alt_os rw rootwait clk_ignore_unused pd_ignore_unused regulator_ignore_unused efi=novamap earlycon=efifb console=tty0 fbcon=font:TER16x32 loglevel=7
               devicetree /DTBS/hawi-redmagic-nx819j.dtb
           }
           EOF
@@ -152,6 +200,7 @@ jobs:
             --format=arm64-efi \
             --output=esp_overlay/EFI/BOOT/grubaa64.efi \
             --locales="" --fonts="" \
+            --modules="part_gpt part_msdos fat ext2 search search_fs_file search_label linux fdt normal boot echo sleep test configfile gzio" \
             "boot/grub/grub.cfg=esp_overlay/EFI/BOOT/grub.cfg"
 
           tar -czf sm8975-linux-esp-overlay.tar.gz -C esp_overlay .

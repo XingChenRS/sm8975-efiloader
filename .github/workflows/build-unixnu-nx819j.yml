@@ -6,8 +6,9 @@ on:
       os_profile:
         description: "UniXNU OS profile"
         type: choice
-        default: "ipados-27.0.1-24A446"
+        default: "ios-27.0.1-24A446"
         options:
+          - "ios-27.0.1-24A446"
           - "ipados-27.0.1-24A446"
           - "ipados-17.7.11-21H461"
       unixnu_ref:
@@ -15,21 +16,88 @@ on:
         type: string
         default: "main"
       build_package:
-        description: "Build UniXNU.efi + DarwinBoot UEFI package on Linux"
+        description: "Build UniXNU.efi + UniXNUDxe.efi + DarwinBoot.efi on Linux"
         type: boolean
         default: true
       build_kernel:
-        description: "Also run XNU kernel build on macOS runner (requires valid IPSW URL or default)"
+        description: "Build XNU kernel.macho on macOS-26 Xcode runner"
+        type: boolean
+        default: true
+      build_metal:
+        description: "Build the NX819J iOS 27 Adreno Metal addon"
         type: boolean
         default: false
       ipsw_url:
-        description: "Optional Apple IPSW URL override (never committed to repo)"
+        description: "Optional Apple IPSW URL override (empty = profile default Apple CDN)"
         type: string
         default: ""
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
+  nx819j-metal:
+    if: ${{ inputs.build_metal && inputs.os_profile == 'ios-27.0.1-24A446' }}
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device-repo
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: f383c9fad229bee0e9b2161fd05c6eaf78bc858e
+          path: UniXNU
+      - name: Prepare pinned Metal and Mesa sources
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          git submodule update --init --depth 1 drivers/Adreno740 drivers/AdrenoMetal drivers/GopFramebuffer kits/AdrenoPM4
+          git apply ../device-repo/unixnu/nx819j/gpu/metal-pac-outlined.patch
+          mkdir -p .cache/gpu-reference build
+          git init -q .cache/mesa-work
+          git -C .cache/mesa-work fetch --depth 1 https://github.com/chaotic-cx/mesa-mirror 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+          git -C .cache/mesa-work checkout -q FETCH_HEAD
+          git init -q .cache/gpu-reference/metal2vulkan
+          git -C .cache/gpu-reference/metal2vulkan fetch --depth 1 https://github.com/UniXNU/metal2vulkan 87a869f7fc4b73265d4812c40d8cccb6a83c7b17
+          git -C .cache/gpu-reference/metal2vulkan checkout -q FETCH_HEAD
+          cp ../device-repo/unixnu/nx819j/gpu/mesa-a850.patch patches/mesa/
+          python3 - <<'PY'
+          import json, pathlib, subprocess
+          pins = pathlib.Path('scripts/data/adreno-compiler-inputs.json')
+          plan = json.loads(pins.read_text())
+          plan['patches'].append('patches/mesa/mesa-a850.patch')
+          for patch in plan['patches']:
+              subprocess.run(['git', '-C', '.cache/mesa-work', 'apply', pathlib.Path(patch).resolve()], check=True)
+          pins.write_text(json.dumps(plan, indent=2) + '\n')
+          PY
+      - name: Build Turnip and package the Metal plugin
+        working-directory: UniXNU
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        run: |
+          set -euo pipefail
+          brew install bison glslang shaderc spirv-tools llvm ninja
+          export PATH="$(brew --prefix bison)/bin:$(brew --prefix llvm)/bin:$PATH"
+          python3 -m venv .cache/mesa-venv
+          source .cache/mesa-venv/bin/activate
+          pip install meson mako pyyaml packaging
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          python3 scripts/build-turnip-darwin.py --target ios27
+          python3 scripts/build-adreno-metal-plugin.py --target ios27 --no-replay
+          ADRENO_PLUGIN_DIR="$PWD/build/adreno-metal-plugin27" python3 scripts/make-gpu-addon.py --no-daemon --publish build/gpuaddon.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nx819j-r25-metal-ios27
+          path: |
+            UniXNU/build/gpuaddon.bin
+            UniXNU/build/adreno-metal-plugin27/trust.json
+            UniXNU/build/adreno-metal-plugin27/NativeAdrenoMetal.bundle/gpu-build.json
+          if-no-files-found: error
+
   unixnu-uefi-package:
-    name: Resolve Format-2 & Build UniXNU.efi (Linux)
+    name: Resolve Format-2 & Build UniXNU + DarwinBoot (Linux)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout sm8975-efiloader
@@ -45,9 +113,9 @@ jobs:
             device-tree-compiler clang lld llvm nasm uuid-dev \
             gcc-aarch64-linux-gnu git curl ca-certificates
 
-      - name: Compile NX819J UniXNU DeviceTree (sanity check)
+      - name: Compile NX819J UniXNU DeviceTree
         run: |
-          mkdir -p out-artifacts/EFI/UNIXNU
+          mkdir -p out-artifacts/EFI/UNIXNU/drivers
           dtc -I dts -O dtb -o out-artifacts/EFI/UNIXNU/nx819j.dtb \
             device-repo/unixnu/nx819j/dts/nx819j.dts
           ls -lh out-artifacts/EFI/UNIXNU/nx819j.dtb
@@ -60,24 +128,76 @@ jobs:
           submodules: recursive
           path: UniXNU
 
+      - name: Install device-bundled OS profiles (iOS 27 iPhone 16 Pro Max)
+        run: |
+          if [ -d device-repo/unixnu/nx819j/profiles/os ]; then
+            cp -rv device-repo/unixnu/nx819j/profiles/os/* UniXNU/profiles/os/
+          fi
+
+      - name: Restore UniXNU Linux cache
+        id: linux-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            UniXNU/out/feeds
+            UniXNU/out/nx819j
+            UniXNU/package/Mu_Basecore/BaseTools/Source/C/bin
+          key: unixnu-linux-${{ inputs.os_profile }}-${{ hashFiles('device-repo/unixnu/nx819j/board.toml', 'device-repo/unixnu/nx819j/dts/**') }}
+          restore-keys: |
+            unixnu-linux-${{ inputs.os_profile }}-
+            unixnu-linux-
+
       - name: Resolve UniXNU Format-2 config & fetch components
         working-directory: UniXNU
         run: |
-          DEFCONFIG="nx819j_ipados27_defconfig"
-          if [ "${{ inputs.os_profile }}" = "ipados-17.7.11-21H461" ]; then
-            DEFCONFIG="nx819j_ipados17_defconfig"
+          set -euo pipefail
+          if [ ! -d ../device-repo/unixnu/nx819j/drivers/ShengUfs ]; then
+            git clone --depth 1 https://github.com/UniXNU/ShengUfs.git ../device-repo/unixnu/nx819j/drivers/ShengUfs
           fi
-          ./unixnu defconfig "$DEFCONFIG" -D ../device-repo/unixnu/nx819j
+          case "${{ inputs.os_profile }}" in
+            ios-27.0.1-24A446)    DEFCONFIG="nx819j_ios27_defconfig" ;;
+            ipados-27.0.1-24A446) DEFCONFIG="nx819j_ipados27_defconfig" ;;
+            *)                    DEFCONFIG="nx819j_ipados17_defconfig" ;;
+          esac
+          ./unixnu defconfig "$DEFCONFIG" --os "${{ inputs.os_profile }}" -D ../device-repo/unixnu/nx819j
           ./unixnu fetch --os "${{ inputs.os_profile }}"
           ./unixnu status --os "${{ inputs.os_profile }}" --json | tee ../out-artifacts/unixnu-status.json
 
-      - name: Build UniXNU UEFI package (UniXNU.efi + DarwinBoot)
+      - name: Build UniXNU.efi, UniXNUDxe.efi & DarwinBoot.efi
         if: ${{ inputs.build_package }}
         working-directory: UniXNU
         run: |
+          set -euo pipefail
           ./unixnu build package --os "${{ inputs.os_profile }}" --target RELEASE 2>&1 | tee ../out-artifacts/build-package.log
-          find out -type f \( -name "UniXNU.efi" -o -name "DarwinBoot*.efi" \) -exec cp -v {} ../out-artifacts/EFI/UNIXNU/ \;
-          ls -la ../out-artifacts/EFI/UNIXNU/
+          OUT_ROOT=$(python3 -c 'import json; print(json.load(open("../out-artifacts/unixnu-status.json"))["output"])')
+          PKG_OUT="$OUT_ROOT/package/Build/Out/AARCH64-RELEASE"
+          cp -v "$PKG_OUT/UniXNU.efi" ../out-artifacts/EFI/UNIXNU/
+          cp -v "$PKG_OUT/UniXNUDxe.efi" ../out-artifacts/EFI/UNIXNU/drivers/
+          cp -v "$PKG_OUT/UniXNURamDiskDxe.efi" ../out-artifacts/EFI/UNIXNU/drivers/
+
+          EDK2=$(find "$PWD" "$OUT_ROOT" -maxdepth 8 -type f -name "MdePkg.dec" 2>/dev/null | head -n 1 | xargs -r dirname | xargs -r dirname || true)
+          echo "Located EDK2=$EDK2"
+          if [ -n "$EDK2" ] && [ -f "$OUT_ROOT/tree/scripts/build-darwinboot.sh" ]; then
+            UNIXNU_EDK2="$EDK2" \
+            CONF_PATH="$OUT_ROOT/package/Build/Conf" \
+            CLANG_BIN="$(dirname "$(command -v clang)")/" \
+            TARGET=RELEASE \
+            JOBS="$(nproc)" \
+              bash "$OUT_ROOT/tree/scripts/build-darwinboot.sh" 2>&1 | tee ../out-artifacts/build-darwinboot.log
+            cp -v "$OUT_ROOT/tree/build/DarwinBoot/RELEASE_CLANGPDB/AARCH64/DarwinBoot.efi" \
+              ../out-artifacts/EFI/UNIXNU/drivers/
+          fi
+          ls -laR ../out-artifacts/EFI/UNIXNU/
+
+      - name: Save UniXNU Linux cache (always)
+        if: always() && steps.linux-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            UniXNU/out/feeds
+            UniXNU/out/nx819j
+            UniXNU/package/Mu_Basecore/BaseTools/Source/C/bin
+          key: ${{ steps.linux-cache.outputs.cache-primary-key }}
 
       - name: Upload UniXNU UEFI package & DTB artifacts
         if: always()
@@ -88,10 +208,18 @@ jobs:
           retention-days: 14
 
   unixnu-xnu-kernel:
-    name: Build XNU Kernel (macOS Xcode)
+    name: Build XNU Kernel (macOS-26 Xcode, Parallel)
     if: ${{ inputs.build_kernel }}
-    needs: unixnu-uefi-package
-    runs-on: macos-15
+    runs-on: macos-26
+    timeout-minutes: 300
+    permissions:
+      contents: read
+      actions: read
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_ENV_HINTS: 1
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
     steps:
       - name: Checkout sm8975-efiloader
         uses: actions/checkout@v4
@@ -106,26 +234,285 @@ jobs:
           submodules: recursive
           path: UniXNU
 
-      - name: Prepare & build XNU kernel
+      - name: Install device-bundled OS profiles (iOS 27 iPhone 16 Pro Max)
+        run: |
+          if [ -d device-repo/unixnu/nx819j/profiles/os ]; then
+            cp -rv device-repo/unixnu/nx819j/profiles/os/* UniXNU/profiles/os/
+          fi
+
+      - name: Restore UniXNU macOS cache (feeds, IPSW, Stage-2, XNU/LTO objects)
+        id: macos-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            UniXNU/out/feeds
+            UniXNU/out/ipsw
+            UniXNU/out/nx819j
+            UniXNU/out/nx819j-stage2
+          key: unixnu-macos26-${{ inputs.os_profile }}-${{ hashFiles('device-repo/unixnu/nx819j/**') }}
+          restore-keys: |
+            unixnu-macos26-${{ inputs.os_profile }}-
+            unixnu-macos26-
+
+      - name: Locate Xcode 26 & expose Xcode Toolchain llvm-nm
+        run: |
+          XCODE_APP=""
+          if [ -d "/Applications/Xcode_26.6.app" ]; then
+            XCODE_APP="/Applications/Xcode_26.6.app"
+          else
+            XCODE_APP=$(ls -d /Applications/Xcode_26*.app /Applications/Xcode.app 2>/dev/null | head -n 1)
+          fi
+          echo "Selected Xcode: $XCODE_APP"
+          echo "DEVELOPER_DIR=$XCODE_APP/Contents/Developer" >> "$GITHUB_ENV"
+          echo "$XCODE_APP/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin" >> "$GITHUB_PATH"
+          "$XCODE_APP/Contents/Developer/usr/bin/xcodebuild" -version || true
+
+      - name: Checkout Gen8 ring for NX819J
+        if: ${{ inputs.os_profile == 'ios-27.0.1-24A446' }}
+        uses: actions/checkout@v4
+        with:
+          repository: Shad0w23333/Adreno830
+          ref: 1a1321056ffc5428ae925f4680093718b46ca7c2
+          path: device-repo/unixnu/nx819j/drivers/Adreno830
+
+      - name: Checkout ArmSmmu4K matching Adreno830 arena ABI
+        if: ${{ inputs.os_profile == 'ios-27.0.1-24A446' }}
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/ArmSmmu4K
+          ref: e923329e74f18b11e63c155e470c970ebad3b6e2
+          path: device-repo/unixnu/nx819j/drivers/ArmSmmu4K
+
+      - name: Install mtools, dtc, llvm, lld (& ipsw if Stage-2 cache cold) on macOS
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          PKGS=(mtools dtc llvm lld)
+          if [ ! -f UniXNU/out/nx819j-stage2/owner-trust.bundle ]; then
+            PKGS+=(blacktop/tap/ipsw)
+          fi
+          brew install --quiet "${PKGS[@]}"
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+
+      - name: Stage prebuilt AdrenoMetal gpuaddon.bin & trust.json (ios-27.0.1-24A446)
+        if: ${{ inputs.os_profile == 'ios-27.0.1-24A446' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p UniXNU/out/nx819j-stage2
+          if [ ! -f UniXNU/out/nx819j-stage2/gpuaddon.bin ] || [ ! -f UniXNU/out/nx819j-stage2/metal-trust.json ]; then
+            rm -rf /tmp/nx819j-metal
+            gh run download 47778999570 -R "${{ github.repository }}" -n nx819j-r25-metal-ios27 -D /tmp/nx819j-metal
+            cp -v /tmp/nx819j-metal/gpuaddon.bin UniXNU/out/nx819j-stage2/gpuaddon.bin
+            cp -v /tmp/nx819j-metal/adreno-metal-plugin27/trust.json UniXNU/out/nx819j-stage2/metal-trust.json
+            rm -rf /tmp/nx819j-metal
+          fi
+          ls -lh UniXNU/out/nx819j-stage2/gpuaddon.bin UniXNU/out/nx819j-stage2/metal-trust.json
+
+      - name: Build XNU kernel.macho & extract payload
         working-directory: UniXNU
         env:
           UNIXNU_IPSW: ${{ inputs.ipsw_url }}
         run: |
-          mkdir -p ../kernel-logs
-          DEFCONFIG="nx819j_ipados27_defconfig"
-          if [ "${{ inputs.os_profile }}" = "ipados-17.7.11-21H461" ]; then
-            DEFCONFIG="nx819j_ipados17_defconfig"
+          set -euo pipefail
+          NCPU="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+          export JOBS="$(( NCPU + 1 ))"
+          export MAKEFLAGS="-j${JOBS}"
+          echo "=== Host CPUs: ${NCPU}, using JOBS=${JOBS} ==="
+          mkdir -p ../kernel-out/logs ../payload-stage ../vroot-out
+          if [ ! -d ../device-repo/unixnu/nx819j/drivers/ShengUfs ]; then
+            git clone --depth 1 https://github.com/UniXNU/ShengUfs.git ../device-repo/unixnu/nx819j/drivers/ShengUfs
           fi
-          ./unixnu defconfig "$DEFCONFIG" -D ../device-repo/unixnu/nx819j
+          case "${{ inputs.os_profile }}" in
+            ios-27.0.1-24A446)    DEFCONFIG="nx819j_ios27_defconfig" ;;
+            ipados-27.0.1-24A446) DEFCONFIG="nx819j_ipados27_defconfig" ;;
+            *)                    DEFCONFIG="nx819j_ipados17_defconfig" ;;
+          esac
+          ./unixnu defconfig "$DEFCONFIG" --os "${{ inputs.os_profile }}" -D ../device-repo/unixnu/nx819j
           ./unixnu fetch --os "${{ inputs.os_profile }}"
-          ./unixnu ipsw info --os "${{ inputs.os_profile }}" 2>&1 | tee ../kernel-logs/ipsw-info.log
-          ./unixnu ipsw fetch --os "${{ inputs.os_profile }}" 2>&1 | tee ../kernel-logs/ipsw-fetch.log
-          ./unixnu build kernel --os "${{ inputs.os_profile }}" 2>&1 | tee ../kernel-logs/build-kernel.log
+          ./unixnu tree --os "${{ inputs.os_profile }}"
+          ./unixnu status --os "${{ inputs.os_profile }}" --json > ../kernel-out/logs/status.json
+          ./unixnu ipsw info --os "${{ inputs.os_profile }}" 2>&1 | tee ../kernel-out/logs/ipsw-info.log
+          ./unixnu ipsw fetch --os "${{ inputs.os_profile }}" 2>&1 | tee ../kernel-out/logs/ipsw-fetch.log
+          OUT_ROOT=$(python3 -c 'import json; print(json.load(open("../kernel-out/logs/status.json"))["output"])')
+          if [ "${{ inputs.os_profile }}" = "ios-27.0.1-24A446" ]; then
+            python3 ../device-repo/unixnu/nx819j/scripts/port_24a446_iphone17.py \
+              --unixnu-root "$PWD" \
+              --out-root "$OUT_ROOT" \
+              --artifact-copy ../kernel-out/logs/fileset-24A446-iphone17-symbols.json \
+              2>&1 | tee ../kernel-out/logs/port-24a446-symbols.log
+            python3 ../device-repo/unixnu/nx819j/scripts/prepare_stage2_macos.py \
+              --unixnu-root "$PWD" \
+              --device-dir ../device-repo/unixnu/nx819j \
+              --out-root "$OUT_ROOT" \
+              --vroot-export ../vroot-out \
+              --os-profile "${{ inputs.os_profile }}" \
+              2>&1 | tee ../kernel-out/logs/prepare-stage2.log
+          fi
+          if ! ./unixnu build kernel --os "${{ inputs.os_profile }}" 2>&1 | tee ../kernel-out/logs/build-kernel.log; then
+            echo "=== TAIL OF INTERNAL BUILD LOGS ==="
+            for lf in "$OUT_ROOT"/logs/*.log "$OUT_ROOT"/tree/build/xnu/fileset-reference/*/lto-build.log; do
+              if [ -f "$lf" ]; then
+                echo "----- $lf (last 60 lines) -----"
+                tail -n 60 "$lf" || true
+                cp -f "$lf" ../kernel-out/logs/ || true
+              fi
+            done
+            exit 1
+          fi
+          if [ "${{ inputs.os_profile }}" = "ios-27.0.1-24A446" ]; then
+            BUNDLED_JSON="../device-repo/unixnu/nx819j/fixtures/fileset-24A446-iphone17-symbols.json"
+            if [ -f "$BUNDLED_JSON" ] && [ "$(wc -c < "$BUNDLED_JSON")" -gt 50000 ]; then
+              echo "=== Bundled iPhone17,2 symbol map already complete -> skipping redundant post-build reprelink (-4.5m) ==="
+            else
+              echo "=== Enriching iPhone17,2 fixture with full iPad17,3 kext-facing symbol/data map ==="
+              NATIVE_DEV="$OUT_ROOT/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf"
+              NATIVE_REF=$(ls "$OUT_ROOT"/tree/build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf "$OUT_ROOT"/tree/build/xnu/fileset-reference/*/lto-obj/RELEASE_ARM64_BCM2837/mach.release.bcm2837.unstripped.noctf 2>/dev/null | head -n 1 || true)
+              PRE_SHA="$(shasum -a 256 "$OUT_ROOT/tree/kits/XnuPrelink/fixtures/fileset-24A446-iphone17-symbols.json" 2>/dev/null | awk '{print $1}' || true)"
+              python3 ../device-repo/unixnu/nx819j/scripts/port_24a446_iphone17.py \
+                --unixnu-root "$PWD" \
+                --out-root "$OUT_ROOT" \
+                --native-dev "$NATIVE_DEV" \
+                ${NATIVE_REF:+--native-ref "$NATIVE_REF"} \
+                --artifact-copy ../kernel-out/logs/fileset-24A446-iphone17-symbols.json \
+                2>&1 | tee -a ../kernel-out/logs/port-24a446-symbols.log
+              POST_SHA="$(shasum -a 256 "$OUT_ROOT/tree/kits/XnuPrelink/fixtures/fileset-24A446-iphone17-symbols.json" 2>/dev/null | awk '{print $1}' || true)"
+              if [ "$PRE_SHA" != "$POST_SHA" ]; then
+                ./unixnu build kernel --os "${{ inputs.os_profile }}" 2>&1 | tee ../kernel-out/logs/build-kernel-reprelink.log
+              fi
+            fi
+          fi
+          if [ -f "$OUT_ROOT/kernel/kernel.macho" ]; then
+            cp -v "$OUT_ROOT/kernel/kernel.macho" ../kernel-out/
+            cp -f "$OUT_ROOT/kernel/kernel.macho.json" ../kernel-out/logs/ 2>/dev/null || true
+            cp -f "$OUT_ROOT/logs/prelink.log" ../kernel-out/logs/ 2>/dev/null || true
+            ls -lh ../kernel-out/kernel.macho
+          fi
 
-      - name: Upload XNU build logs
+          PAYLOAD_EXTRA_ARGS=()
+          if [ -f "$OUT_ROOT/data-skip-setup.dbr" ]; then
+            PAYLOAD_EXTRA_ARGS+=(--data-ramdisk "$OUT_ROOT/data-skip-setup.dbr")
+          fi
+          if [ -f "$OUT_ROOT/owner-trust.bundle" ]; then
+            PAYLOAD_EXTRA_ARGS+=(--owner-trust-cache "$OUT_ROOT/owner-trust.bundle")
+          fi
+          if [ -f "$OUT_ROOT/gpuaddon.bin" ]; then
+            PAYLOAD_EXTRA_ARGS+=(--gpu-addon "$OUT_ROOT/gpuaddon.bin")
+          fi
+          if ! ./unixnu build payload --os "${{ inputs.os_profile }}" --unique-chip-id "0000047E42E94BE6" "${PAYLOAD_EXTRA_ARGS[@]}" 2>&1 | tee ../kernel-out/logs/build-payload.log; then
+            for lf in "$OUT_ROOT"/logs/payload*.log; do
+              if [ -f "$lf" ]; then
+                echo "----- $lf (last 60 lines) -----"
+                tail -n 60 "$lf" || true
+                cp -f "$lf" ../kernel-out/logs/ || true
+              fi
+            done
+            exit 1
+          fi
+
+          PAYLOAD_IMG="$OUT_ROOT/payload/payload.img"
+          echo "=== PAYLOAD IMAGE CONTENTS ($PAYLOAD_IMG) ==="
+          mdir -i "$PAYLOAD_IMG" -/ :: || true
+          mcopy -i "$PAYLOAD_IMG" -s -o ::/* ../payload-stage/
+          cp -v "$OUT_ROOT/device-tree/hardware.dtb" ../kernel-out/ 2>/dev/null || true
+
+      - name: Upload extracted XNU payload stage
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-nx819j-payload-${{ inputs.os_profile }}
+          path: payload-stage/
+          retention-days: 7
+
+      - name: Upload Stage-2 VerifiedRoot hashes & policy headers
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: unixnu-nx819j-kernel-logs-${{ inputs.os_profile }}
-          path: kernel-logs/
+          name: unixnu-nx819j-vroot-${{ inputs.os_profile }}
+          path: vroot-out/
+          retention-days: 14
+
+      - name: Prune oversized IPSW DMGs & completed LTO scratch before caching (keep < 4 GB under GitHub 10 GB cap)
+        if: always() && steps.macos-cache.outputs.cache-hit != 'true'
+        run: |
+          echo "=== Cache size BEFORE prune ==="
+          du -sh UniXNU/out/feeds UniXNU/out/ipsw UniXNU/out/nx819j UniXNU/out/nx819j-stage2 2>/dev/null || true
+          # Remove multi-GB raw DMGs/AEAs/IPSWs; kernelcache & BuildManifest stay cached, and Stage-2 hashes/seed live in out/nx819j-stage2!
+          find UniXNU/out/ipsw -type f \( -name '*.dmg' -o -name '*.dmg.aea' -o -name '*.ipsw' -o -name '*.raw' \) -delete 2>/dev/null || true
+          # Remove completed LTO scratch dirs once final mach.release + json stamp exist (reusable() only needs those two files!)
+          for fref in UniXNU/out/nx819j/*/*/tree/build/xnu/fileset-reference; do
+            if [ -f "$fref/mach.release.bcm2837.unstripped.noctf" ] && [ -f "$fref/mach.release.bcm2837.unstripped.noctf.json" ]; then
+              rm -rf "$fref"/lto-* "$fref"/snapshot-*
+            fi
+          done
+          # Remove bulky .dSYM bundles & regenerated 256 MiB FAT payload.img
+          find UniXNU/out/nx819j -type d -name '*.dSYM' -prune -exec rm -rf {} + 2>/dev/null || true
+          find UniXNU/out/nx819j -type f -name 'payload.img' -delete 2>/dev/null || true
+          echo "=== Cache size AFTER prune ==="
+          du -sh UniXNU/out/feeds UniXNU/out/ipsw UniXNU/out/nx819j UniXNU/out/nx819j-stage2 2>/dev/null || true
+
+      - name: Save UniXNU macOS cache (slimmed < 4 GB, preserves kernelcache/Stage-2/XNU/LTO)
+        if: always() && steps.macos-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            UniXNU/out/feeds
+            UniXNU/out/ipsw
+            UniXNU/out/nx819j
+            UniXNU/out/nx819j-stage2
+          key: ${{ steps.macos-cache.outputs.cache-primary-key }}
+
+      - name: Upload XNU kernel & build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-nx819j-kernel-${{ inputs.os_profile }}
+          path: kernel-out/
+          retention-days: 14
+
+  unixnu-esp-bundle:
+    name: Assemble Drop-in EFI/UniXNU ESP Bundle
+    if: ${{ inputs.build_kernel }}
+    needs: [unixnu-uefi-package, unixnu-xnu-kernel]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download UniXNU UEFI binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: unixnu-nx819j-uefi-${{ inputs.os_profile }}
+          path: uefi-pkg
+
+      - name: Download extracted XNU payload stage
+        uses: actions/download-artifact@v4
+        with:
+          name: unixnu-nx819j-payload-${{ inputs.os_profile }}
+          path: esp-ready
+
+      - name: Merge UEFI loader & drivers into ESP bundle
+        run: |
+          set -euo pipefail
+          mkdir -p esp-ready/EFI/UniXNU/Payloads
+          if [ -f uefi-pkg/EFI/UNIXNU/UniXNU.efi ] && [ ! -f esp-ready/EFI/UniXNU/UniXNU.efi ]; then
+            cp -v uefi-pkg/EFI/UNIXNU/UniXNU.efi esp-ready/EFI/UniXNU/UniXNU.efi
+          fi
+          for drv in DarwinBoot.efi UniXNUDxe.efi UniXNURamDiskDxe.efi; do
+            if [ -f "uefi-pkg/EFI/UNIXNU/drivers/$drv" ]; then
+              if [ ! -f "esp-ready/Payloads/$drv" ] && [ -d esp-ready/Payloads ]; then
+                cp -v "uefi-pkg/EFI/UNIXNU/drivers/$drv" "esp-ready/Payloads/$drv"
+              fi
+              if [ ! -f "esp-ready/EFI/UniXNU/Payloads/$drv" ]; then
+                cp -v "uefi-pkg/EFI/UNIXNU/drivers/$drv" "esp-ready/EFI/UniXNU/Payloads/$drv"
+              fi
+            fi
+          done
+          find esp-ready -maxdepth 4 -ls
+          find esp-ready -iname 'unixnu.toml' -exec sh -c 'echo "--- $1 ---"; cat "$1"' _ {} \;
+
+      - name: Upload drop-in EFI/UniXNU ESP bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-nx819j-esp-ready-${{ inputs.os_profile }}
+          path: esp-ready/
           retention-days: 14

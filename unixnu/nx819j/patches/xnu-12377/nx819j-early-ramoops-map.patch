@@ -1,0 +1,494 @@
+diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+index 3f42af8..c407e13 100644
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -627,6 +627,8 @@ Lel0_serror_vector_64:
+ 
+ el1_sp0_synchronous_vector_long:
+ 	stp		x0, x1, [sp, #-16]!				// Save x0 and x1 to the exception stack
++	mrs		x0, TPIDR_EL1
++	cbz		x0, Lnx819j_early_el1_sync_exc
+ 	mrs		x1, ESR_EL1							// Get the exception syndrome
+ 	/* If the stack pointer is corrupt, it will manifest either as a data abort
+ 	 * (syndrome 0x25) or a misaligned pointer (syndrome 0x26). We can check
+@@ -729,7 +731,98 @@ el1_sp0_fiq_vector_long:
+ 	mov		x2, #(FLEH_DISPATCH64_OPTION_NONE)
+ 	b		fleh_dispatch64
+ 
++Lnx819j_early_el1_sync_exc:
++	/* NX819J: caught fatal synchronous exception / SError while TPIDR_EL1 == 0!
++	 * Dump ESR_EL1, ELR_EL1, FAR_EL1, LR, SCTLR_EL1 to Non-Cacheable ramoops
++	 * KVA 0xfffffffe00100000 and paint a Magenta band on GOP KVA. */
++	mov		x19, lr
++	movz	x2, #0xFFFF, lsl #48
++	movk	x2, #0xFFFE, lsl #32
++	movk	x2, #0x0010, lsl #16
++	movz	x3, #0x000E, lsl #16
++	add		x3, x2, x3
++1:
++	cmp		x2, x3
++	b.hs	4f
++	ldrb	w4, [x2], #1
++	cbnz	w4, 1b
++	sub		x2, x2, #1
++	adr		x1, Lnx819j_early_exc_hdr
++2:
++	ldrb	w4, [x1], #1
++	cbz		w4, 3f
++	strb	w4, [x2], #1
++	b		2b
++3:
++	mrs		x5, ESR_EL1
++	bl		Lnx819j_locore_hex64
++	mrs		x5, ELR_EL1
++	bl		Lnx819j_locore_hex64
++	mrs		x5, FAR_EL1
++	bl		Lnx819j_locore_hex64
++	mov		x5, x19
++	bl		Lnx819j_locore_hex64
++	mrs		x5, SCTLR_EL1
++	bl		Lnx819j_locore_hex64
++	mov		w4, #10
++	strb	w4, [x2], #1
++4:
++	dsb		sy
++	/* Paint Magenta band (rows 96..119, 0x00FF00FF) on GOP KVA */
++	movz	x1, #0xFFFF, lsl #48
++	movk	x1, #0xFFFE, lsl #32
++	movk	x1, #0x4007, lsl #16
++	movk	x1, #0xA000
++	movz	x2, #0x2000
++	movk	x2, #0x0007, lsl #16
++	add		x1, x1, x2
++	movz	w2, #0x00FF
++	movk	w2, #0x00FF, lsl #16
++	mov		x3, #24
++5:
++	mov		x4, #1216
++6:
++	subs	x4, x4, #1
++	str		w2, [x1, x4, lsl #2]
++	b.ne	6b
++	add		x1, x1, #1, lsl #12
++	add		x1, x1, #768
++	subs	x3, x3, #1
++	b.ne	5b
++	dsb		sy
++7:
++	wfe
++	b		7b
++
++Lnx819j_locore_hex64:
++	mov		x6, #60
++1:
++	lsr		x4, x5, x6
++	and		w4, w4, #0xF
++	cmp		w4, #10
++	b.lo	2f
++	add		w4, w4, #('A' - 10)
++	b		3f
++2:
++	add		w4, w4, #'0'
++3:
++	strb	w4, [x2], #1
++	subs	x6, x6, #4
++	b.ge	1b
++	mov		w4, #' '
++	strb	w4, [x2], #1
++	ret
++
++	.align 2
++Lnx819j_early_exc_hdr:
++	.asciz	"\n!!! EARLY EL1 EXC (ESR/ELR/FAR/LR/SCTLR): "
++	.align 2
++
+ el1_sp0_serror_vector_long:
++	stp		x0, x1, [sp, #-16]!
++	mrs		x0, TPIDR_EL1
++	cbz		x0, Lnx819j_early_el1_sync_exc
++	ldp		x0, x1, [sp], #16
+ 	EL1_SP0_VECTOR
+ 	adrp	x1, EXT(fleh_serror)@page				// Load address for fleh
+ 	add		x1, x1, EXT(fleh_serror)@pageoff
+@@ -769,6 +862,10 @@ el1_sp1_synchronous_vector_long:
+ 	 * we hit post-spill lockdown point in fleh_synchronous_sp1.
+ 	 */
+ #endif /* CONFIG_SPTM */
++	stp		x0, x1, [sp, #-16]!
++	mrs		x0, TPIDR_EL1
++	cbz		x0, Lnx819j_early_el1_sync_exc
++	ldp		x0, x1, [sp], #16
+ 	CHECK_EXCEPTION_CRITICAL_REGION el1_sp1_synchronous_vector_long, Lel1_sp1_synchronous_vector_long_end, EXT(el1_sp1_synchronous_vector_long_spill_failed)
+ 	CHECK_EXCEPTION_STACK EXT(el1_sp1_synchronous_vector_long_spill_failed)
+ #ifdef KERNEL_INTEGRITY_KTRR
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index b1396a5..36a3692 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -229,6 +229,41 @@ LEXT(ResetHandlerData)
+ 	.align	3
+ 	.globl EXT(_start)
+ LEXT(_start)
++	/* NX819J: MMU is off, x0 = boot_args PA (must stay intact).
++	 * Zero the entire 2 MiB ramoops region (0xD7D00000..0xD7F00000) so stale
++	 * Android/Linux logs never obscure XNU output, write pure ASCII stages,
++	 * and paint a 24px red progress band at the top of the GOP framebuffer. */
++	movz	x1, #0xD7D0, lsl #16
++	movz	x2, #0x0020, lsl #16
++Lnx819j_zero_ramoops:
++	stp		xzr, xzr, [x1], #16
++	subs	x2, x2, #16
++	b.hi	Lnx819j_zero_ramoops
++	dsb		sy
++
++	adr		x1, Lnx819j_msg_s1
++	bl		Lnx819j_puts_pa
++
++	/* Paint Band 0 (rows 0..23, Red = 0x00FF0000) on GOP FB @ 0xF8C7A000 */
++	movz	x1, #0xC7A0
++	movk	x1, #0xF8C7, lsl #16
++	movz	w2, #0x00FF, lsl #16
++	mov		x3, #24
++Lnx819j_s1_row:
++	mov		x4, #1216
++Lnx819j_s1_pix:
++	subs	x4, x4, #1
++	str		w2, [x1, x4, lsl #2]
++	b.ne	Lnx819j_s1_pix
++	add		x1, x1, #1, lsl #12
++	add		x1, x1, #768
++	subs	x3, x3, #1
++	b.ne	Lnx819j_s1_row
++	dsb		sy
++
++	adr		x1, Lnx819j_msg_s3
++	bl		Lnx819j_puts_pa
++
+ 	ARM64_PROLOG
+ 	b	EXT(start_first_cpu)
+ 
+@@ -243,42 +278,159 @@ LEXT(_start)
+ 	.global	EXT(LowExceptionVectorBase)
+ LEXT(LowExceptionVectorBase)
+ 	/* EL1 SP 0 */
+-	b		.
++	mov		x16, #0
++	b		Lnx819j_low_exc_pa
+ 	.align	7
+-	b		.
++	mov		x16, #1
++	b		Lnx819j_low_exc_pa
+ 	.align	7
+-	b		.
++	mov		x16, #2
++	b		Lnx819j_low_exc_pa
+ 	.align	7
+-	b		.
++	mov		x16, #3
++	b		Lnx819j_low_exc_pa
+ 	/* EL1 SP1 */
+ 	.align	7
+-	b		.
++	mov		x16, #4
++	b		Lnx819j_low_exc_pa
+ 	.align	7
+-	b		.
++	mov		x16, #5
++	b		Lnx819j_low_exc_pa
+ 	.align	7
+-	b		.
++	mov		x16, #6
++	b		Lnx819j_low_exc_pa
+ 	.align	7
+-	b		.
++	mov		x16, #7
++	b		Lnx819j_low_exc_pa
+ 	/* EL0 64 */
+ 	.align	7
+-	b		.
++	mov		x16, #8
++	b		Lnx819j_low_exc_pa
+ 	.align	7
+-	b		.
++	mov		x16, #9
++	b		Lnx819j_low_exc_pa
+ 	.align	7
+-	b		.
++	mov		x16, #10
++	b		Lnx819j_low_exc_pa
+ 	.align	7
+-	b		.
++	mov		x16, #11
++	b		Lnx819j_low_exc_pa
+ 	/* EL0 32 */
+ 	.align	7
+-	b		.
++	mov		x16, #12
++	b		Lnx819j_low_exc_pa
+ 	.align	7
+-	b		.
++	mov		x16, #13
++	b		Lnx819j_low_exc_pa
+ 	.align	7
+-	b		.
++	mov		x16, #14
++	b		Lnx819j_low_exc_pa
+ 	.align	7
+-	b		.
++	mov		x16, #15
++	b		Lnx819j_low_exc_pa
+ 	.align 12, 0
+ 
++	/* NX819J early ASCII ramoops helpers (preserve x0, x18..x29; caller saves lr in x17 if needed) */
++	.align 2
++Lnx819j_puts_pa:
++	movz	x2, #0xD7D0, lsl #16
++	b		Lnx819j_puts_common
++
++Lnx819j_puts_kva:
++	movz	x2, #0xFFFF, lsl #48
++	movk	x2, #0xFFFE, lsl #32
++	movk	x2, #0x0010, lsl #16
++
++Lnx819j_puts_common:
++	movz	x3, #0x000E, lsl #16
++	add		x3, x2, x3
++Lnx819j_find_end:
++	cmp		x2, x3
++	b.hs	Lnx819j_puts_out
++	ldrb	w4, [x2], #1
++	cbnz	w4, Lnx819j_find_end
++	sub		x2, x2, #1
++Lnx819j_copy_loop:
++	cmp		x2, x3
++	b.hs	Lnx819j_puts_out
++	ldrb	w4, [x1], #1
++	cbz		w4, Lnx819j_puts_out
++	strb	w4, [x2], #1
++	b		Lnx819j_copy_loop
++Lnx819j_puts_out:
++	dsb		sy
++	ret
++
++	/* Append 16-digit hex of x5 at physical/KVA ramoops cursor in x2 (clobbers x1, x3, x4, x6) */
++Lnx819j_hex64_to_x2:
++	mov		x6, #60
++Lnx819j_hex_loop:
++	lsr		x4, x5, x6
++	and		w4, w4, #0xF
++	cmp		w4, #10
++	b.lo	1f
++	add		w4, w4, #('A' - 10)
++	b		2f
++1:
++	add		w4, w4, #'0'
++2:
++	strb	w4, [x2], #1
++	subs	x6, x6, #4
++	b.ge	Lnx819j_hex_loop
++	ret
++
++Lnx819j_low_exc_pa:
++	adr		x1, Lnx819j_msg_lowexc
++	bl		Lnx819j_puts_pa
++	movz	x2, #0xD7D0, lsl #16
++1:
++	ldrb	w4, [x2], #1
++	cbnz	w4, 1b
++	sub		x2, x2, #1
++	mov		x5, x16
++	bl		Lnx819j_hex64_to_x2
++	mov		w4, #' '
++	strb	w4, [x2], #1
++	mrs		x5, ESR_EL1
++	bl		Lnx819j_hex64_to_x2
++	mov		w4, #' '
++	strb	w4, [x2], #1
++	mrs		x5, ELR_EL1
++	bl		Lnx819j_hex64_to_x2
++	mov		w4, #' '
++	strb	w4, [x2], #1
++	mrs		x5, FAR_EL1
++	bl		Lnx819j_hex64_to_x2
++	mov		w4, #10
++	strb	w4, [x2], #1
++	dsb		sy
++Lnx819j_low_spin:
++	wfe
++	b		Lnx819j_low_spin
++
++	.align 2
++Lnx819j_msg_s1:
++	.asciz	"=== SM8975 UniXNU (arm64e) ===\n[S1] _start entered (MMU off)\n"
++	.align 2
++Lnx819j_msg_s3:
++	.asciz	"[S3] GOP red band drawn\n"
++	.align 2
++Lnx819j_msg_s4:
++	.asciz	"[S4] start_first_cpu building pagetables\n"
++	.align 2
++Lnx819j_msg_exhaust:
++	.asciz	"\n!!! BOOTSTRAP PAGETABLES EXHAUSTED !!!\n"
++	.align 2
++Lnx819j_msg_s5:
++	.asciz	"[S5] common_start -> enabling MMU+PAC (SCTLR_EL1_DEFAULT)\n"
++	.align 2
++Lnx819j_msg_s6:
++	.asciz	"[S6] MMU+PAC ON! KVA Non-Cacheable ramoops live -> arm_init\n"
++	.align 2
++Lnx819j_msg_lowexc:
++	.asciz	"\n!!! LOW VEC EXC (VEC/ESR/ELR/FAR): "
++	.align 2
++
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
+ /*
+  * Provide a global symbol so that we can narrow the V=P mapping to cover
+@@ -320,6 +472,9 @@ start_cpu:
+ 	ldr		x22, [x20, BA_VIRT_BASE]			// Get the kernel virt base
+ 	ldr		x23, [x20, BA_PHYS_BASE]			// Get the kernel phys base
+ 	ldr		x24, [x20, BA_MEM_SIZE]				// Get the physical memory size
++	/* NX819J: keep boot_args->memSize intact (2 GiB) for arm_init/arm_vm_init! */
++	adr		x1, Lnx819j_msg_s4
++	bl		Lnx819j_puts_pa
+ 	adrp	x25, EXT(bootstrap_pagetables)@page	// Get the start of the page tables
+ 	ldr		x26, [x20, BA_BOOT_FLAGS]			// Get the kernel boot flags
+ 
+@@ -624,14 +779,62 @@ Lkernelcache_base_found:
+ 	lsr		x5,  x24, #(ARM_TT_L2_SHIFT)
+ 	create_bootstrap_mapping x14, x15, x5, x3, x2, x9, x10, x11, x12, x13
+ 
++	/* NX819J: map ramoops (PA 0xD7C00000 -> KVA 0xfffffffe00000000, so
++	 * 0xD7D00000 = 0xfffffffe00100000, L1[56]) as Normal Non-Cacheable (AttrIdx=1, 0x605)
++	 * so post-MMU writes bypass D-cache and stay clear of up to 56 GiB physmap! */
++	add		x2, x2, PGBYTES
++	add		x10, x25, #(BOOTSTRAP_TABLE_BYTES >> 12), lsl #12
++	cmp		x2, x10
++	b.hs	Lbootstrap_tables_exhausted
++	movz	x14, #0xFFFF, lsl #48
++	movk	x14, #0xFFFE, lsl #32
++	movk	x14, #0x0000, lsl #16
++	create_l1_table_entry x14, x3, x2, x9, x10, x11
++	movz	x12, #0x0605
++	movk	x12, #0xD7C0, lsl #16
++	movk	x12, #0x0060, lsl #48
++	str		x12, [x2, #0]
++
++	/* NX819J: map GOP FB (PA 0xF8C00000..0xF9A00000 -> KVA 0xfffffffe40000000,
++	 * so 0xF8C7A000 = 0xfffffffe4007a000, L1[57]) as Normal Non-Cacheable (7 x 2 MiB) */
++	add		x2, x2, PGBYTES
++	add		x10, x25, #(BOOTSTRAP_TABLE_BYTES >> 12), lsl #12
++	cmp		x2, x10
++	b.hs	Lbootstrap_tables_exhausted
++	movz	x14, #0xFFFF, lsl #48
++	movk	x14, #0xFFFE, lsl #32
++	movk	x14, #0x4000, lsl #16
++	create_l1_table_entry x14, x3, x2, x9, x10, x11
++	movz	x12, #0x0605
++	movk	x12, #0xF8C0, lsl #16
++	movk	x12, #0x0060, lsl #48
++	mov		x9, x2
++	mov		x10, #7
++	movz	x11, #0x0020, lsl #16
++Lnx819j_gop_l2_loop:
++	str		x12, [x9], #8
++	add		x12, x12, x11
++	subs	x10, x10, #1
++	b.ne	Lnx819j_gop_l2_loop
++
+ 	b Lbootstrap_tables_ready
+ Lbootstrap_tables_exhausted:
+-	// MMU is still off. Stop with the offending cursor/end preserved for
+-	// the early debugger rather than corrupting memory or forging a map.
+-	b Lbootstrap_tables_exhausted
++	adr		x1, Lnx819j_msg_exhaust
++	bl		Lnx819j_puts_pa
++1:
++	wfe
++	b		1b
+ Lbootstrap_tables_ready:
+-	/* Ensure TTEs are visible */
+-	dsb		ish
++	/* Ensure TTEs are visible and clean/invalidate any stale Oryon cachelines */
++	dsb		sy
++	mov		x9, x25
++	add		x10, x25, #(BOOTSTRAP_TABLE_BYTES >> 12), lsl #12
++Lnx819j_clean_pt:
++	dc		civac, x9
++	add		x9, x9, #64
++	cmp		x9, x10
++	b.lo	Lnx819j_clean_pt
++	dsb		sy
+ 
+ 
+ 	b		common_start
+@@ -757,7 +959,34 @@ common_start:
+ 	PAC_INIT_KEY_STATE tmp=x0, tmp2=x1
+ #endif /* HAS_APPLE_PAC */
+ 
+-	// Enable caches, MMU, ROP and JOP
++	/* NX819J Stage 5 (cold boot CPU0): log right before MMU+PAC enable & paint Yellow band (rows 24..47) */
++	cbnz	x21, Lnx819j_skip_s5
++	mov		x17, lr
++	adr		x1, Lnx819j_msg_s5
++	bl		Lnx819j_puts_pa
++	mov		lr, x17
++	movz	x1, #0xC7A0
++	movk	x1, #0xF8C7, lsl #16
++	movz	x2, #0xC800
++	movk	x2, #0x0001, lsl #16
++	add		x1, x1, x2
++	movz	w2, #0xFF00
++	movk	w2, #0x00FF, lsl #16
++	mov		x3, #24
++1:
++	mov		x4, #1216
++2:
++	subs	x4, x4, #1
++	str		w2, [x1, x4, lsl #2]
++	b.ne	2b
++	add		x1, x1, #1, lsl #12
++	add		x1, x1, #768
++	subs	x3, x3, #1
++	b.ne	1b
++	dsb		sy
++Lnx819j_skip_s5:
++
++	// Enable caches, MMU, ROP and JOP (keep full arm64e PAC EnIA/EnIB/EnDA/EnDB!)
+ 	MOV64   x0, SCTLR_EL1_DEFAULT
+ 	MSR_SCTLR_EL1_X0
+ 	isb		sy
+@@ -768,6 +997,34 @@ common_start:
+ 	bne		.
+ #endif /* !VMAPPLE */
+ 
++	/* NX819J Stage 6 (cold boot CPU0): MMU+PAC are ON! Write via Non-Cacheable KVA & paint Cyan band (rows 48..71) */
++	cbnz	x21, Lnx819j_skip_s6
++	mov		x17, lr
++	adr		x1, Lnx819j_msg_s6
++	bl		Lnx819j_puts_kva
++	mov		lr, x17
++	movz	x1, #0xFFFF, lsl #48
++	movk	x1, #0xFFFE, lsl #32
++	movk	x1, #0x4007, lsl #16
++	movk	x1, #0xA000
++	movz	x2, #0x9000
++	movk	x2, #0x0003, lsl #16
++	add		x1, x1, x2
++	movz	w2, #0xFFFF
++	mov		x3, #24
++3:
++	mov		x4, #1216
++4:
++	subs	x4, x4, #1
++	str		w2, [x1, x4, lsl #2]
++	b.ne	4b
++	add		x1, x1, #1, lsl #12
++	add		x1, x1, #768
++	subs	x3, x3, #1
++	b.ne	3b
++	dsb		sy
++Lnx819j_skip_s6:
++
+ #if (!CONFIG_KERNEL_INTEGRITY || (CONFIG_KERNEL_INTEGRITY && !defined(KERNEL_INTEGRITY_WT)))
+ 	/* Watchtower
+ 	 *

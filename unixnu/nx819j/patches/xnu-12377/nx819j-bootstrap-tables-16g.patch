@@ -1,0 +1,32 @@
+Subject: [PATCH] nx819j: raise 4 KiB bootstrap table pool to 48 pages and lower ZONE_MAP_VA_SIZE to 16 GiB for 6-12 GiB RAM
+
+Expanding NX819J RAM from 2 GiB to 6+ GiB inside the 7.48 GiB contiguous window at
+0x8c0000000 requires:
+1. BOOTSTRAP_TABLE_SIZE = 48 pages in pmap.h so start.s has enough L2 tables;
+2. ZONE_MAP_VA_SIZE = 16 GiB (down from 24 GiB) in zalloc.c so the 48 GiB 4K kernel
+   VA budget has +8 GiB headroom for physmap + kmem_data_shared_range + compressor.
+
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -119,7 +119,7 @@
+ /* Native 4 KiB: two roots plus up to seven L2 pages per 6 GiB mapping.
+  * The physical and virtual bases may each straddle an extra 1 GiB region.
+  */
+-#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 16)
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 18)
+ #else /* defined(ARM_LARGE_MEMORY) */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
+ #endif /* defined(ARM_LARGE_MEMORY) */
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -172,7 +172,7 @@
+ #define ZONE_MAP_VA_SIZE        (128ULL << 30)
+ #else
+ #define ZONE_MAP_MAX            (8ULL << 30)
+-#define ZONE_MAP_VA_SIZE        (24ULL << 30)
++#define ZONE_MAP_VA_SIZE        (16ULL << 30)
+ #endif
+ 
+ __enum_closed_decl(zm_len_t, uint16_t, {
