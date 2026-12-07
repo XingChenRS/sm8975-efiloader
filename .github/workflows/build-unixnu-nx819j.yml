@@ -23,6 +23,10 @@ on:
         description: "Build XNU kernel.macho on macOS-26 Xcode runner"
         type: boolean
         default: true
+      build_metal:
+        description: "Build the NX819J iOS 27 Adreno Metal addon"
+        type: boolean
+        default: false
       ipsw_url:
         description: "Optional Apple IPSW URL override (empty = profile default Apple CDN)"
         type: string
@@ -33,6 +37,64 @@ defaults:
     shell: bash
 
 jobs:
+  nx819j-metal:
+    if: ${{ inputs.build_metal && inputs.os_profile == 'ios-27.0.1-24A446' }}
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device-repo
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: f383c9fad229bee0e9b2161fd05c6eaf78bc858e
+          path: UniXNU
+      - name: Prepare pinned Metal and Mesa sources
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          git submodule update --init --depth 1 drivers/Adreno740 drivers/AdrenoMetal kits/AdrenoPM4
+          mkdir -p .cache/gpu-reference build
+          git init -q .cache/mesa-work
+          git -C .cache/mesa-work fetch --depth 1 https://github.com/chaotic-cx/mesa-mirror 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+          git -C .cache/mesa-work checkout -q FETCH_HEAD
+          git init -q .cache/gpu-reference/metal2vulkan
+          git -C .cache/gpu-reference/metal2vulkan fetch --depth 1 https://github.com/UniXNU/metal2vulkan 87a869f7fc4b73265d4812c40d8cccb6a83c7b17
+          git -C .cache/gpu-reference/metal2vulkan checkout -q FETCH_HEAD
+          cp ../device-repo/unixnu/nx819j/gpu/mesa-a850.patch patches/mesa/
+          python3 - <<'PY'
+          import json, pathlib, subprocess
+          pins = pathlib.Path('scripts/data/adreno-compiler-inputs.json')
+          plan = json.loads(pins.read_text())
+          plan['patches'].append('patches/mesa/mesa-a850.patch')
+          for patch in plan['patches']:
+              subprocess.run(['git', '-C', '.cache/mesa-work', 'apply', pathlib.Path(patch).resolve()], check=True)
+          pins.write_text(json.dumps(plan, indent=2) + '\n')
+          PY
+      - name: Build Turnip and package the Metal plugin
+        working-directory: UniXNU
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        run: |
+          set -euo pipefail
+          brew install bison glslang shaderc spirv-tools llvm ninja
+          export PATH="$(brew --prefix bison)/bin:$(brew --prefix llvm)/bin:$PATH"
+          python3 -m venv .cache/mesa-venv
+          source .cache/mesa-venv/bin/activate
+          pip install meson mako pyyaml packaging
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          python3 scripts/build-turnip-darwin.py --target ios27
+          python3 scripts/build-adreno-metal-plugin.py --target ios27 --no-replay
+          ADRENO_PLUGIN_DIR="$PWD/build/adreno-metal-plugin27" python3 scripts/make-gpu-addon.py --no-daemon --publish build/gpuaddon.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nx819j-r25-metal-ios27
+          path: |
+            UniXNU/build/gpuaddon.bin
+            UniXNU/build/adreno-metal-plugin27/trust.json
+            UniXNU/build/adreno-metal-plugin27/NativeAdrenoMetal.bundle/gpu-build.json
+          if-no-files-found: error
+
   unixnu-uefi-package:
     name: Resolve Format-2 & Build UniXNU + DarwinBoot (Linux)
     runs-on: ubuntu-latest
