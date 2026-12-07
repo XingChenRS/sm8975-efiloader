@@ -20,5 +20,6 @@ struct Nx819jHidConfig {
 
 extern "C" bool nx819j_hid_ensure_ready(void);
 extern "C" IOService *nx819j_hid_create_device(IOService *provider, const Nx819jHidConfig *cfg);
+extern "C" bool nx819j_hid_bind_event_driver(IOService *dev, bool installTouchEdge);
 extern "C" IOReturn nx819j_hid_handle_report(IOService *dev, IOMemoryDescriptor *report,
                                              uint32_t reportType = 0, IOOptionBits options = 0);

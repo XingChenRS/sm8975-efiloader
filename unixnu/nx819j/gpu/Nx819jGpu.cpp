@@ -275,20 +275,16 @@ struct ContigBuf {
 
     bool alloc(size_t bytes) {
         size_t aligned = (bytes + 0xfffu) & ~size_t(0xfffu);
-        md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-            kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous,
-            aligned, 0x00000000fffff000ULL);
+        // SM8975 DRAM lives at 36-bit 0x8C0000000; never constrain with a 32-bit physical mask!
+        md = IOBufferMemoryDescriptor::inTaskWithOptions(
+            kernel_task,
+            (IOOptionBits)(kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryMapperNone),
+            aligned, 4096u);
         if (!md) return false;
-        if (md->prepare() != kIOReturnSuccess) {
-            md->release();
-            md = nullptr;
-            return false;
-        }
         va = static_cast<uint8_t *>(md->getBytesNoCopy());
         IOByteCount segLen = 0;
-        pa = md->getPhysicalSegment(0, &segLen);
-        if (!va || !pa || segLen < aligned) {
-            md->complete();
+        pa = md->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+        if (!va || !pa || (pa & 0xfffu) != 0u || segLen < aligned) {
             md->release();
             md = nullptr;
             va = nullptr;
