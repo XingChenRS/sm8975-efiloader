@@ -24,12 +24,13 @@
 #include <string.h>
 
 #include "Nx819jGpu.h"
-extern "C" void nx819j_accelerator_start(void);
+#include "NativeAdrenoRing.h"
 #include "Nx819jGpuFwSlot.h"
 #include "Nx819jGpuInputs.h"
 #include "Nx819jRpmh.h"
 
 extern "C" void nx819j_ramoops_tail_puts(const char *s);
+extern "C" void nx819j_accelerator_start(void);
 extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                                       uint32_t *readback, uint64_t *router);
 extern "C" IOReturn armcpu_spi_mask(uint32_t intid, bool masked);
@@ -331,10 +332,9 @@ struct GmuCb2Space {
         return true;
     }
 
-    bool mapRange(uint32_t iova, uint64_t pa, size_t bytes) {
+    bool mapRange(uint32_t iova, uint64_t pa, size_t bytes, uint64_t pteFlags = 0xf03ULL) {
         // MAIR0 idx0 = NC (0x44), AP=0b00 (EL1 RWX — NEVER AP=0b01 which forces implicit PXN=1 and faults CM3 ICACHE!),
         // SH=0b11 (Inner Shareable), AF=1 (bit10), nG=1 (bit11), PXN=0, UXN=0 -> 0x0000000000000f03ULL
-        const uint64_t pteFlags = 0x0000000000000f03ULL;
         for (size_t off = 0; off < bytes; off += 4096u) {
             uint32_t va = iova + (uint32_t)off;
             uint64_t *l3 = nullptr;
@@ -1174,7 +1174,8 @@ static uint32_t pm4Type7(uint32_t opcode, uint32_t count) {
 
 // Stage-4A-5 (nx-gpu>=5): SMMU CB0 (SID 0 + LPAC SID 1) + SQE/AQE + Gen8 hw_init + Ring0 CP_ME_INIT
 // + ZAP PAS 13 + CP_SET_SECURE_MODE 0 + CP_MEM_WRITE / CP_EVENT_WRITE7 Fence Self-Test!
-bool runStage4a5CpAndZap(const GpuWin &smmu, uint32_t smmuIdr1, const GpuWin &kgsl, const GpuWin &gmu) {
+bool runStage4a5CpAndZap(const GpuWin &smmu, uint32_t smmuIdr1, const GpuWin &kgsl, const GpuWin &gmu,
+                        bool useNativeRing) {
     char buf[256];
     const uint32_t sqeLen = gNx819jGpuFwSlot.hdr.sqe_len;
     const uint32_t aqeLen = gNx819jGpuFwSlot.hdr.aqe_len;
@@ -1193,6 +1194,7 @@ bool runStage4a5CpAndZap(const GpuWin &smmu, uint32_t smmuIdr1, const GpuWin &kg
     constexpr uint32_t kVaRing = 0x00180000u;
     constexpr uint32_t kVaMemptrs = 0x00190000u;
     constexpr uint32_t kVaPwrup = 0x00194000u;
+    constexpr uint32_t kVaIb = 0x00195000u, kVaResult = 0x00196000u;
     constexpr uint32_t kRingBytes = 0x8000u; // 32 KiB = 8192 dwords
 
     if (!gGpuCb0.initTables() ||
@@ -1213,6 +1215,14 @@ bool runStage4a5CpAndZap(const GpuWin &smmu, uint32_t smmuIdr1, const GpuWin &kg
     cleanDcacheRange(gGpuMemptrsBuf.va, gGpuMemptrsBuf.size);
     cleanDcacheRange(gGpuPwrupBuf.va, gGpuPwrupBuf.size);
 
+    ContigBuf ib, result;
+    if (useNativeRing) {
+        // Normal GPU data reads fetch the IB. Only the result page is writable by the IB.
+        constexpr uint64_t xn = 3ULL << 53;
+        if (!ib.alloc(4096) || !result.alloc(4096) ||
+            !gGpuCb0.mapRange(kVaIb, ib.pa, ib.size, xn | 0xfc3) ||
+            !gGpuCb0.mapRange(kVaResult, result.pa, result.size, xn | 0xf43)) return false;
+    }
     if (!gGpuCb0.mapRange(kVaSqe, gGpuSqeBuf.pa, gGpuSqeBuf.size) ||
         !gGpuCb0.mapRange(kVaAqe, gGpuAqeBuf.pa, gGpuAqeBuf.size) ||
         !gGpuCb0.mapRange(kVaRing, gGpuRingBuf.pa, gGpuRingBuf.size) ||
@@ -1270,16 +1280,41 @@ bool runStage4a5CpAndZap(const GpuWin &smmu, uint32_t smmuIdr1, const GpuWin &kg
     gpuW64(0x00804u, kVaMemptrs);     // CP_RB_RPTR_ADDR (BR shadow @ +0)
     gpuW64(0x00808u, kVaMemptrs + 8); // CP_RB_RPTR_ADDR_BV (BV shadow @ +8)
 
+    NativeAdrenoRing nativeRing;
+    if (useNativeRing) {
+        NativeAdrenoRingIo io = {
+            const_cast<GpuWin *>(&kgsl),
+            [](void *p, uint32_t r, uint32_t v) { static_cast<GpuWin *>(p)->w32(r * 4u, v); return 0; },
+            [](void *p, uint32_t r, uint32_t *v) { *v = static_cast<GpuWin *>(p)->r32(r * 4u); return 0; },
+            [](void *) { __asm__ volatile("dsb sy" ::: "memory"); return 0; },
+            nullptr, nullptr, nullptr,
+        };
+        NativeAdrenoRingCache cache = {
+            nullptr,
+            [](void *, const volatile uint32_t *p, size_t n) { cleanDcacheRange(const_cast<const uint32_t *>(p), n); return 0; },
+            [](void *, volatile uint32_t *p, size_t n) { cleanDcacheRange(const_cast<uint32_t *>(p), n); return 0; },
+        };
+        if (nativeRing.attach(&io, &cache, gGpuRingBuf.va, kRingBytes, kVaRing,
+                              gGpuMemptrsBuf.va, gGpuMemptrsBuf.size, kVaMemptrs) != kIOReturnSuccess) return false;
+        cleanDcacheRange(gGpuMemptrsBuf.va, gGpuMemptrsBuf.size);
+        cleanDcacheRange(gGpuRingBuf.va, kRingBytes);
+    }
     gpuW(0x00815u, 1u); // CP_SQE_CNTL = START!
     const uint32_t sqeCntlRb = gpuR(0x00815u);
 
     auto *ring = reinterpret_cast<uint32_t *>(gGpuRingBuf.va);
     auto *memptrs = reinterpret_cast<uint32_t *>(gGpuMemptrsBuf.va);
     uint32_t wp = 0;
-    auto emit = [&](uint32_t w) { ring[wp++] = w; };
+    uint32_t batch[10], count = 0; // longest bootstrap packet group: THREAD_CONTROL + ME_INIT
+    auto emit = [&](uint32_t w) { if (useNativeRing) batch[count++] = w; else ring[wp++] = w; };
     auto kickAndWait = [&](uint32_t timeoutUs) -> bool {
-        cleanDcacheRange(gGpuRingBuf.va, 4096u);
-        gpuW(0x00807u, wp); // CP_RB_WPTR
+        if (useNativeRing) {
+            if (nativeRing.submitRaw(batch, count, &wp) != kIOReturnSuccess) return false;
+            count = 0;
+        } else {
+            cleanDcacheRange(gGpuRingBuf.va, 4096u);
+            gpuW(0x00807u, wp);
+        }
         const uint64_t t0 = nowUs();
         while ((nowUs() - t0) < timeoutUs) {
             cleanDcacheRange(gGpuMemptrsBuf.va, 256u);
@@ -1408,7 +1443,26 @@ bool runStage4a5CpAndZap(const GpuWin &smmu, uint32_t smmuIdr1, const GpuWin &kg
              fenceOk, testVal0, testVal1, rbbmSt, int0, cpGlb, sqePcBr, cb0Fsr, cb0Far,
              gmu.r32(NX819J_GMU_G2H_INTR_INFO));
     gpuLog(buf);
-    return apRc == 0 && secExitOk && meInitOk && fenceOk && testVal0 == 0x12345678u && testVal1 == 0xfeedfaceu;
+    if (!(apRc == 0 && secExitOk && meInitOk && fenceOk && testVal0 == 0x12345678u && testVal1 == 0xfeedfaceu))
+        return false;
+    if (!useNativeRing) return true;
+
+    // A kernel-owned, read-only command buffer writes a different CB0 page through the IB path.
+    constexpr uint32_t token = 0x4e583235;
+    const uint32_t write[] = {pm4Type7(0x3d, 3), kVaResult, 0, token};
+    memcpy(ib.va, write, sizeof(write));
+    cleanDcacheRange(ib.va, sizeof(write));
+    const uint32_t indirect[] = {pm4Type7(0x3f, 3), kVaIb, 0, 4};
+    uint32_t fence = 0, observed = 0;
+    IOReturn submit = nativeRing.submit(indirect, 4, &fence);
+    NativeAdrenoRingClock clock = {nullptr, [](void *) { return nowUs(); }, [](void *) { IODelay(50); return 0; }};
+    const bool retired = !submit && nativeRing.wait(fence, &clock, 250000, &observed) == NativeAdrenoRingFenceComplete;
+    cleanDcacheRange(result.va, sizeof(token));
+    const uint32_t pixel = *reinterpret_cast<volatile uint32_t *>(result.va);
+    snprintf(buf, sizeof(buf), "[nx-gpu] R25 IB submit=%x fence=%u/%u data=%08x fsr=%08x\n",
+             (unsigned)submit, fence, observed, pixel, smmu.r32(cb0Off + 0x58));
+    gpuLog(buf);
+    return retired && observed == fence && pixel == token;
 }
 
 bool runStage4a3GmuColdStart(const GpuWin &smmu, uint32_t idr1,
@@ -1844,7 +1898,7 @@ void gpuBringupThread(void *arg, wait_result_t) {
         if (level >= 4u && gmuOk) {
             const bool gxOk = runStage4a4HfiAndGxOn(gmu, rscc, gxclk, kgsl, cxMisc);
             if (level >= 5u && gxOk) {
-                if (runStage4a5CpAndZap(smmu, smmuIdr1, kgsl, gmu) && level >= 6u)
+                if (runStage4a5CpAndZap(smmu, smmuIdr1, kgsl, gmu, level >= 7u) && level >= 6u)
                     nx819j_accelerator_start();
             }
         }
