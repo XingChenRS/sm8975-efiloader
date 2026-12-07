@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 XingChenRS <https://github.com/XingChenRS>
 #include "GeniSpi.h"
 
 static uint32_t rd(struct geni_spi *s, uint32_t reg) { return s->se.rd(s->se.ctx, reg); }

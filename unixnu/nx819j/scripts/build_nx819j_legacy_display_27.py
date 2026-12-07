@@ -330,7 +330,8 @@ def main() -> int:
 
     leaves = " ".join(f"LEAF({i})" for i in ipad_abi["leaves"])
     inst_size = fb_cls["size"]
-    header = f"""// SPDX-License-Identifier: BSD-2-Clause-Patent
+    header = f"""// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 XingChenRS <https://github.com/XingChenRS>
 // Generated for iPhone17,2 (24A446) IOMobileFramebufferLegacy
 #pragma once
 #include <IOKit/IOService.h>
@@ -618,7 +619,8 @@ public:
         shutil.rmtree(a850_stage)
     shutil.copytree(ring_src, a850_dir, ignore=shutil.ignore_patterns(".git", "tests", "docs"))
     a850_metal_dir.mkdir(parents=True, exist_ok=True)
-    (a850_metal_dir / "OriginalAcceleratorABI.h").write_text(r"""// SPDX-License-Identifier: MIT
+    (a850_metal_dir / "OriginalAcceleratorABI.h").write_text(r"""// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 XingChenRS <https://github.com/XingChenRS>
 #pragma once
 #include <IOKit/IOService.h>
 class IOAcceleratorES : public IOService {
@@ -767,7 +769,8 @@ static_assert(sizeof(IOService) == 136 && sizeof(IOAcceleratorES) == 136, "IOAcc
 
     # Support + clean no-op stubs for board peripherals not yet linked in Stage 2 (Adreno/Touch/Audio/WiFi/BT)
     support = out_dir / "LegacyDisplaySupport27.cpp"
-    support.write_text(r"""// SPDX-License-Identifier: BSD-2-Clause-Patent
+    support.write_text(r"""// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 XingChenRS <https://github.com/XingChenRS>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/task.h>
 #include <libkern/libkern.h>

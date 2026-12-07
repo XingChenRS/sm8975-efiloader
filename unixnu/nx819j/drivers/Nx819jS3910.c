@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 XingChenRS <https://github.com/XingChenRS>
 // Synaptics TouchComm (TCM v1 & v2) SPI driver adapted for NX819J (RedMagic 12, SM8975).
 // Supports both HBP controllers (LBP switch) and standard on-controller TCM firmware.
 #include "Nx819jS3910.h"

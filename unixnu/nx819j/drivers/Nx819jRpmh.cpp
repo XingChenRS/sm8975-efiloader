@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 XingChenRS <https://github.com/XingChenRS>
 // Shared SM8975 (Hawi) RPMh CMD-DB + apps_rsc DRV-2 (0x18920000, RSC v4.5) active AMC client.
 // Register layout verified against Linux drivers/soc/qcom/rpmh-rsc.c (rpmh_rsc_reg_offset_ver_3_0,
 // used for all RSC major >= 3) and SM8975 vendor_boot_a.img DTB[0]:

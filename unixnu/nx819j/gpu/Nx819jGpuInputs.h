@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 XingChenRS <https://github.com/XingChenRS>
 // RedMagic 12 (NX819J, Qualcomm SM8975 / Hawi) Adreno 850v2 (gen8-11-1) hardware inputs.
 // All physical windows, GICv3.1 ESPI INTIDs, GCC/GPUCC/GXCLKCTL offsets, QFPROM speed-bin,
 // ZAP reserved-memory, SMMU-v500, and Gen8 GMU/HFI registers verified directly from:

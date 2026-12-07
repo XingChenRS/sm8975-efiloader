@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 XingChenRS <https://github.com/XingChenRS>
 // Shared SM8975 (Hawi) RPMh CMD-DB + apps_rsc DRV-2 (0x18920000, RSC v4.5) active AMC client.
 // Used by both Stage-3 Touch (L4B_E0 1.8V, L14B_E0 3.2V) and Stage-4A Adreno 850v2 GPU.
 #pragma once

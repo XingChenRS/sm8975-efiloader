@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 XingChenRS <https://github.com/XingChenRS>
 // NX819J (RedMagic 12, SM8975) Stage-3 Input & Hardware Bring-Up (R14):
 //   1. Physical Side Buttons published via runtime-adopted IOHIDDevice (Consumer Control):
 //      - SPMI v8 observer (0x0c400000 / 0x0c403000 / 0x0c4c0000) -> pon_hlos@1300 (PPID 0x013):

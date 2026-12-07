@@ -1,6 +1,8 @@
 # SM8975 / Qcom Unified EFI Loader
 
 > **Author / Signature**: `mistyluna&sd nw group`  
+> **Copyright**: Copyright (C) 2026 [XingChenRS](https://github.com/XingChenRS)  
+> **License**: GNU AGPL-3.0-only. See [LICENSE](LICENSE). Third-party files and the XNU patches keep the licenses named there.  
 > **Architecture**: Unified single-image EDK2 UEFI Application (`BootMenu.efi`) + Per-target Resident Driver (`MemPatchDrv.efi`)  
 > **Storage Policy**: All custom payloads live strictly inside `qmcs` (4K-sector FAT12); `persist` is never modified; standard UEFI `BootOrder`/`BootNext` maintenance is controlled per target via `enable_nvram_persist`, with zero signing/provisioning logic compiled into EFI binaries.
 

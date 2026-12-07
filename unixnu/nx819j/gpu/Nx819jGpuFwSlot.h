@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 XingChenRS <https://github.com/XingChenRS>
 // Local-injection firmware container for SM8975 Adreno 850v2 (gen81100_*).
 // Keeps proprietary Qualcomm vendor blobs OUT of git while allowing tools/inject_gpu_fw.py
 // to pack gen81100_{gmu.bin,sqe.fw,aqe.fw,zap.mbn} directly into kernel.macho before flash.
