@@ -1,6 +1,6 @@
 # UniXNU Stage-2 (`launchd` / `SpringBoard`) 与 SM8975 (`Adreno 850v2`) GPU 实证知识库 (`UNIXNU_STAGE2_TO_GPU_KB.md`)
 
-> **最后更新**：2026-12-07（分支 `multiboot-dev`，**R23 点亮 `GX ON`、R24 一次全绿通关 Stage-4A-5 `CP_ME_INIT + ZAP + DMA Fence`**，并完成 **R25 Stage-4B `Adreno830` / `iPhone17,2` `IOAcceleratorES` / `AdrenoMetal` 精确适配审计**）  
+> **最后更新**：2026-12-07（分支 `multiboot-dev`，**R26d 实机通关 Stage-4B：Adreno 850v2 (`0x44051401`, UBWC 7.0, 18 MiB GMEM, IO-Coherence `v9a=16/16 v9b=16/16`) 原生 Metal 硬件渲染已点亮，`backboardd` + `cameracaptured` + `SpringBoard` 全部零故障运行并完成真实 GPU 渲染提交 `sub=5/5`！**）  
 > **方法论**：严格区分 **[本机实测]**（NX819J 真机日志或本地原厂镜像提取）、**[上游实证]**（`UniXNU/UniXNU-sheng`、`Shad0w23333/Adreno830`、`IssacL04/UniXNU-Pagani-Drivers`、`lenzhang/UniXNU-xiaomipad8pro`、`ShueiTsuki/data-a-live`、主线 Linux 7.4+）、**[推断/待实机验证]**。**凡遇简单判断无法解决的卡点，立即停止硬撞，先调研社区与原厂证据再出手，并实时更新本库与清理过时内容。**
 
 ---
@@ -81,7 +81,7 @@
 | :--- | :--- | :--- | :--- |
 | **GPU 型号 / 兼容串** | `Adreno 840` (`gen8`) | **`Adreno850v2`**<br>`qcom,adreno-gpu-gen8-11-1`（v1 为 `gen8-11-0`） | **同属 `a8xx` / `0x4405` Gen8 家族**，不是全新架构断代！ |
 | **`qcom,chipid`** | `0x44050a31` | **`0x44051401`**（v1 `0x44051400`；上游补丁另有 `0x44051431` 变体） | 仅需在 Mesa `fd_dev_info` / Turnip 与内核表注册 `0x44051401`（注意上游报道 A850 的 cat4/SFU repeat 编码微调） |
-| **Slice / GMEM / UBWC** | 3-slice, `18 MiB` GMEM | **3-slice**（实测 `gpu-0-0..gpu-2-2` 9 温区）、**`qcom,ubwc-mode = 6` (UBWC 6.0)**、`min-access-length = 0x20` (32B) | 与 A840 同为 3-slice；UBWC 6.0 与 MAL 32B 需和 Linux 7.4+ `drm/msm` `a8xx` 对齐 |
+| **Slice / GMEM / UBWC** | 3-slice, `18 MiB` GMEM | **3-slice**（实测 `gpu-0-0..gpu-2-2` 9 温区）、**`18 MiB` GMEM** (`RB_GC_GMEM_PROTECT=0x12000000`)、**UBWC 7.0**（主线 Linux `ubwc_config.c` `qcom,hawi = ubwc_7_0_hbb16`: `mode=6, yuvnotcomptofc=1<<6, hbb=16`）、`min-access-length = 32B`、`CP_MULTIDRAW_CNTL (0x84a)=1`、A850 `PIPE_BV` 需屏蔽虚假 `RTWROVF (bit 23)`；**R26d 实机验证硬件双向 IO-Coherence `v9a=16/16, v9b=16/16` 全绿 (`OwnedCoherent lvl=2`)** | R26d 已全数合入并通过真机 Metal 渲染验证 |
 | **KGSL / RSCC / GPUCC** | `0x03d00000` 系 | `kgsl`: `0x03d00000` (`0x40000`)<br>`rscc`: `0x03d50000` (`0x10000`)<br>`cx_dbgc`: `0x03d61000` (`0x3000`)<br>`gpucc`: `0x03d90000` (`0x10000`)<br>`cx_misc`: `0x03d9e000` (`0x2000`) | 地址布局与 SM8750/SM8850 Gen8 高度一致 |
 | **GMU (`qcom,gen8-gmu`)** | `qcom,gen8-gmu` | `gmu`: **`0x03d37000` (`0x68000`)**<br>`gmu_ao_blk_dec2`: **`0x03d40000` (`0x10000`)**<br>`gxclkctl`: **`0x03d64000` (`0x6000`, `GX_GDSCR=0x4024`)**<br>`zap`: **`0x9959c000` (`0x4000`)**；实测 **`speedbin=0x150`**；**`GMU_GENERAL_10` 必须写 `0x080b0100`**（`ADRENO_GMU_REV(8,11,1)` → `gen81100_gmu.bin` `0x9b84` 命中 `tbl 0x1d874`, `pll_type=7` = Hawi Taycan EHA-T `0xa5c400e7/0a806160/f51dea20`）<br>**SM8975 专属三轨电源域与时钟（R16-A 全绿）**：RPMh 投 `gmxc.lvl (0x300d0)` + `mx.lvl (0x30010)` + `cx.lvl (0x30000)` → `CX_GDSC (0x9080)` + `MXG_GDSC (0x961c)` + `GPU_CC_PLL0 (788MHz)` + `CX_GMU_CLK (08002001)`<br>**R18–R24 全栈实测通关**：<br>• R18：CB2 PTE `0x0f03` 加载 `gen81100_gmu.bin` (`ver=50060020/50000039/20070001`) → GMU CM3 4.7ms 冷启动 `fw_ok=1 hfi_ok=1`；<br>• R23 (`dumps/unixnu_r23a_gpu4_ramoops.txt`)：HFI `M1..M9` 全 `ACK=0` + **`oob=1` + `gx_on=1` + `gx_gdsc=80223800` + `gxpll=e0000005` + `rbbm=00000001/00000018`**；<br>• R24 (`dumps/unixnu_r24a_gpu5_ramoops.txt`)：SMMU CB0 (`SID 0+1`) + `CP_SMMU_APERTURE(0)=0` + `SQE/AQE` + `CP_ME_INIT (rp=10/10 bv=10)` + **`ZAP PAS 13 (0/0)` + `CP_SET_SECURE_MODE 0`** + **`CP_MEM_WRITE/CP_EVENT_WRITE7` 实机 DMA 写回 `12345678/feedface`**（零故障）！<br>**实测 `cmd-db` 与 `vendor_boot` DTB[0] 表**：`gfx.lvl=30050`, `gmxc.lvl=300d0`, `cx.lvl=30000`, `mx.lvl=30010`；`SH0=50004(u=10600000,w=128,v=1)`, `MC0=50000(u=5300000,w=16,v=0)`, `ACV=5007c(u=1,w=0,v=13)`, `CN0=50038(u=140000,w=4,v=5)`；`pwrlevels-0` 20 档 (`125..1025 MHz`)；`qcom,gmu-freq-table`: `556/788/825/880/917 MHz`；`qcom,bus-table-ddr`: 12 档 (`0..20832031 kBps`) | **Stage-4A 100% 通关**；直接按 §2.5 进入 Stage-4B |
 | **GPU SMMU** | `qsmmu-v500` | **`0x03da0000` (`0x40000`)**，**R14-A 实测 `scr0=00200406 idr0=4d017e18 idr1=40000015 idr2=00005511 smrg=24 cb=21 active_smr=0000`** (`global_pages=32`, CB2=`0x22000`)<br>SID：`gfx3d_user=0`, `gfx3d_lpac=1`, `gfx3d_secure=2`, `gmu=5` | 空闲零冲突，直接建 CB2 (`SID 5`) 4K AArch64 页表 |
@@ -96,28 +96,20 @@
      - 硬件验证按 `data-a-live` 实证分级：先在 `images/super.img` 提取 `gen81100` GMU/ZAP 签名固件，按 S1–S15（上电 → GMU HFI → ZAP → SMMU → CP Ring → 简单 Clear/Triangle）逐级打通。
    - **Stage-4B（极致性能与 120 Hz 低内存）**：待 Stage-4A 跑稳且内核 `NativeAdrenoABI v2` 成熟后，再将 `UniXNU/NativeMetal` 的 `pm4-a740` 后端扩展为 `pm4-a850`，切换至零 Vulkan/Turnip 的纯原生 `NativeAdrenoMetalV2.bundle`。
 
-### 2.5 Stage-4B 实证接力清单（R25 `Adreno830` + `AGXAccelerator` + R26 `AdrenoMetal`，已完成逐行审计）
+### 2.5 Stage-4B 实机通关纪要（R25–R26d 已全绿验证，R27 进阶优化清单）
 
-1. **`iPhone17,2` (`24A446`) `IOAcceleratorES` 精确 ABI**（**[本机实测]** 提取自 R24 `kernel.macho`，`collection_slide=0x1f000000000`，可直接写入 `ioaccelerator-base-abi-24A446-iphone17.json`）：
-   - `metaclass` (`IOAcceleratorES::gMetaClass`): **`0xfffffe000b952818`**（滑后 `0xfffffff00b952818`）
-   - `protected_compatible_constructor_aliases` (`C2`): **`0xfffffe000a04e610`**（别名 `0xfffffe000a04e648`，写入签名 vtable `0xfffffff0082984a0`）
-   - `nondeleting_destructor` (`D2`): **`0xfffffe000a04e680`**（尾调 `IOService::D2`）
-   - `get_meta_class`: **`0xfffffe000a04e6f0`**；`instance_bytes = 136 (0x88)`；`virtual_entries = 168`；`operational_overrides = []`（纯 `IOService` 零覆写子类）。
-2. **`Shad0w23333/Adreno830` 嫁接至 SM8975 的 6 处精确差异**（**[上游实证]** 逐行审计确认）：
-   - **GICv3.1 ESPI 放行**：`Adreno830Start.cpp:922,1241` 原仅校验 `32 <= intid < 1020`，必须同时放行 `4096 <= intid < 5120`（我方 `ArmCpu.cpp` 已具备完整 ESPI 支持；且默认 `annibale` 档位不依赖 GPU/GMU/SMMU IRQ，可先轮询通关 S0–S10 再开 `irq=1`）。
-   - **GMU Chip ID**：`Adreno830Start.cpp:1517` `bindGmu()` 默认用 SM8750 `A830_GMU_CHIPID`，必须改为 **`0x080b0100u`** (`gen8-11-1`)。
-   - **SM8975 电源/时钟**：`platform/sm8750/Sm8750GpuPower.c`（+ `Sm8750Rpmh.c` `Sm8750RpmhHostRails` 补 `gmxc.lvl`）替换为已实机验通的 SM8975 Hawi 上电序列（`CX_GDSC 0x9080` + `MXG_GDSC 0x961c` + `PLL0 788MHz` + `GmuRcg=0x100` + `HubRcg 0x93f0=0x505` + `GCC 0x7101c/0x7d000`）。
-   - **频率表绕过 SM8750 硬编码**：`A830Votes.cpp:19,348` 在 `annibale && maxlevel==0` 时强制校验 SM8750 的 `{160, 222, 342}` MHz 三档；将 `knobs.maxlevel` 设为 `16`（启用 `A830VotesFullTable`）即可直接使用 SM8975 `pwrlevels-0`（`A830Votes::gxSecondary` 已自动优先选 `gmxc.lvl`）。
-   - **UBWC 6.0**：`A830Cp.cpp:232` `switch(config.ubwc_mode)` 目前只写到 `case 5`，需核对主线 Linux `a8xx_gpu.c` 为 SM8975 **`ubwc_mode = 6`** 补 `case 6:`。
-   - **SMEM `soc_id`、QFPROM speedbin 与固件槽**：核对 SM8975 `d->soc.id` 与 QFPROM `0x140 >> 19 & 0x1ff`（`bit_offset=19`，原代码硬编码传 `0`），并将 `Adreno830Board` 4 份固件指向 `gNx819jGpuFwSlot` 保持零闭源固件入库。
-3. **`xnu-12377` 必合 GPU 补丁（均已在 `UniXNU/UniXNU` `patches/xnu-12377/` 现成存在）**：
-   - `zzx-pmap-sync-64bit-pa.patch`：**SM8975 36-bit DRAM (`0x8C0000000`) 必打！** 修复 `pmap_sync_page_attributes_phys` 中 `(pp << PAGE_SHIFT)` 32 位移位丢高位导致 BO/IOSurface 刷缓存触发 `phystokv` 拒绝。
-   - `zzw-native-adreno-sandbox-grant.patch`（+ `zzwb-native-sandbox-grant-set-properties.patch`）：放行 `NativeSandboxGrantProcess` 名单访问 `AGXAccelerator`。
-   - `zzy-native-gpu-addon-mount.patch`：支持 `gpu-addon=1` 挂载 `NativeAdrenoMetal.bundle`（注意核查第 308 行 lower 可见校验路径 `/System/Library/Extensions/AGXMetalA10.bundle` 在 `iPhone17,2` 是否需改为 `AGXMetalG17P.bundle` 或存在目录）。
-4. **用户态 `AdrenoMetal` (`ios27` arm64e) 流水线**：
-   - 固定 Mesa 基线：`85fda3b36405bcaea8bffc64aa4f2651dc90770d`（需确认/在 `src/freedreno/common/freedreno_devices.py` 增补 `0x44051401` `Adreno 850v2` 条目）；
-   - 构建命令：`build-turnip-darwin.py --target ios27` → `build-adreno-metal-plugin.py --target ios27` → `ADRENO_PLUGIN_DIR=build/adreno-metal-plugin27 make-gpu-addon.py --publish --no-daemon build/gpuaddon.bin`；
-   - 将 `trust.json` 中的 `NativeAdrenoMetal` + `libvulkan_freedreno.dylib` CDHash 合入 `owner-trust.bundle`，通过 `./unixnu build payload --gpu-addon` 打包并启用 `gpu-addon=1`。
+- **R26d 已实机验证通过的完整原生 Metal 链路**（证据：[`dumps/unixnu_r26d_metal_ramoops.txt`](../dumps/unixnu_r26d_metal_ramoops.txt) 与 [`dumps/unixnu_r26d_gpuscanout_ramoops.txt`](../dumps/unixnu_r26d_gpuscanout_ramoops.txt)）：
+  1. **内核 `Adreno830` ABI v2 + `ArmSmmu4K` (`e923329e`) + `AdrenoPM4`**：
+     - 保留 SM8975 已验证的 Stage-1..4A-4（RPMh 三轨 + `gpucc-hawi` + SMMU CB2 GMU + HFI `M1..M9` @ `422 MHz` / DDR 5 + `OOB_GPU` + `GX ON`），在 Stage-4B 避开 CB2（`cb_gmu=4, slot_gmu=4, sid_gmu=7` 哑参）拉起 `NativeAdrenoGpuContext` (`va=16GiB, in=34b, out=36b, pool=384MiB` WB 缓存池)；
+     - 适配 A850v2 硬件差异：`GpuSqeBytes=0x40000` (256 KiB)、`GpuAqeBytes=0x10000` (64 KiB)、`GpuGmemBytes=0x1200000` (18 MiB)、UBWC 7.0 (`mode=6, yuvnotcomptofc=1<<6`)、`CP_MULTIDRAW_CNTL=1`、屏蔽 `PIPE_BV` `RTWROVF (bit 23)`；
+     - **`Stage-4B SELFTEST`**：`CP_MEM_WRITE("NX26")` + `A830Fence` 首次即通 (`sub=0 wait=0 fence=1/1 val=4e583236`)；
+     - **硬件 IO-Coherence 实测**：`Stage-4B COH: v9a=16/16 v9b=16/16 -> lvl=2 wc=0`，通告 `NativeAdrenoParamsOwnedCoherent (2)` + `NativeAdrenoDeviceCachedCoherent`，并将 `NativeAdrenoVm::attributes` 自有 BO 统一升 WB+IS（匹配 Turnip `tu_knl_darwin.cc` 契约）；
+     - **4 模块 `owner-trust.bundle`**：AMFI 4/4 加载通过；`AGXAccelerator` (`MetalPluginName=NativeAdrenoMetal`, `NativeSandboxGrantAll=true`) 实机发布。
+  2. **用户态真机结果**：`backboardd` + `cameracaptured` + `SpringBoard` 全部零故障打开 `AGXDeviceUserClient` (`opens=6, g=6, b=0`)，完成真实 Vulkan/Metal GPU 提交 **`sub=5/5`**，`fsr=00000400`（零 SMMU 缺页），`PANICS: 0, exc=0`！
+- **R27 进阶性能与体验方向**：
+  1. 排查 `NativeGOPPresenter` (`sheng-fb-gpu=1`) `P2 0xe00002d8 (kIOReturnNotReady)`，打通 GPU 直出 1216×2688 扫屏以消除每帧 13 MiB CPU `memcpy`；
+  2. 启用 GICv3.1 `ESPI 4460` (`kgsl_3d0_irq`) 硬件中断替代 `A830Fence` 轮询，并接入 `A830Dcvs` + TSENS 温控动态变频（422→693+ MHz 负载升频、空闲降频）；
+  3. 触控从高频轮询切至 `ESPI`/GPIO 中断驱动进一步降功耗。
 
 ---
 
