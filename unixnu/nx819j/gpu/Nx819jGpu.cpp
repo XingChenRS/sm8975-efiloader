@@ -7,7 +7,10 @@
 //   2 = Stage-4A-2b: GCC clocks + GPUCC CX_GDSC + GPU_CC_PLL0 (Taycan EHA-T 788 MHz) + GMU_RCG +
 //       all critical CBCRs + SMMU v500 scan + live GMU/RSCC/CX_MISC/GX_GDSCR readback + ESPI 4464/4465
 //   3 = Stage-4A-3: all of level 2 + SMMU CB2 (SID 5, 4K AArch64 page tables for GMU DDR/PERSIST/LOG/HFI)
-//       + gen81100_gmu.bin TCM/DDR load + Gen8 CM3 cold-start (B1..B8) + HFI_CTRL_INIT ready check!
+//       + gen81100_gmu.bin TCM/DDR load + Gen8 CM3 cold-start (B1..B8) + HFI_CTRL_INIT ready check
+//   4 = Stage-4A-4: all of level 3 + SCM GPU_INIT_REGS + host CN0 vote + Gen8 HFI startup (M1 perf table,
+//       M2 BW table, M5 IFPC=0, M6 CORE_FW_START, M8 START, M9 GX_BW_PERF_VOTE) + OOB_GPU_SET +
+//       GX GDSC power-on confirmation + live RBBM_STATUS silicon readback!
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
@@ -419,7 +422,418 @@ static bool gpuFwMagicMatch(const volatile char *m) {
     return m[15] == '\0';
 }
 
-void runStage4a3GmuColdStart(const GpuWin &smmu, uint32_t idr1,
+// --- Stage-4A-4 helpers: SCM GPU_INIT_REGS, cmd-db ARC/BCM parser, Gen8 HFI transport & M1..M9 + OOB_GPU ---
+struct ArcLevels {
+    uint32_t addr = 0;
+    uint16_t vlvl[16] = {};
+    uint32_t count = 0;
+};
+
+struct BcmInfo {
+    uint32_t addr = 0;
+    uint32_t unit = 0;
+    uint16_t width = 0;
+    uint8_t vcd = 0;
+    bool ok = false;
+};
+
+bool loadArcLevels(const char *name, ArcLevels *out) {
+    uint8_t aux[32] = {};
+    uint32_t auxLen = 0;
+    if (nx819j_cmddb_find(name, &out->addr, nullptr, aux, sizeof(aux), &auxLen) != 0) return false;
+    out->count = 0;
+    for (uint32_t i = 0; i + 1u < auxLen && i < 32u && out->count < 16u; i += 2u) {
+        uint16_t v = (uint16_t)(aux[i] | ((uint16_t)aux[i + 1u] << 8));
+        if (i > 0u && v == 0u) break;
+        out->vlvl[out->count++] = v;
+    }
+    return out->count > 0u;
+}
+
+bool loadBcmInfo(const char *name, BcmInfo *out) {
+    uint8_t aux[16] = {};
+    uint32_t auxLen = 0;
+    if (nx819j_cmddb_find(name, &out->addr, nullptr, aux, sizeof(aux), &auxLen) != 0) return false;
+    out->unit = (auxLen >= 4u) ? (uint32_t)(aux[0] | (aux[1] << 8) | (aux[2] << 16) | (aux[3] << 24)) : 0u;
+    out->width = (auxLen >= 6u) ? (uint16_t)(aux[4] | (aux[5] << 8)) : 0u;
+    out->vcd = (auxLen >= 7u) ? aux[6] : 0u;
+    out->ok = true;
+    return true;
+}
+
+static uint32_t encodeArcVote(const ArcLevels &pri, const ArcLevels &sec, uint32_t targetVlvl) {
+    uint32_t k = 0;
+    while (k + 1u < pri.count && pri.vlvl[k] < targetVlvl) ++k;
+    const uint32_t cur = pri.vlvl[k];
+    uint32_t j = 0;
+    while (j + 1u < sec.count && sec.vlvl[j] < cur) ++j;
+    return ((cur & 0xffffu) << 16) | ((j & 0xffu) << 8) | (k & 0xffu);
+}
+
+static uint32_t encodeDepVote(const ArcLevels &mx, uint32_t targetVlvl) {
+    uint32_t j = 0;
+    while (j + 1u < mx.count && mx.vlvl[j] < targetVlvl) ++j;
+    return 0xffffc000u | ((j & 0x3fu) << 8) | 0xffu;
+}
+
+static uint32_t bcmTcsCmd(uint32_t commit, uint32_t valid, uint32_t x, uint32_t y) {
+    return ((commit & 1u) << 30) | ((valid & 1u) << 29) | ((x & 0x3fffu) << 14) | (y & 0x3fffu);
+}
+
+static void rawSmc8(uint64_t r[8]) {
+    register uint64_t x0 __asm__("x0") = r[0];
+    register uint64_t x1 __asm__("x1") = r[1];
+    register uint64_t x2 __asm__("x2") = r[2];
+    register uint64_t x3 __asm__("x3") = r[3];
+    register uint64_t x4 __asm__("x4") = r[4];
+    register uint64_t x5 __asm__("x5") = r[5];
+    register uint64_t x6 __asm__("x6") = r[6];
+    register uint64_t x7 __asm__("x7") = r[7];
+    __asm__ volatile("smc #0"
+                     : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
+                     :
+                     : "memory");
+    r[0] = x0; r[1] = x1; r[2] = x2; r[3] = x3;
+    r[4] = x4; r[5] = x5; r[6] = x6; r[7] = x7;
+}
+
+int64_t scmGpuInitRegs(uint32_t reqMask, uint32_t *outCalls) {
+    // SM8750_SCM_GPU_INIT_REGS = 0x42002801 (yielding SMC64 SiP svc=0x28 cmd=0x01), 1 value arg
+    uint32_t calls = 0;
+    for (int busyTry = 0; busyTry < 5; ++busyTry) {
+        uint64_t cur[8] = {0x42002801ULL, 1ULL, (uint64_t)reqMask, 0, 0, 0, 0, 0};
+        for (int iter = 0; iter < 128; ++iter) {
+            uint64_t regs[8];
+            for (int i = 0; i < 8; ++i) regs[i] = cur[i];
+            rawSmc8(regs);
+            ++calls;
+            const int64_t x0 = (int64_t)regs[0];
+            if (x0 == 1) { // INTERRUPTED
+                cur[0] = 1ULL;
+                cur[6] = regs[6];
+                continue;
+            }
+            if (x0 == 2) { // WAITQ_SLEEP
+                const uint32_t callCtx = (uint32_t)regs[2];
+                for (int w = 0; w < 200; ++w) {
+                    uint64_t wq[8] = {0xc2002403ULL, 0, 0, 0, 0, 0, 0, 0};
+                    rawSmc8(wq);
+                    ++calls;
+                    if (wq[0] == 0ULL) break;
+                    IODelay(1000);
+                }
+                cur[0] = 0x42002402ULL; // WAITQ_RESUME
+                cur[1] = 1ULL;
+                cur[2] = callCtx;
+                cur[3] = cur[4] = cur[5] = cur[6] = cur[7] = 0;
+                continue;
+            }
+            if (x0 == -12) { // EBUSY
+                IOSleep(30);
+                break;
+            }
+            if (outCalls) *outCalls = calls;
+            return x0;
+        }
+    }
+    if (outCalls) *outCalls = calls;
+    return -12;
+}
+
+static uint32_t hfiHdr(uint8_t id, uint8_t type, uint8_t dwords, uint16_t seq) {
+    return (uint32_t)id | ((uint32_t)dwords << 8) | (((uint32_t)type & 0xfu) << 16) | (((uint32_t)seq & 0xfffu) << 20);
+}
+
+struct HfiClient {
+    const GpuWin *gmu = nullptr;
+    uint32_t *base = nullptr;
+    uint16_t seq = 0;
+
+    uint32_t *qhdr(uint32_t q) const { return base + 6u + q * 12u; }
+    uint32_t *qring(uint32_t q) const { return base + (0x1000u + q * 0x1000u) / 4u; }
+
+    void syncCache() const { cleanDcacheRange(base, NX819J_GMU_HFI_BYTES); }
+
+    bool sendAndWaitAck(uint8_t id, const uint32_t *payload, uint32_t payloadDwords,
+                        uint32_t *outAckW2, uint32_t *outAckW3, uint32_t *outF2hErr, uint32_t *outInfo) {
+        if (outAckW2) *outAckW2 = 0xffffffffu;
+        if (outAckW3) *outAckW3 = 0xffffffffu;
+        if (outF2hErr) *outF2hErr = 0u;
+        if (outInfo) *outInfo = 0u;
+
+        syncCache();
+        uint32_t *ch = qhdr(0u);
+        uint32_t *cr = qring(0u);
+        uint32_t wr = ch[11];
+        const uint32_t rd = ch[10];
+        const uint32_t total = payloadDwords + 1u;
+        const uint32_t aligned = (total + 3u) & ~3u;
+        if (wr >= 1024u || rd >= 1024u || (wr & 3u) != 0u) return false;
+        if (((rd + 1024u - wr - 1u) % 1024u) < aligned) return false;
+
+        seq = (uint16_t)((seq + 1u) & 0xfffu);
+        if (seq == 0u) seq = 1u;
+        const uint32_t hdr = hfiHdr(id, 0u, (uint8_t)total, seq);
+        cr[wr] = hdr;
+        wr = (wr + 1u) % 1024u;
+        for (uint32_t i = 0; i < payloadDwords; ++i) {
+            cr[wr] = payload[i];
+            wr = (wr + 1u) % 1024u;
+        }
+        for (uint32_t i = total; i < aligned; ++i) {
+            cr[wr] = 0xfafafafau;
+            wr = (wr + 1u) % 1024u;
+        }
+        syncCache();
+        ch[11] = wr; // WRITE_INDEX
+        syncCache();
+        gmu->w32(NX819J_GMU_H2G_INTR_SET, 1u); // HFI doorbell
+
+        const uint64_t t0 = nowUs();
+        while ((nowUs() - t0) < 1000000ull) {
+            const uint32_t info = gmu->r32(NX819J_GMU_G2H_INTR_INFO);
+            if (outInfo) *outInfo = info;
+            if (info & (1u << 15)) return false; // CM3 fault
+            const uint32_t clr = info & ((1u << 0) | (1u << 2));
+            if (clr) gmu->w32(NX819J_GMU_G2H_INTR_CLR, clr);
+
+            syncCache();
+            uint32_t *mh = qhdr(1u);
+            uint32_t *mr = qring(1u);
+            while (mh[10] != mh[11]) {
+                uint32_t mrd = mh[10];
+                const uint32_t mwr = mh[11];
+                if (mrd >= 1024u || mwr >= 1024u) return false;
+                const uint32_t first = mr[mrd];
+                const uint32_t sz = (first >> 8) & 0xffu;
+                const uint32_t avail = (mwr + 1024u - mrd) % 1024u;
+                if (sz == 0u || sz > avail) return false;
+                uint32_t words[32] = {};
+                for (uint32_t i = 0; i < sz; ++i) {
+                    if (i < 32u) words[i] = mr[mrd];
+                    mrd = (mrd + 1u) % 1024u;
+                }
+                mrd = ((mrd + 3u) & ~3u) % 1024u;
+                mh[10] = mrd;
+                syncCache();
+
+                const uint32_t mtype = (first >> 16) & 0xfu;
+                const uint32_t mid = first & 0xffu;
+                if (mtype == 1u && sz >= 2u && ((words[1] & ~(1u << 19)) == (hdr & ~(1u << 19)))) {
+                    if (outAckW2) *outAckW2 = (sz > 2u) ? words[2] : 0u;
+                    if (outAckW3) *outAckW3 = (sz > 3u) ? words[3] : 0u;
+                    return true;
+                }
+                if (mtype == 0u && mid == 100u) { // F2H_ERR
+                    if (outF2hErr) *outF2hErr = (sz > 1u) ? words[1] : first;
+                    return false;
+                }
+            }
+            // Also drain DBGQ (q=2) if any messages arrived so it never fills
+            uint32_t *dh = qhdr(2u);
+            if (dh[10] != dh[11] && dh[11] < 1024u) {
+                dh[10] = dh[11];
+                syncCache();
+            }
+            if (gmu->r32(NX819J_GMU_FW_INIT_RESULT) & 0xe00u) return false;
+            IODelay(200);
+        }
+        return false;
+    }
+};
+
+void runStage4a4HfiAndGxOn(const GpuWin &gmu, const GpuWin &gxclk, const GpuWin &kgsl, const GpuWin &cxMisc) {
+    char buf[256];
+    ArcLevels gfx, gmxc, cx, mx;
+    BcmInfo sh0, mc0, acv, cn0;
+    if (!loadArcLevels("gfx.lvl", &gfx) || !loadArcLevels("cx.lvl", &cx) || !loadArcLevels("mx.lvl", &mx) ||
+        !loadBcmInfo("SH0", &sh0) || !loadBcmInfo("MC0", &mc0) || !loadBcmInfo("ACV", &acv) || !loadBcmInfo("CN0", &cn0)) {
+        gpuLog("[nx-gpu] Stage-4A-4 FAIL: missing cmd-db ARC/BCM resources\n");
+        return;
+    }
+    const bool hasGmxc = loadArcLevels("gmxc.lvl", &gmxc);
+    const ArcLevels &gxSec = hasGmxc ? gmxc : mx;
+
+    // 1. Build Gen8 HFI_H2F_TABLE (id 15, HFI_TABLE_GPU_PERF=1) from SM8975 vendor_boot pwrlevels-0 (ascending)
+    struct GpuOpp { uint32_t khz; uint32_t vlvl; uint8_t bus; };
+    static const GpuOpp kOpps[10] = {
+        {125000u, 0x31u, 1u}, // lvl 1
+        {157000u, 0x32u, 1u}, // lvl 2 (initial safe vote)
+        {190000u, 0x33u, 1u}, // lvl 3
+        {222000u, 0x34u, 1u}, // lvl 4
+        {274000u, 0x36u, 2u}, // lvl 5
+        {325000u, 0x38u, 2u}, // lvl 6
+        {422000u, 0x40u, 3u}, // lvl 7
+        {500000u, 0x50u, 5u}, // lvl 8
+        {578000u, 0x80u, 5u}, // lvl 9
+        {693000u, 0xc0u, 7u}, // lvl 10
+    };
+    uint32_t perfPayload[64] = {};
+    uint32_t pn = 0;
+    perfPayload[pn++] = 0u;  // version
+    perfPayload[pn++] = 1u;  // HFI_TABLE_GPU_PERF
+    perfPayload[pn++] = 11u; // gx_count (off + 10 levels)
+    perfPayload[pn++] = 3u;  // stride
+    perfPayload[pn++] = 0u;
+    perfPayload[pn++] = 0xffffffffu; // A830_DEP_VOTE_OFF
+    perfPayload[pn++] = 0u;
+    for (unsigned i = 0; i < 10u; ++i) {
+        perfPayload[pn++] = encodeArcVote(gfx, gxSec, kOpps[i].vlvl);
+        perfPayload[pn++] = encodeDepVote(mx, kOpps[i].vlvl);
+        perfPayload[pn++] = kOpps[i].khz;
+    }
+    // CX table: off + 556 MHz (0x32) + 788 MHz (0x40) from SM8975 qcom,gmu-freq-table
+    perfPayload[pn++] = 3u; // cx_count
+    perfPayload[pn++] = 2u; // stride
+    perfPayload[pn++] = encodeArcVote(cx, mx, 0u);
+    perfPayload[pn++] = 0u;
+    perfPayload[pn++] = encodeArcVote(cx, mx, 0x32u);
+    perfPayload[pn++] = 556000u;
+    perfPayload[pn++] = encodeArcVote(cx, mx, 0x40u);
+    perfPayload[pn++] = 788000u;
+
+    // 2. Build Gen8 HFI_H2F_BW_VOTE_TBL (id 3, 159 payload dwords -> 160 total) from SM8975 qcom,bus-table-ddr
+    static const uint32_t kDdrKbps[12] = {
+        0u, 2136718u, 5285156u, 6074218u, 6671875u, 8171875u,
+        10687500u, 12449218u, 14398437u, 16500000u, 18671875u, 20832031u
+    };
+    uint32_t bwMsg[160] = {};
+    const uint32_t c0 = (sh0.vcd != mc0.vcd) ? 1u : 0u;
+    const uint32_t c1 = (mc0.vcd != acv.vcd) ? 1u : 0u;
+    const uint32_t c2 = 1u;
+    const uint32_t ddrWaitMask = (c0 << 0) | (c1 << 1) | (c2 << 2);
+    bwMsg[1] = 12u; // ddr_levels
+    bwMsg[2] = 1u;  // cnoc_cmds
+    bwMsg[3] = 3u;  // ddr_cmds
+    bwMsg[4] = 1u;  // cnoc_wait
+    bwMsg[5] = ddrWaitMask;
+    bwMsg[6] = cn0.addr;
+    bwMsg[12] = 0x40000000u; // CN0 off (lvl 0)
+    bwMsg[18] = 0x60000001u; // CN0 on  (lvl 1)
+    bwMsg[24] = sh0.addr;
+    bwMsg[25] = mc0.addr;
+    bwMsg[26] = acv.addr;
+    for (unsigned lvl = 0; lvl < 12u; ++lvl) {
+        const uint32_t kbps = kDdrKbps[lvl];
+        uint32_t *row = &bwMsg[32u + lvl * 8u];
+        if (kbps == 0u) {
+            row[0] = bcmTcsCmd(c0, 0u, 0u, 0u);
+            row[1] = bcmTcsCmd(c1, 0u, 0u, 0u);
+            row[2] = bcmTcsCmd(c2, 0u, 0u, 0u);
+        } else {
+            // annibale no-AB form: x = 0, y = ceil_or_1(peak * 1000 / unit)
+            uint64_t shPeak = ((uint64_t)kbps * sh0.width) / 16ULL;
+            uint64_t shVote = (sh0.unit ? (shPeak * 1000ULL / sh0.unit) : 1ULL);
+            if (shVote == 0ULL) shVote = 1ULL;
+            if (shVote > 0x3fffULL) shVote = 0x3fffULL;
+
+            uint64_t mcPeak = ((uint64_t)kbps * mc0.width) / 4ULL;
+            uint64_t mcVote = (mc0.unit ? (mcPeak * 1000ULL / mc0.unit) : 1ULL);
+            if (mcVote == 0ULL) mcVote = 1ULL;
+            if (mcVote > 0x3fffULL) mcVote = 0x3fffULL;
+
+            const uint32_t acvBit = (kbps >= 10687500u) ? (1u << 2) : 0u;
+            row[0] = bcmTcsCmd(c0, 1u, 0u, (uint32_t)shVote);
+            row[1] = bcmTcsCmd(c1, 1u, 0u, (uint32_t)mcVote);
+            row[2] = bcmTcsCmd(c2, 1u, 0u, acvBit);
+        }
+    }
+
+    // 3. Send HFI M1 (PERF_TABLE), M2 (BW_TABLE), M5 (IFPC=0), M6 (CORE_FW_START), M8 (START), M9 (GX_BW_PERF_VOTE)
+    HfiClient hfi;
+    hfi.gmu = &gmu;
+    hfi.base = reinterpret_cast<uint32_t *>(gGmuHfiBuf.va);
+
+    uint32_t w2 = 0, w3 = 0, f2hErr = 0, info = 0;
+    const bool m1 = hfi.sendAndWaitAck(15u, perfPayload, pn, &w2, &w3, &f2hErr, &info);
+    const uint32_t m1e = w2;
+    bool m2 = false, m5 = false, m6 = false, m8 = false, m9 = false;
+    uint32_t m2e = 0xffu, m5v = 0xffu, m5e = 0xffu, m6e = 0xffu, m8e = 0xffu, m9e = 0xffu;
+
+    if (m1 && m1e == 0u) {
+        m2 = hfi.sendAndWaitAck(3u, &bwMsg[1], 159u, &w2, &w3, &f2hErr, &info);
+        m2e = w2;
+    }
+    if (m2 && m2e == 0u) {
+        const uint32_t ifpcOff[3] = {9u, 0u, 0u}; // FEATURE_IFPC = 9, enable = 0, hyst = 0
+        m5 = hfi.sendAndWaitAck(11u, ifpcOff, 3u, &w2, &w3, &f2hErr, &info);
+        m5v = w2;
+        m5e = w3;
+    }
+    if (m5) {
+        const uint32_t handle = 0u;
+        m6 = hfi.sendAndWaitAck(14u, &handle, 1u, &w2, &w3, &f2hErr, &info);
+        m6e = w2;
+    }
+    if (m6 && m6e == 0u) {
+        m8 = hfi.sendAndWaitAck(10u, nullptr, 0u, &w2, &w3, &f2hErr, &info);
+        m8e = w2;
+    }
+    if (m8 && m8e == 0u) {
+        const uint32_t vote[3] = {1u, 2u, 1u}; // ack_type=1, level=2 (157 MHz), bw=1 (no-AB)
+        m9 = hfi.sendAndWaitAck(30u, vote, 3u, &w2, &w3, &f2hErr, &info);
+        m9e = w2;
+    }
+
+    // 4. If HFI M1..M9 succeeded, assert OOB_GPU_SET (bit30) -> wait OOB_GPU_ACK (bit31) -> poll GX ON!
+    bool oobOk = false, gxOn = false;
+    uint32_t oobUs = 0, gxUs = 0;
+    uint32_t gfxPwr = gmu.r32(NX819J_GMU_GFX_PWR_CLK_STS);
+    uint32_t rpmhSt = gmu.r32(NX819J_GMU_RPMH_PWR_STATE);
+    uint32_t cxGfxSt = cxMisc.r32(NX819J_CX_MISC_GFX_PWR_STS);
+    uint32_t gxGdsc = gxclk.base ? gxclk.r32(NX819J_GXCLKCTL_GX_GDSCR) : 0u;
+    uint32_t rbbmSt = 0xdeadbeefu, rbbmSt1 = 0xdeadbeefu;
+
+    if (m9 && m9e == 0u) {
+        if (gmu.r32(NX819J_GMU_G2H_INTR_INFO) & (1u << 31)) {
+            gmu.w32(NX819J_GMU_G2H_INTR_CLR, 1u << 31);
+        }
+        const uint64_t to0 = nowUs();
+        gmu.w32(NX819J_GMU_H2G_INTR_SET, 1u << 30); // OOB_GPU_SET
+        while ((nowUs() - to0) < 200000ull) {
+            if (gmu.r32(NX819J_GMU_G2H_INTR_INFO) & (1u << 31)) {
+                oobOk = true;
+                break;
+            }
+            IODelay(100);
+        }
+        oobUs = (uint32_t)(nowUs() - to0);
+        gmu.w32(NX819J_GMU_G2H_INTR_CLR, 1u << 31);
+
+        if (oobOk) {
+            const uint64_t tg0 = nowUs();
+            while ((nowUs() - tg0) < 200000ull) {
+                gfxPwr = gmu.r32(NX819J_GMU_GFX_PWR_CLK_STS);
+                if ((gfxPwr & 0x3u) == 0u) {
+                    gxOn = true;
+                    break;
+                }
+                IODelay(100);
+            }
+            gxUs = (uint32_t)(nowUs() - tg0);
+            rpmhSt = gmu.r32(NX819J_GMU_RPMH_PWR_STATE);
+            cxGfxSt = cxMisc.r32(NX819J_CX_MISC_GFX_PWR_STS);
+            gxGdsc = gxclk.base ? gxclk.r32(NX819J_GXCLKCTL_GX_GDSCR) : 0u;
+            if (gxOn) {
+                rbbmSt = kgsl.r32(NX819J_RBBM_STATUS);
+                rbbmSt1 = kgsl.r32(NX819J_RBBM_STATUS1);
+            }
+        }
+    }
+
+    snprintf(buf, sizeof(buf),
+             "[nx-gpu] Stage-4A-4 HFI: m1=%d(%x) m2=%d(%x) m5=%d(%x/%x) m6=%d(%x) m8=%d(%x) m9=%d(%x) "
+             "f2h=%x info=%08x\n",
+             m1, m1e, m2, m2e, m5, m5v, m5e, m6, m6e, m8, m8e, m9, m9e, f2hErr, info);
+    gpuLog(buf);
+    snprintf(buf, sizeof(buf),
+             "[nx-gpu] Stage-4A-4 GX: oob=%d(%uus) gx_on=%d(%uus) gfx_pwr=%08x rpmh=%08x cx_gx=%08x "
+             "gx_gdsc=%08x rbbm=%08x/%08x\n",
+             oobOk, oobUs, gxOn, gxUs, gfxPwr, rpmhSt, cxGfxSt, gxGdsc, rbbmSt, rbbmSt1);
+    gpuLog(buf);
+}
+
+bool runStage4a3GmuColdStart(const GpuWin &smmu, uint32_t idr1,
                              const GpuWin &gmu, const GpuWin &rscc, const GpuWin &kgsl) {
     char buf[256];
     if (!gpuFwMagicMatch(gNx819jGpuFwSlot.hdr.magic) ||
@@ -427,7 +841,7 @@ void runStage4a3GmuColdStart(const GpuWin &smmu, uint32_t idr1,
         gNx819jGpuFwSlot.hdr.gmu_len == 0u ||
         gNx819jGpuFwSlot.hdr.gmu_off + gNx819jGpuFwSlot.hdr.gmu_len > NX819J_GPUFW_CAPACITY) {
         gpuLog("[nx-gpu] Stage-4A-3: fw-slot empty (run tools/inject_gpu_fw.py to inject gen81100_gmu.bin)\n");
-        return;
+        return false;
     }
 
     const volatile uint8_t *fwBase = &gNx819jGpuFwSlot.payload[gNx819jGpuFwSlot.hdr.gmu_off];
@@ -440,13 +854,13 @@ void runStage4a3GmuColdStart(const GpuWin &smmu, uint32_t idr1,
     if (!gGmuCb2.initTables() || !gGmuPersist.alloc(0x4000u) ||
         !gGmuLogBuf.alloc(NX819J_GMU_LOG_BYTES) || !gGmuHfiBuf.alloc(NX819J_GMU_HFI_BYTES)) {
         gpuLog("[nx-gpu] Stage-4A-3 FAIL: ContigBuf allocation failed\n");
-        return;
+        return false;
     }
     if (!gGmuCb2.mapRange(NX819J_GMU_VA_PERSIST, gGmuPersist.pa, 0x4000u) ||
         !gGmuCb2.mapRange(NX819J_GMU_VA_LOG, gGmuLogBuf.pa, NX819J_GMU_LOG_BYTES) ||
         !gGmuCb2.mapRange(NX819J_GMU_VA_HFI, gGmuHfiBuf.pa, NX819J_GMU_HFI_BYTES)) {
         gpuLog("[nx-gpu] Stage-4A-3 FAIL: CB2 fixed map failed\n");
-        return;
+        return false;
     }
 
     // 2. B1/B2: Assert CM3 reset, mask & clear GMU/AO interrupts
@@ -521,7 +935,7 @@ void runStage4a3GmuColdStart(const GpuWin &smmu, uint32_t idr1,
     // 4. Program SMMU CB2 (SID 5 -> CB2)
     if (!gGmuCb2.programSmmuCb2(smmu, idr1)) {
         gpuLog("[nx-gpu] Stage-4A-3 FAIL: SMMU CB2 enable failed\n");
-        return;
+        return false;
     }
 
     // 5. Initialize HFI queue table + 3 queues (CMDQ=0, MSGQ=1, DBGQ=2) at 0x60008000
@@ -540,11 +954,14 @@ void runStage4a3GmuColdStart(const GpuWin &smmu, uint32_t idr1,
         qh[1] = NX819J_GMU_VA_HFI + qByteOff;            // START_ADDR (GMU IOVA)
         qh[2] = (10u << 8) | q;                          // TYPE = (priority 10 << 8) | id
         qh[3] = 1024u;                                   // QUEUE_SIZE in dwords
-        qh[4] = 0u;                                      // READ_INDEX
-        qh[5] = 0u;                                      // WRITE_INDEX
+        qh[4] = 0u;                                      // MSG_SIZE
+        qh[5] = 0u;                                      // DROPPED
         qh[6] = 1u;                                      // RX_WATERMARK
         qh[7] = 1u;                                      // TX_WATERMARK
         qh[8] = 1u;                                      // RX_REQUEST
+        qh[9] = 0u;                                      // TX_REQUEST
+        qh[10] = 0u;                                     // READ_INDEX
+        qh[11] = 0u;                                     // WRITE_INDEX
     }
     cleanDcacheRange(gGmuHfiBuf.va, NX819J_GMU_HFI_BYTES);
 
@@ -623,6 +1040,7 @@ void runStage4a3GmuColdStart(const GpuWin &smmu, uint32_t idr1,
              gmu.r32(NX819J_GMU_G2H_INTR_INFO), gmu.r32(NX819J_GMU_AO_HOST_INTR_STS),
              cb2Fsr, cb2Fsynr0, cb2FarLo);
     gpuLog(buf);
+    return fwReady && hfiReady;
 }
 
 volatile uint32_t gGpuHfiIrqHits = 0;
@@ -815,9 +1233,27 @@ void gpuBringupThread(void *arg, wait_result_t) {
              NX819J_GPU_IRQ_GMU, rcGmu, rbGmu, (unsigned long long)rtGmu);
     gpuLog(buf);
 
-    // 7. Stage-4A-3 (nx-gpu=3): SMMU CB2 + gen81100_gmu.bin TCM/DDR load + CM3 cold start + HFI init!
+    // 7. Stage-4A-3/4 (nx-gpu>=3): Optional SCM GPU_INIT_REGS + host CN0 vote (level>=4),
+    //    then SMMU CB2 + gen81100_gmu.bin load + CM3 cold start + HFI init, then Stage-4A-4 HFI M1..M9 + OOB_GPU + GX ON!
     if (level >= 3u && smmuReady && gmuMapped) {
-        runStage4a3GmuColdStart(smmu, smmuIdr1, gmu, rscc, kgsl);
+        if (level >= 4u) {
+            uint32_t scmCalls = 0;
+            const int64_t scmRc = scmGpuInitRegs(0x9u, &scmCalls);
+            BcmInfo cn0Info;
+            int cn0Rc = -19;
+            if (loadBcmInfo("CN0", &cn0Info)) {
+                const Nx819jRpmhCmd cn0Cmd = {cn0Info.addr, 0x60000001u};
+                Nx819jRpmhResult cn0Res = {};
+                cn0Rc = nx819j_rpmh_send_active(&cn0Cmd, 1u, 1u, &cn0Res);
+            }
+            snprintf(buf, sizeof(buf), "[nx-gpu] Stage-4A-4 pre: scm_init_regs=%lld(calls=%u) host_cn0=%d\n",
+                     (long long)scmRc, scmCalls, cn0Rc);
+            gpuLog(buf);
+        }
+        const bool gmuOk = runStage4a3GmuColdStart(smmu, smmuIdr1, gmu, rscc, kgsl);
+        if (level >= 4u && gmuOk) {
+            runStage4a4HfiAndGxOn(gmu, gxclk, kgsl, cxMisc);
+        }
     }
 
     thread_terminate(current_thread());
