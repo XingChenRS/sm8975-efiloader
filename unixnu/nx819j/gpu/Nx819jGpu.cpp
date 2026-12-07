@@ -24,6 +24,7 @@
 #include <string.h>
 
 #include "Nx819jGpu.h"
+extern "C" void nx819j_accelerator_start(void);
 #include "Nx819jGpuFwSlot.h"
 #include "Nx819jGpuInputs.h"
 #include "Nx819jRpmh.h"
@@ -1407,7 +1408,7 @@ bool runStage4a5CpAndZap(const GpuWin &smmu, uint32_t smmuIdr1, const GpuWin &kg
              fenceOk, testVal0, testVal1, rbbmSt, int0, cpGlb, sqePcBr, cb0Fsr, cb0Far,
              gmu.r32(NX819J_GMU_G2H_INTR_INFO));
     gpuLog(buf);
-    return meInitOk && fenceOk && testVal0 == 0x12345678u && testVal1 == 0xfeedfaceu;
+    return apRc == 0 && secExitOk && meInitOk && fenceOk && testVal0 == 0x12345678u && testVal1 == 0xfeedfaceu;
 }
 
 bool runStage4a3GmuColdStart(const GpuWin &smmu, uint32_t idr1,
@@ -1843,7 +1844,8 @@ void gpuBringupThread(void *arg, wait_result_t) {
         if (level >= 4u && gmuOk) {
             const bool gxOk = runStage4a4HfiAndGxOn(gmu, rscc, gxclk, kgsl, cxMisc);
             if (level >= 5u && gxOk) {
-                (void)runStage4a5CpAndZap(smmu, smmuIdr1, kgsl, gmu);
+                if (runStage4a5CpAndZap(smmu, smmuIdr1, kgsl, gmu) && level >= 6u)
+                    nx819j_accelerator_start();
             }
         }
     }

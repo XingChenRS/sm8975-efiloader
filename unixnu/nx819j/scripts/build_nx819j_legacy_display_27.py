@@ -465,7 +465,14 @@ public:
         else:
             require(i < base_slots and slots[i][0] not in family_range, f"Unexpected inherited slot {i} ({name})")
 
-    data_syms = {"__ZN25IOMobileFramebufferLegacy10gMetaClassE", "__ZTV25IOMobileFramebufferLegacy"}
+    accel = orig_cls["classes"]["IOAcceleratorES"]
+    accel_ap = int(accel["vtable"], 16) + 16
+    require(phn_fix[accel_ap + 7 * 8][0] == int(accel["get_meta_class"], 16),
+            "IOAcceleratorES getMetaClass slot differs from the target ABI")
+    for suffix, field in (("C2EPK11OSMetaClass", "constructor"), ("D2Ev", "destructor"), ("10gMetaClassE", "meta_class")):
+        bindings["__ZN15IOAcceleratorES" + suffix] = slid(int(accel[field], 16))
+    data_syms = {"__ZN25IOMobileFramebufferLegacy10gMetaClassE", "__ZTV25IOMobileFramebufferLegacy",
+                 "__ZN15IOAcceleratorES10gMetaClassE"}
     text_s, addr_s = ".text\n.p2align 2\n", ""
     for name, va in sorted(bindings.items()):
         if name in data_syms:
@@ -597,6 +604,11 @@ public:
     compile_cpp(drv_dir / "Nx819jInput.cpp", out_dir / "Nx819jInput.o", inc_flags)
     compile_c(gpu_dir / "Nx819jGpuFwSlot.c", out_dir / "Nx819jGpuFwSlot.o", inc_flags)
     compile_cpp(gpu_dir / "Nx819jGpu.cpp", out_dir / "Nx819jGpu.o", inc_flags)
+    accel_obj = out_dir / "Nx819jAccelerator.o"
+    accel_late = out_dir / "Nx819jAccelerator.late.o"
+    compile_cpp(gpu_dir / "Nx819jAccelerator.cpp", accel_obj, inc_flags)
+    run([objcopy, "--remove-section=__DATA,__mod_init_func", "--globalize-symbol=__GLOBAL__sub_I_Nx819jAccelerator.cpp",
+         accel_obj, accel_late])
 
     probe_src = ROOT / "kits/sheng/LegacyDisplayProbe.cpp"
     compile_cpp(probe_src, out_dir / "LegacyDisplayProbe.o")
@@ -935,6 +947,7 @@ extern "C" void nx819j_stage3_peripherals_start(void) {
         out_dir / "Nx819jInput.o",
         out_dir / "Nx819jGpuFwSlot.o",
         out_dir / "Nx819jGpu.o",
+        accel_late,
         gop_late,
         out_dir / "KeyStoreProbe.o",
         keyevents_late,
