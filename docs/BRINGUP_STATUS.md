@@ -1,6 +1,6 @@
 # SM8975 (`NX819J`) Linux & UniXNU 适配进度总账、故障复盘与接力手册 (`BRINGUP_STATUS.md`)
 
-> **最后更新**：2026-12-07（分支 `multiboot-dev`，**R23 实机点亮 `GX ON` + `RBBM_STATUS`**、**R24 实机全绿通关 Stage-4A-5 `SMMU CB0 + SQE/AQE + ZAP PAS 13 + CP_ME_INIT + CP_MEM_WRITE/Fence`**，CPU 降温至 45% 甜点 + 独立高采样触控线程，全面转入 Stage-4B `AGXAccelerator` + `AdrenoMetal` 真硬解！）  
+> **最后更新**：2026-12-07（分支 `multiboot-dev`，**R23 实机点亮 `GX ON` + `RBBM_STATUS`**、**R24 实机全绿通关 Stage-4A-5 `SMMU CB0 + SQE/AQE + ZAP PAS 13 + CP_ME_INIT + CP_MEM_WRITE/Fence`**，CPU 降温至 45% 甜点 + 独立高采样触控线程；**R25 Stage-4B 架构审计与 `iPhone17,2` `IOAcceleratorES` ABI 提取已完成，代码零半成品，随时可开写 R25！**）  
 > **维护目的**：集中记录 **UniXNU (iOS 27 `24A446`, `iPhone17,2`, `arm64e`)** 主线（及暂缓的 Linux 7.4+ 副线）的实测基线、故障复盘、避坑准则与接力路线。
 
 ---
@@ -26,7 +26,7 @@
 | **无损分区与 42 GiB 持久存储**<br>(`LUN4` + `LUN0`) | **已通关** | • `efi_esp` (512 MiB) + `ios_userdata` **`64.00 GiB`** (`LBA 44247808..61025023`)<br>• `OS` + `SystemCryptex` + `42 GiB Data` 3 卷 APFS 持久化正常挂载（无需 `data-reset=1`） | 稳定复用 |
 | **UniXNU iOS 27 核心底座与性能调优**<br>(`24A446`, `iPhone17,2`, `arm64e`, `xnu-12377`) | **✅ 零跑码 + 温控安全频率 (R20–R24)** | • 8 核 Oryon SMP、**6.00 GiB RAM**、**GOP Write-Combine 提速 384×** (`928 us`)、GICv3.1 **`ESPI (4096..5119)`** 实机验证 (`4464/4465 rc=0 rb=a003`)、`AppleSmartBattery` 上线<br>• **R20 彻底静默屏显控制台**：`PE_initialize_console(nullptr, kPEDisableScreen)` + `debug=0x44` + `vsync=60`，图形接管后 100% 停屏显跑码<br>• **R22/R24 CPU+DDR 解锁与降温**：实测 `pdp-scmi` v4.0 硬件上限 `5.01 / 3.74 / 4.03 GHz`；因静态定频 85% 发烫，R24 将默认收敛至凉快安全的 **`nx-cpufreq=45`** (`1.96 / 1.73 / 1.84 GHz`) + Host DDR **`8.17 GB/s`**（待接入 `CpuFreqGovernor` + TSENS 温控后再开动态高频） | 全力推进 Stage-4B Adreno 850v2 原生 Metal 硬解 |
 | **Stage-3 人机交互**<br>(`Nx819jInput` + `Nx819jRpmh` + `Nx819jHidDevice`) | **✅ 实机全通 + 独立高采样触控线程 (R17/R24)** | • **触控实机可用 + 惯性/采样根治 (R24)**：`Synaptics 3910V` (`spi19` SE-DMA `8 MHz`, `TLMM BIT(12)`) + 24A446 边缘 `0x800` Hook；R24 修复在途 `touchMd` 覆写 bug（每帧独立不可变 `withBytes`）、拆出独立线程 `nx819j-touch` 并改用零合并 **`clock_delay_until`**（活跃 `2.5ms / ~400Hz`，连包 `400us` 保真实 `dt` 供 `UIScrollView` 算惯性）<br>• **实体三键实机可用 (R17/R18)**：Power/Home (`SPMI PON bit7`) + Vol- (`bit6`) + Vol+ (`TLMM 101`)，`bound IOHIDEventDriver dig=0 bi=1` | 待实机验 R24 手感；后续可切 ESPI 中断降功耗 |
-| **Stage-4A 原生 GPU 执行引擎**<br>(`Adreno 850v2`, `0x44051401`, `ubwc=6`) | **✅ Stage-4A 全栈实机通关！(R16→R24 零缺页/零故障)** | • **R16–R18**：三轨 RPMh + `cx/mxg/pll0/gmu` 全绿；SMMU CB2 PTE `0x0f03` 加载 `gen81100_gmu.bin` → GMU CM3 4.7ms 冷启动 `fw_ok=1 hfi_ok=1`<br>• **R23 历史性点亮 GX (`dumps/unixnu_r23a_gpu4_ramoops.txt`)**：修正 `GMU_GENERAL_10 = 0x080b0100` (`gen8-11-1` → `tbl 0x1d874`, `pll_type=7`) → **HFI `M1..M9` 全 `ACK=0` + `oob=1` + `gx_on=1` + `gx_gdsc=80223800` + `gxpll=e0000005` 锁定 + `rbbm=00000001/00000018`**<br>• **R24 一次全绿通关 Stage-4A-5 (`dumps/unixnu_r24a_gpu5_ramoops.txt`)**：SMMU CB0 (`SID 0 + LPAC SID 1`) + `SCM CP_SMMU_APERTURE(0)=0` + `gen81100_sqe.fw`/`gen81100_aqe.fw` + Ring0 **`CP_ME_INIT` (`rp=10/10 bv=10`)** + **`gen81100_zap.mbn` (`PAS 13` 全 `0/0`) + `CP_SET_SECURE_MODE 0`** + **`CP_MEM_WRITE`/`CP_EVENT_WRITE7` 实机 DMA 写回 `12345678 / feedface`**（`int0=0 cpglb=0 cb0=0400 g2h=0` 全零故障）！ | **转入 Stage-4B (R25+)**：嫁接 `Shad0w23333/Adreno830`（`NativeAdrenoABI v2` + `AGXAccelerator` @ `24A446`）+ 编译部署 `UniXNU/AdrenoMetal`（`metal2vulkan` + Mesa `Turnip a8xx` 注册 `0x44051401` + `gpu-addon=1`），点亮 iOS 27 真 Metal 硬件加速！ |
+| **Stage-4A 原生 GPU 执行引擎**<br>(`Adreno 850v2`, `0x44051401`, `ubwc=6`) | **✅ Stage-4A 全栈实机通关 + Stage-4B 审计完成 (R24)** | • **R16–R18**：三轨 RPMh + `cx/mxg/pll0/gmu` 全绿；SMMU CB2 PTE `0x0f03` 加载 `gen81100_gmu.bin` → GMU CM3 4.7ms 冷启动 `fw_ok=1 hfi_ok=1`<br>• **R23 历史性点亮 GX (`dumps/unixnu_r23a_gpu4_ramoops.txt`)**：修正 `GMU_GENERAL_10 = 0x080b0100` (`gen8-11-1` → `tbl 0x1d874`, `pll_type=7`) → **HFI `M1..M9` 全 `ACK=0` + `oob=1` + `gx_on=1` + `gx_gdsc=80223800` + `gxpll=e0000005` 锁定 + `rbbm=00000001/00000018`**<br>• **R24 一次全绿通关 Stage-4A-5 (`dumps/unixnu_r24a_gpu5_ramoops.txt`)**：SMMU CB0 (`SID 0 + LPAC SID 1`) + `SCM CP_SMMU_APERTURE(0)=0` + `gen81100_sqe.fw`/`gen81100_aqe.fw` + Ring0 **`CP_ME_INIT` (`rp=10/10 bv=10`)** + **`gen81100_zap.mbn` (`PAS 13` 全 `0/0`) + `CP_SET_SECURE_MODE 0`** + **`CP_MEM_WRITE`/`CP_EVENT_WRITE7` 实机 DMA 写回 `12345678 / feedface`**（`int0=0 cpglb=0 cb0=0400 g2h=0` 全零故障）<br>• **R25 前置审计已完成**：提取 `iPhone17,2` `24A446` `IOAcceleratorES` 精确 ABI 并逐行审计完 `Shad0w23333/Adreno830` 全部 6 处 SM8975 差异 + 3 个 `xnu-12377` 关键补丁（见 §2.4） | **下一会话直接开工 R25 (Stage-4B)**：先确认 R24 实机触控惯性与温控反馈，再按 §2.4 清单接入 `Adreno830` + `AGXAccelerator` + `AdrenoMetal` (`Turnip a8xx` + `gpu-addon=1`) |
 | **主线 Linux 7.4+**<br>(`hawi-redmagic-nx819j.dts`) | **暂缓 (已进内核 `10.62s`)** | 8 核 SMP、GICv3.1 ESPI、SMEM、`efifb0`、`ramoops` 就绪；卡 `10.62s` regulator 调压 | 暂缓，全力聚焦 iOS 27；恢复时先补 `regulator_ignore_unused` |
 
 ---
@@ -110,8 +110,22 @@
    - **Stage-4A-3 (✅ R18-A)**：SMMU CB2 + `gen81100_gmu.bin` + GMU CM3 4.7ms 冷启动 `fw_ok=1 hfi_ok=1`；
    - **Stage-4A-4 (✅ R23-A)**：`GMU_CHIP_ID = 0x080b0100` → HFI `M1..M9` 全 `ACK=0` + `oob=1` + `gx_on=1` + `gxpll` 锁定 + 读出 `RBBM_STATUS`；
    - **Stage-4A-5 (✅ R24-A 一次全绿)**：SMMU CB0 (`SID 0+1`) + `CP_SMMU_APERTURE(0)` + `SQE/AQE` + `CP_ME_INIT` (`rp=10/10 bv=10`) + **`ZAP PAS 13` (`0/0`) + `CP_SET_SECURE_MODE 0`** + **`CP_MEM_WRITE`/`CP_EVENT_WRITE7` 实机 DMA 写回 `12345678 / feedface`**，零故障！
-   - **Stage-4B-1 (R25 内核 `AGXAccelerator`)**：集成 `Shad0w23333/Adreno830`（保留我们已实机验通的 SM8975 电源/时钟/GMU/ZAP 底层 + 挂接 `ioaccelerator-base-abi-24A446.json` + 3 个 `xnu-12377` GPU/Sandbox/Addon 补丁），在 iOS 27 发布 `AGXAccelerator` (`NativeAdrenoABI v2`)；
-   - **Stage-4B-2 (R26 用户态 `AdrenoMetal`)**：构建 `UniXNU/AdrenoMetal`（`metal2vulkan` + Mesa `Turnip a8xx` 补注册 `0x44051401` + `make-gpu-addon.py`），启用 `gpu-addon=1` 点亮 iOS 27 完整 60/120fps Metal 硬件合成！
+   - **Stage-4B-1 (R25 内核 `AGXAccelerator` — 审计已 100% 完成，可直接开写)**：
+     1. **`iPhone17,2` `24A446` `IOAcceleratorES` 精确 ABI**（已从 R24 `kernel.macho` 提取，`collection_slide=0x1f000000000`）：`gMetaClass=0xfffffe000b952818`、`C2=0xfffffe000a04e610`（别名 `0xfffffe000a04e648`）、`D2=0xfffffe000a04e680`、`getMetaClass=0xfffffe000a04e6f0`、`instance_bytes=136`、`virtual_entries=168`、`operational_overrides=[]`；
+     2. **`Shad0w23333/Adreno830` 逐行审计确认的 6 处 SM8975 必改点**：
+        - `Adreno830Start.cpp:922,1241`：`spi()` 放行 GICv3.1 ESPI `4096..5119`（我方 `ArmCpu.cpp` 已具备完整 ESPI 支持）；
+        - `Adreno830Start.cpp:1517`：`bindGmu()` 设置 `config.chip_id = 0x080b0100u`（`gen8-11-1`）；
+        - `Sm8750GpuPower.c` + `Sm8750Rpmh.c`：替换为实机验通的 SM8975 Hawi 上电序列（`gmxc+mx+cx` 三轨、`MXG_GDSC 0x961c`、`PLL0 788 MHz`、`GmuRcg=0x100`、`HubRcg 0x93f0=0x505`、`GCC 0x7101c/0x7d000`）；
+        - `A830Votes.cpp:19,348`：置 `knobs.maxlevel=16`（`A830VotesFullTable`）跳过 SM8750 硬编码 `{160,222,342}` 表，直接跑 SM8975 `pwrlevels-0`（`gxSecondary()` 已原生支持 `gmxc.lvl`）；
+        - `A830Cp.cpp:232`：为 **`ubwc_mode=6` (UBWC 6.0)** 补 `case 6:`（核对 Linux `a8xx_gpu.c` 位编码）；
+        - `Adreno830Start.cpp:1072,1078`：对齐 SM8975 SMEM `soc_id` 与 QFPROM speedbin 位偏移 (`0x140 >> 19 & 0x1ff`)，固件指针直接绑定 `gNx819jGpuFwSlot`（继续保持零闭源固件入库）；
+     3. **`xnu-12377` 必合 3 个补丁**（加入 `profiles/os/ios-27.0.1-24A446/patches/xnu/series`）：
+        - `zzx-pmap-sync-64bit-pa.patch`（**SM8975 36-bit DRAM `0x8C0000000` 致命前置**：修 `pmap_sync_page_attributes_phys` `pp << PAGE_SHIFT` 32 位截断）；
+        - `zzw-native-adreno-sandbox-grant.patch`（+ 可选 `zzwb-native-sandbox-grant-set-properties.patch`）；
+        - `zzy-native-gpu-addon-mount.patch`（核对 `iPhone17,2` 的 lower 可见 bundle 校验路径，避免硬编码 `AGXMetalA10.bundle` 报 ENOENT）；
+     4. 清理 `LegacyDisplaySupport27.cpp` 中与 `libAdreno830.a` 冲突的 fence/handoff 桩并由 `nx819j_stage3_peripherals_start()` 调度 `adreno830_start()`；
+   - **Stage-4B-2 (R26 用户态 `AdrenoMetal`)**：在 macOS CI 执行 `build-turnip-darwin.py --target ios27`（Mesa 固定 `85fda3b36405bcaea8bffc64aa4f2651dc90770d`，核查/补注册 `0x44051401` 于 `freedreno_devices.py`）→ `build-adreno-metal-plugin.py --target ios27` → `make-gpu-addon.py --publish --no-daemon` → 将 `NativeAdrenoMetal` + `libvulkan_freedreno.dylib` CDHash 打入 `owner-trust.bundle` → 启 `gpu-addon=1` 点亮 iOS 27 真 Metal 硬件合成！
+   - **动态 CPU 调频（待 Metal 跑通后接入）**：保留凉快默认 `nx-cpufreq=45`，后续参考 `PaganiArmCpu/CpuFreqGovernor.h` 接 `pdp-scmi` + TSENS 闭环温控。
 
 ---
 
@@ -211,7 +225,11 @@
 | `f882dc6` | APFS | 补齐 6 个 `_vnop_*_desc` 符号（R8 实机一次性挂起 `OS` + `SystemCryptex` + 42G `Data` 全部 3 卷 APFS） |
 | `fb445c9`..`dc0122a` | Launchd/Display | 注入 `_thread_tid` 修复 5 个 kext GOT + 解锁 `NativeLegacyDisplay` `v_display==0` 主屏发布 + `ca-fb-8bit=1`（R9b 实机跑通 `/sbin/launchd` + 20+ 早期任务 + `FIPSPOST_USER` 24/24） |
 | `c514532` | XNU/AMFI | 合入 `osfmk/kern/stack.c` 32 KiB 含护卫页栈对齐（根治 AMFI `OSEntitlements.cpp:863` 错误 `14`）+ SM8975 19.2 MHz `rtclock.c` 修正（R10 跑通 105+ 系统守护进程至 `IOMobileFramebufferUserClient`） |
-| *(本次提交)* | Display/Docs | 固化 `build_nx819j_legacy_display_27.py` 纯虚槽位继承基类 `IOMobileFramebuffer` PAC diversity（R10b 4 秒热修验证 60s+ 零 Panic 存活）并全面同步项目索引与经验教训文档 |
+| `c1de42a`..`b52c88d` | Stage-3/4A | R15–R18：修复 SM8975 TLMM `BIT(12)` eGPIO、SE-DMA `spi19`、24A446 HID 边缘 Hook 与三键（触控+实体三键全可用）；打通 GPU 三轨 RPMh + `PLL0 788MHz` + SMMU CB2 PTE `0x0f03` + GMU CM3 4.7ms 冷启动 `fw_ok=1 hfi_ok=1` |
+| `36e1fbf`..`5ef98f4` | Perf/Console | R20–R22：`kPEDisableScreen` + `debug=0x44` 彻底静默进系统跑码；解锁 `pdp-scmi` v4.0 三簇升频 (`4.38/3.02/3.46 GHz`) + Host DDR `16.5 GB/s`；捕获 `GMU-LOG 0x44064000` 并反汇编定位 `GMU_GENERAL_10` 根因 |
+| `7fa4ccc` | GPU Stage-4A-4 | **R23 历史性点亮 GX**：修正 `NX819J_GPU_GMU_CHIP_ID = 0x080b0100` (`gen8-11-1`) → HFI `M1..M9` 全 `ACK=0` + `oob=1` + `gx_on=1` + `gxpll` 锁定 + 实机读出 `RBBM_STATUS` |
+| `fed394c` | GPU Stage-4A-5 / Touch / Thermal | **R24 Stage-4A 全栈一次全绿**：SMMU CB0 (`SID 0+1`) + `SQE/AQE` + `CP_ME_INIT` + `ZAP PAS 13` + `CP_SET_SECURE_MODE 0` + `CP_MEM_WRITE/Fence` DMA 写回 `12345678/feedface`；默认 CPU 降温至 `nx-cpufreq=45` + DDR `8.17 GB/s`；独立 `nx819j-touch` 线程 + 每帧不可变 `withBytes` + 零合并 `clock_delay_until` 修触控惯性 |
+| `04955af`..*(本次)* | Docs/Stage-4B | 完成 R25 Stage-4B 全链路审计（提取 `iPhone17,2` `IOAcceleratorES` 精确 ABI、核定 `Adreno830` 6 处 SM8975 差异与 `zzx-pmap-sync-64bit-pa.patch` 等 3 个 XNU 补丁），零半成品代码入库，同步接力文档 |
 
 ### Stage-2 新增核心适配要点（SM8975 `ShengUfs` + `VerifiedRoot` + `IOMobileFramebufferLegacy`）
 - **`prepare_stage2_macos.py` 自动修补 `ShengUfs` 四处 SM8550 硬编码差异**：
