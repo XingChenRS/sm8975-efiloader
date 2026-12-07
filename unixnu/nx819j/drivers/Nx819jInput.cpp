@@ -50,11 +50,11 @@ static const uint8_t kButtonsDescriptor[] = {
     0x75, 0x03, 0x81, 0x03, 0xc0
 };
 
-// Proven UniXNU/ShengHidInput Report 3: 10-finger Touch Screen with Touch Valid (0x47) = 1.
+// Proven UniXNU/PaganiInput Report 3: 10-finger Touch Screen with Touch Valid (0x47) = 1.
 #define NX_FINGER_DESC \
     0x09, 0x22, 0xa1, 0x02, 0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, \
     0x09, 0x47, 0x81, 0x02, 0x75, 0x06, 0x95, 0x01, 0x81, 0x03, \
-    0x09, 0x51, 0x75, 0x08, 0x95, 0x01, 0x15, 0x00, 0x26, 0xff, 0x00, 0x81, 0x02, \
+    0x09, 0x51, 0x75, 0x08, 0x95, 0x01, 0x15, 0x00, 0x25, 0x09, 0x81, 0x02, \
     0x05, 0x01, 0x09, 0x30, 0x15, 0x00, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, \
     0x09, 0x31, 0x81, 0x02, 0x05, 0x0d, 0xc0,
 
@@ -62,7 +62,7 @@ static const uint8_t kTouchDescriptor[] = {
     0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01, 0x85, 0x03,
     NX_FINGER_DESC NX_FINGER_DESC NX_FINGER_DESC NX_FINGER_DESC NX_FINGER_DESC
     NX_FINGER_DESC NX_FINGER_DESC NX_FINGER_DESC NX_FINGER_DESC NX_FINGER_DESC
-    0x09, 0x54, 0x75, 0x08, 0x95, 0x01, 0x15, 0x00, 0x26, 0xff, 0x00, 0x81, 0x02, 0xc0
+    0x09, 0x54, 0x75, 0x08, 0x95, 0x01, 0x15, 0x00, 0x25, 0x0a, 0x81, 0x02, 0xc0
 };
 
 struct MmioWin {
@@ -107,6 +107,14 @@ uint64_t nowMs() {
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return ns / 1000000ull;
+}
+
+// Precise zero-coalescing sleep for high-rate touch sampling (avoids XNU IOSleep 10-30ms coalescing jitter
+// that destroys UIScrollView fling inertia and causes low touch sampling rate).
+void preciseSleepUs(uint64_t us) {
+    uint64_t delta = 0;
+    nanoseconds_to_absolutetime(us * 1000ull, &delta);
+    clock_delay_until(mach_absolute_time() + delta);
 }
 
 // Read-only SPMI v8 PMIC Arbiter observer for SM8975 (qcom,hawi-spmi-pmic-arb @ 0x0c400000).
@@ -683,26 +691,92 @@ void inputWorker(void *, wait_result_t) {
         logBoth("[nx-touch] spi19 clocks/MMIO init failed\n");
     }
 
-    // 3. Unified low-overhead polling loop (Buttons: Power/Home + Vol+ + Vol-, and Synaptics Touch)
+    // 3. Dedicated high-rate touch thread (never stalled by SPMI PON button reads; fresh IOBuffer per report;
+    //    zero-coalescing clock_delay_until while active for crisp 240-333Hz sampling & smooth fling inertia).
+    struct TouchThreadCtx {
+        MmioWin *tlmm;
+        struct s3910 *ts;
+        IOService *touchDev;
+    };
+    static TouchThreadCtx gTouchCtx = {};
+    if (touchOnline) {
+        gTouchCtx = {&tlmm, &ts, touchDev};
+        thread_t tth = nullptr;
+        auto touchLoop = [](void *arg, wait_result_t) {
+            thread_set_thread_name(current_thread(), "nx819j-touch");
+            auto *ctx = static_cast<TouchThreadCtx *>(arg);
+            struct s3910_frame prevFrame = {};
+            uint32_t touchReports = 0;
+            uint32_t touchErrors = 0;
+            bool fingersDown = false;
+            bool touchBound = false;
+            for (;;) {
+                if (!touchBound) {
+                    touchBound = nx819j_hid_bind_event_driver(ctx->touchDev, true);
+                }
+                const bool irqLow = ((ctx->tlmm->r32(158ULL * 0x1000ULL + 4ULL) & 1u) == 0u);
+                if (irqLow) {
+                    struct s3910_frame cur = {};
+                    int prc = s3910_poll(ctx->ts, &cur);
+                    if (prc == 1) {
+                        uint8_t report[62];
+                        s3910_hid_report(&cur, &prevFrame, report);
+                        if (touchBound && report[61] > 0) {
+                            // Fresh immutable descriptor per frame (matches PaganiInput.cpp:315 — never mutate an in-flight buffer!)
+                            IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::withBytes(report, sizeof(report), kIODirectionNone);
+                            if (md) {
+                                (void)nx819j_hid_handle_report(ctx->touchDev, md);
+                                md->release();
+                            }
+                            if (++touchReports <= 16u) {
+                                char tmsg[128];
+                                snprintf(tmsg, sizeof(tmsg), "[nx-touch] report #%u contacts=%u\n", touchReports, report[61]);
+                                if (touchReports <= 4u) logBoth(tmsg);
+                                else printf("%s", tmsg);
+                            }
+                        }
+                        fingersDown = false;
+                        for (unsigned i = 0; i < S3910_CONTACTS; ++i) {
+                            if (cur.contact[i].active) { fingersDown = true; break; }
+                        }
+                        prevFrame = cur;
+                        touchErrors = 0;
+                    } else if (prc == -104) {
+                        if (s3910_start(ctx->ts) == 0) {
+                            memset(&prevFrame, 0, sizeof(prevFrame));
+                            fingersDown = false;
+                        }
+                    } else if (prc < 0) {
+                        if (++touchErrors <= 5u) {
+                            printf("[nx-touch] poll err #%u rc=%d stage=%s detail=%08x\n",
+                                   touchErrors, prc, ctx->ts->stage ? ctx->ts->stage : "none", ctx->ts->detail);
+                        }
+                    }
+                }
+                const bool irqMore = ((ctx->tlmm->r32(158ULL * 0x1000ULL + 4ULL) & 1u) == 0u);
+                if (irqMore) {
+                    preciseSleepUs(400ull); // Drain next queued frame with real timestamp spacing (never 0ms dt!)
+                } else if (fingersDown) {
+                    preciseSleepUs(2500ull); // ~400 Hz zero-coalescing active sampling -> smooth fling velocity & lift
+                } else {
+                    IOSleep(10u); // Idle: low power
+                }
+            }
+        };
+        if (kernel_thread_start(touchLoop, &gTouchCtx, &tth) == KERN_SUCCESS) {
+            thread_deallocate(tth);
+        }
+    }
+
+    // 4. Dedicated low-overhead button polling loop (SPMI v8 PON Power + Vol-, TLMM 101 Vol+)
     bool lastPwr = false, lastVolUp = false, lastVolDn = false;
     uint64_t pwrChgMs = 0, volUpChgMs = 0, volDnChgMs = 0;
     uint8_t lastBtnBits = 0xffu; // force initial {0x02, 0x10} (ring=1, no keys) once IOHIDEventDriver binds
     uint32_t btnEvents = 0;
     bool btnBound = false;
 
-    struct s3910_frame prevFrame = {};
-    uint32_t touchReports = 0;
-    uint32_t touchErrors = 0;
-    bool fingersDown = false;
-    bool touchBound = false;
-    IOBufferMemoryDescriptor *touchMd = IOBufferMemoryDescriptor::withCapacity(62u, kIODirectionNone);
-    uint8_t *touchBuf = touchMd ? static_cast<uint8_t *>(touchMd->getBytesNoCopy()) : nullptr;
-    if (touchMd) touchMd->setLength(62u);
-
     for (;;) {
         const uint64_t now = nowMs();
-
-        // --- Buttons poll (SPMI v8 PON Power + Vol-, TLMM 101 Vol+) ---
         if (btnDev) {
             if (!btnBound) {
                 btnBound = nx819j_hid_bind_event_driver(btnDev, false);
@@ -748,64 +822,7 @@ void inputWorker(void *, wait_result_t) {
                 }
             }
         }
-
-        // --- Synaptics Touch poll (strictly ATTN/IRQ158-gated + full FIFO drain for <2ms lift & smooth inertia) ---
-        if (touchOnline) {
-            if (!touchBound) {
-                touchBound = nx819j_hid_bind_event_driver(touchDev, true);
-            }
-            for (unsigned drained = 0; drained < 8u; ++drained) {
-                const bool irqLow = ((tlmm.r32(158ULL * 0x1000ULL + 4ULL) & 1u) == 0u);
-                if (!irqLow) break;
-                struct s3910_frame cur = {};
-                int prc = s3910_poll(&ts, &cur);
-                if (prc == 1) {
-                    uint8_t report[62];
-                    s3910_hid_report(&cur, &prevFrame, report);
-                    if (touchBound && report[61] > 0) {
-                        if (touchMd && touchBuf) {
-                            memcpy(touchBuf, report, 62u);
-                            (void)nx819j_hid_handle_report(touchDev, touchMd);
-                        } else {
-                            IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::withBytes(report, sizeof(report), kIODirectionNone);
-                            if (md) {
-                                (void)nx819j_hid_handle_report(touchDev, md);
-                                md->release();
-                            }
-                        }
-                        if (++touchReports <= 16u) {
-                            char tmsg[128];
-                            snprintf(tmsg, sizeof(tmsg), "[nx-touch] report #%u contacts=%u\n", touchReports, report[61]);
-                            if (touchReports <= 4u) logBoth(tmsg);
-                            else printf("%s", tmsg);
-                        }
-                    }
-                    fingersDown = false;
-                    for (unsigned i = 0; i < S3910_CONTACTS; ++i) {
-                        if (cur.contact[i].active) { fingersDown = true; break; }
-                    }
-                    prevFrame = cur;
-                    touchErrors = 0;
-                } else if (prc == -104) {
-                    if (s3910_start(&ts) == 0) {
-                        memset(&prevFrame, 0, sizeof(prevFrame));
-                        fingersDown = false;
-                    }
-                    break;
-                } else if (prc < 0) {
-                    if (++touchErrors <= 5u) {
-                        printf("[nx-touch] poll err #%u rc=%d stage=%s detail=%08x\n",
-                               touchErrors, prc, ts.stage ? ts.stage : "none", ts.detail);
-                    }
-                    break;
-                } else {
-                    break; // non-touch status packet
-                }
-            }
-        }
-
-        const bool irqStillLow = touchOnline && ((tlmm.r32(158ULL * 0x1000ULL + 4ULL) & 1u) == 0u);
-        IOSleep(irqStillLow ? 1u : (fingersDown ? 2u : 8u));
+        IOSleep(16u);
     }
 }
 

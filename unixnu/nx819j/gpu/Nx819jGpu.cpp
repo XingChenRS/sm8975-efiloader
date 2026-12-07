@@ -402,17 +402,63 @@ struct GmuCb2Space {
         gpuLog(buf);
         return (sctlrRb & 1u) != 0u && (smrRb & (1u << 31)) != 0u;
     }
+
+    bool programSmmuCb0(const GpuWin &smmu, uint32_t idr1) {
+        const uint32_t globalPages = 2u << ((idr1 >> 28) & 7u);
+        const uint32_t cb = 0u;   // CB0 for GPU user + LPAC (SID 0 & SID 1)
+        const uint32_t asid = 1u; // GPU ASID 1
+        const uint32_t cbOff = (globalPages + cb) * 0x1000u;
+
+        smmu.w32(cbOff + 0x000u, 0u);          // SCTLR = 0
+        smmu.w32(cbOff + 0x058u, 0xc00001feu); // FSR clear
+        smmu.w32(0x1000u + 0x800u + 4u * cb, 1u); // CBA2R: VA64
+        smmu.w32(0x1000u + 4u * cb, 0x0001f300u); // CBAR: S1_TRANS_S2_BYPASS | WB | NSH
+        smmu.w32(cbOff + 0x004u, 0x00000303u);    // ACTLR
+        smmu.w32(cbOff + 0x010u, 0x00038011u);    // TCR2: PASIZE=36, AS=16b, SEP=UPSTREAM
+        smmu.w32(cbOff + 0x030u, 0x80803520u);    // TCR: T0SZ=32, WBWA, IS, TG0=4K, EPD1=1, TG1=4K
+        smmu.w32(cbOff + 0x038u, 0x0000ff44u);    // MAIR0: idx0=NC(0x44), idx1=WB(0xFF)
+        smmu.w32(cbOff + 0x03cu, 0u);
+        const uint64_t ttbr0 = ((uint64_t)asid << 48) | (l1.pa & 0x0000ffffffffffffULL);
+        smmu.w32(cbOff + 0x020u, (uint32_t)ttbr0);
+        smmu.w32(cbOff + 0x024u, (uint32_t)(ttbr0 >> 32));
+        smmu.w32(cbOff + 0x028u, 0u);
+        smmu.w32(cbOff + 0x02cu, 0u);
+        smmu.w32(cbOff + 0x618u, 0xffffffffu); // TLBIALL
+        smmu.w32(cbOff + 0x7f0u, 0u);          // TLBSYNC
+        for (int i = 0; i < 1000; ++i) {
+            if ((smmu.r32(cbOff + 0x7f4u) & 1u) == 0u) break;
+            IODelay(1);
+        }
+        smmu.w32(cbOff + 0x000u, 0x00000027u); // SCTLR: M | TRE | AFE | CFRE
+
+        // Route SID 0 (gfx3d_user) on slot 0 AND SID 1 (gfx3d_lpac) on slot 3 -> CB0 (slot 2 reserved for TZ!)
+        smmu.w32(0xc00u + 4u * 0u, 0x00000300u | cb);
+        smmu.w32(0x800u + 4u * 0u, (1u << 31) | NX819J_GPU_SID_USER);
+        smmu.w32(0xc00u + 4u * 3u, 0x00000300u | cb);
+        smmu.w32(0x800u + 4u * 3u, (1u << 31) | NX819J_GPU_SID_LPAC);
+
+        const uint32_t sctlrRb = smmu.r32(cbOff + 0x000u);
+        const uint32_t smr0Rb = smmu.r32(0x800u + 4u * 0u);
+        const uint32_t smr3Rb = smmu.r32(0x800u + 4u * 3u);
+        char buf[192];
+        snprintf(buf, sizeof(buf),
+                 "[nx-gpu] smmu-cb0: l1=%llx sctlr=%08x smr0=%08x smr3=%08x fsr=%08x\n",
+                 (unsigned long long)l1.pa, sctlrRb, smr0Rb, smr3Rb, smmu.r32(cbOff + 0x058u));
+        gpuLog(buf);
+        return (sctlrRb & 1u) != 0u && (smr0Rb & (1u << 31)) != 0u && (smr3Rb & (1u << 31)) != 0u;
+    }
 };
 
 static uint32_t rdLe32(const volatile uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-// Keep GMU allocations alive for the life of the kernel once Stage-4A-3 starts.
-static GmuCb2Space gGmuCb2;
+// Keep GMU + GPU CB0 allocations alive for the life of the kernel once Stage-4A-3/5 starts.
+static GmuCb2Space gGmuCb2, gGpuCb0;
 static ContigBuf gGmuPersist, gGmuLogBuf, gGmuHfiBuf;
 static ContigBuf gGmuDdrBufs[8];
 static unsigned gGmuDdrCount = 0;
+static ContigBuf gGpuSqeBuf, gGpuAqeBuf, gGpuRingBuf, gGpuMemptrsBuf, gGpuPwrupBuf;
 
 static bool gpuFwMagicMatch(const volatile char *m) {
     const char *want = NX819J_GPUFW_MAGIC_STR;
@@ -497,11 +543,12 @@ static void rawSmc8(uint64_t r[8]) {
     r[4] = x4; r[5] = x5; r[6] = x6; r[7] = x7;
 }
 
-int64_t scmGpuInitRegs(uint32_t reqMask, uint32_t *outCalls) {
-    // SM8750_SCM_GPU_INIT_REGS = 0x42002801 (yielding SMC64 SiP svc=0x28 cmd=0x01), 1 value arg
+int64_t scmCall(uint32_t fid, uint32_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+                uint64_t *outX1, uint32_t *outCalls) {
     uint32_t calls = 0;
+    if (outX1) *outX1 = 0;
     for (int busyTry = 0; busyTry < 5; ++busyTry) {
-        uint64_t cur[8] = {0x42002801ULL, 1ULL, (uint64_t)reqMask, 0, 0, 0, 0, 0};
+        uint64_t cur[8] = {fid, arginfo, a0, a1, a2, a3, 0, 0};
         for (int iter = 0; iter < 128; ++iter) {
             uint64_t regs[8];
             for (int i = 0; i < 8; ++i) regs[i] = cur[i];
@@ -532,12 +579,17 @@ int64_t scmGpuInitRegs(uint32_t reqMask, uint32_t *outCalls) {
                 IOSleep(30);
                 break;
             }
+            if (outX1) *outX1 = regs[1];
             if (outCalls) *outCalls = calls;
             return x0;
         }
     }
     if (outCalls) *outCalls = calls;
     return -12;
+}
+
+int64_t scmGpuInitRegs(uint32_t reqMask, uint32_t *outCalls) {
+    return scmCall(0x42002801u, 1u, (uint64_t)reqMask, 0, 0, 0, nullptr, outCalls);
 }
 
 static uint32_t hfiHdr(uint8_t id, uint8_t type, uint8_t dwords, uint16_t seq) {
@@ -719,7 +771,9 @@ void boostOryonCpuScmi() {
     //   /soc/qcom,pdp-scmi (protocol@13 PERF, referenced by all 8 Oryon /cpus/cpu@* clocks):
     //   mboxes = <&pdp0 (0x19990000) chan 0> -> doorbell = 0x19990000 + 0x100 + 8*0 + 4 = 0x19990104
     //   shmem  = pdp-sram@81f08000/scmi-shmem@80 -> PA 0x81f08080, size 0x80 (128 B)
-    uint32_t targetPct = 85u;
+    // Conservative cool default (45% -> ~1.9-2.1 GHz) until dynamic governor + TSENS loop is wired!
+    // Never pin Oryon at 85% statically (overheats under sustained software rendering).
+    uint32_t targetPct = 45u;
     (void)PE_parse_boot_argn("nx-cpufreq", &targetPct, sizeof(targetPct));
     if (targetPct == 0u) return;
     if (targetPct > 100u) targetPct = 100u;
@@ -868,7 +922,7 @@ void boostOryonCpuScmi() {
     gpuLog(buf);
 }
 
-void runStage4a4HfiAndGxOn(const GpuWin &gmu, const GpuWin &rscc, const GpuWin &gxclk,
+bool runStage4a4HfiAndGxOn(const GpuWin &gmu, const GpuWin &rscc, const GpuWin &gxclk,
                            const GpuWin &kgsl, const GpuWin &cxMisc) {
     char buf[256];
     ArcLevels gfx, gmxc, cx, mx;
@@ -876,7 +930,7 @@ void runStage4a4HfiAndGxOn(const GpuWin &gmu, const GpuWin &rscc, const GpuWin &
     if (!loadArcLevels("gfx.lvl", &gfx) || !loadArcLevels("cx.lvl", &cx) || !loadArcLevels("mx.lvl", &mx) ||
         !loadBcmInfo("SH0", &sh0) || !loadBcmInfo("MC0", &mc0) || !loadBcmInfo("ACV", &acv) || !loadBcmInfo("CN0", &cn0)) {
         gpuLog("[nx-gpu] Stage-4A-4 FAIL: missing cmd-db ARC/BCM resources\n");
-        return;
+        return false;
     }
     const bool hasGmxc = loadArcLevels("gmxc.lvl", &gmxc);
     const ArcLevels &gxSec = hasGmxc ? gmxc : mx;
@@ -1106,6 +1160,254 @@ void runStage4a4HfiAndGxOn(const GpuWin &gmu, const GpuWin &rscc, const GpuWin &
              "gx_gdsc=%08x gxpll=%08x/%08x/%08x rbbm=%08x/%08x\n",
              oobOk, oobUs, gxOn, gxUs, gfxPwr, rpmhSt, cxGfxSt, gxGdsc, gxPll0, gxOp, gxL, rbbmSt, rbbmSt1);
     gpuLog(buf);
+    return m9 && m9e == 0u && oobOk && gxOn;
+}
+
+static uint32_t pm4OddParity(uint32_t x) {
+    return (__builtin_popcount(x) & 1) ? 0u : 1u;
+}
+static uint32_t pm4Type7(uint32_t opcode, uint32_t count) {
+    return (7u << 28) | ((opcode & 0x7fu) << 16) | (pm4OddParity(opcode & 0x7fu) << 23) |
+           (count & 0x7fffu) | (pm4OddParity(count & 0x7fffu) << 15);
+}
+
+// Stage-4A-5 (nx-gpu>=5): SMMU CB0 (SID 0 + LPAC SID 1) + SQE/AQE + Gen8 hw_init + Ring0 CP_ME_INIT
+// + ZAP PAS 13 + CP_SET_SECURE_MODE 0 + CP_MEM_WRITE / CP_EVENT_WRITE7 Fence Self-Test!
+bool runStage4a5CpAndZap(const GpuWin &smmu, uint32_t smmuIdr1, const GpuWin &kgsl, const GpuWin &gmu) {
+    char buf[256];
+    const uint32_t sqeLen = gNx819jGpuFwSlot.hdr.sqe_len;
+    const uint32_t aqeLen = gNx819jGpuFwSlot.hdr.aqe_len;
+    const uint32_t zapLen = gNx819jGpuFwSlot.hdr.zap_len;
+    if (sqeLen <= 4u || aqeLen <= 4u || zapLen < 64u ||
+        gNx819jGpuFwSlot.hdr.sqe_off + sqeLen > NX819J_GPUFW_CAPACITY ||
+        gNx819jGpuFwSlot.hdr.aqe_off + aqeLen > NX819J_GPUFW_CAPACITY ||
+        gNx819jGpuFwSlot.hdr.zap_off + zapLen > NX819J_GPUFW_CAPACITY) {
+        gpuLog("[nx-gpu] Stage-4A-5 FAIL: missing SQE/AQE/ZAP firmware in fw-slot\n");
+        return false;
+    }
+
+    // 1. Setup SMMU CB0 (SID 0 user + SID 1 LPAC) + SCM CP_SMMU_APERTURE(0)
+    constexpr uint32_t kVaSqe = 0x00100000u;
+    constexpr uint32_t kVaAqe = 0x00140000u;
+    constexpr uint32_t kVaRing = 0x00180000u;
+    constexpr uint32_t kVaMemptrs = 0x00190000u;
+    constexpr uint32_t kVaPwrup = 0x00194000u;
+    constexpr uint32_t kRingBytes = 0x8000u; // 32 KiB = 8192 dwords
+
+    if (!gGpuCb0.initTables() ||
+        !gGpuSqeBuf.alloc(sqeLen - 4u) || !gGpuAqeBuf.alloc(aqeLen - 4u) ||
+        !gGpuRingBuf.alloc(kRingBytes) || !gGpuMemptrsBuf.alloc(0x1000u) || !gGpuPwrupBuf.alloc(0x1000u)) {
+        gpuLog("[nx-gpu] Stage-4A-5 FAIL: CB0 buffer alloc failed\n");
+        return false;
+    }
+    const volatile uint8_t *sqeSrc = &gNx819jGpuFwSlot.payload[gNx819jGpuFwSlot.hdr.sqe_off + 4u];
+    for (uint32_t i = 0; i < sqeLen - 4u; ++i) gGpuSqeBuf.va[i] = sqeSrc[i];
+    cleanDcacheRange(gGpuSqeBuf.va, gGpuSqeBuf.size);
+
+    const volatile uint8_t *aqeSrc = &gNx819jGpuFwSlot.payload[gNx819jGpuFwSlot.hdr.aqe_off + 4u];
+    for (uint32_t i = 0; i < aqeLen - 4u; ++i) gGpuAqeBuf.va[i] = aqeSrc[i];
+    cleanDcacheRange(gGpuAqeBuf.va, gGpuAqeBuf.size);
+
+    cleanDcacheRange(gGpuRingBuf.va, gGpuRingBuf.size);
+    cleanDcacheRange(gGpuMemptrsBuf.va, gGpuMemptrsBuf.size);
+    cleanDcacheRange(gGpuPwrupBuf.va, gGpuPwrupBuf.size);
+
+    if (!gGpuCb0.mapRange(kVaSqe, gGpuSqeBuf.pa, gGpuSqeBuf.size) ||
+        !gGpuCb0.mapRange(kVaAqe, gGpuAqeBuf.pa, gGpuAqeBuf.size) ||
+        !gGpuCb0.mapRange(kVaRing, gGpuRingBuf.pa, gGpuRingBuf.size) ||
+        !gGpuCb0.mapRange(kVaMemptrs, gGpuMemptrsBuf.pa, gGpuMemptrsBuf.size) ||
+        !gGpuCb0.mapRange(kVaPwrup, gGpuPwrupBuf.pa, gGpuPwrupBuf.size) ||
+        !gGpuCb0.programSmmuCb0(smmu, smmuIdr1)) {
+        gpuLog("[nx-gpu] Stage-4A-5 FAIL: SMMU CB0 setup failed\n");
+        return false;
+    }
+
+    uint64_t apX1 = 0;
+    const int64_t apRc = scmCall(0x42000c1bu, 4u, 0xffff0000u, 0xffffffffu, 0xffffffffu, 0xffffffffu, &apX1, nullptr);
+
+    // 2. Minimal Gen8 hw_init (matches A830Cp.cpp annibale proven sequence)
+    auto gpuW = [&](uint32_t dw, uint32_t val) { kgsl.w32((uint64_t)dw * 4ULL, val); };
+    auto gpuW64 = [&](uint32_t dw, uint64_t val) {
+        kgsl.w32((uint64_t)dw * 4ULL, (uint32_t)val);
+        kgsl.w32((uint64_t)(dw + 1u) * 4ULL, (uint32_t)(val >> 32));
+    };
+    auto gpuR = [&](uint32_t dw) -> uint32_t { return kgsl.r32((uint64_t)dw * 4ULL); };
+    auto setPipe = [&](uint32_t pipe) { gpuW(0x0081cu, (pipe & 0xfu) << 12); };
+
+    setPipe(0u);
+    gpuW(0x03c45u, 0u); // GBIF_HALT = 0
+    gpuW(0x0000au, 0u); // RBBM_GBIF_HALT = 0
+    gpuW(0x00062u, 0u); // RBBM_INT_0_MASK = 0 (polled bring-up)
+    gpuW(0x0019eu, 0xffffffffu);           // A8XX_RBBM_PERFCTR_GPU_BUSY_MASKED
+    gpuW64(0x00f08u, 0x04000000ULL);       // A8XX_UCHE_CCHE_GC_GMEM_RANGE_MIN (64 MiB aligned)
+    gpuW64(0x0ae10u, 0x04000000ULL);       // A8XX_SP_HLSQ_GC_GMEM_RANGE_MIN
+    gpuW64(0x00e08u, 0x0001fffffffff000ULL); // A8XX_UCHE_TRAP_BASE (49-bit top - 4K)
+    gpuW64(0x00e06u, 0x0001fffffffff000ULL); // A8XX_UCHE_WRITE_THRU_BASE
+    gpuW(0x00e11u, 0x81u);                 // A8XX_UCHE_CLIENT_PF
+    gpuW(0x00814u, 0x00000101u);           // A8XX_CP_SMMU_STREAM_ID_LPAC (SID 1)
+
+    // Per-pipe APRIV & fault masks (BR=1, BV=2, AQE0=4, AQE1=5, DDE_BR=6, DDE_BV=7)
+    static const uint32_t kPipes[6] = {1u, 2u, 4u, 5u, 6u, 7u};
+    for (unsigned i = 0; i < 6u; ++i) {
+        setPipe(kPipes[i]);
+        gpuW(0x0084du, (kPipes[i] == 1u) ? 0x6fu : 0x0fu); // CP_APRIV_CNTL_PIPE
+        gpuW(0x008b8u, 0x07e83f7fu);                       // CP_INTERRUPT_STATUS_MASK_PIPE
+        gpuW(0x008b4u, 0x0000077fu);                       // CP_HW_FAULT_STATUS_MASK_PIPE
+    }
+    setPipe(0u);
+    gpuW(0x008b6u, 0x007f007fu); // CP_INTERRUPT_STATUS_MASK_GLOBAL
+    // Clear A8XX_RBBM_SECVID_TSB_CNTL (0x0f803), BASE (0x0f800), SIZE (0x0f802)
+    gpuW(0x0f803u, 0u);
+    gpuW64(0x0f800u, 0ULL);
+    gpuW(0x0f802u, 0u);
+
+    // 3. Program SQE/AQE bases & Ring0 registers -> Start SQE -> Submit CP_ME_INIT (10 dwords)
+    gpuW64(0x00816u, kVaSqe);         // CP_SQE_INSTR_BASE
+    gpuW64(0x00818u, kVaAqe);         // CP_AQE_INSTR_BASE_0
+    gpuW64(0x00800u, kVaRing);        // CP_RB_BASE
+    gpuW(0x00802u, 0x0000020cu);      // CP_RB_CNTL (32 KiB, 32 B block)
+    gpuW64(0x00804u, kVaMemptrs);     // CP_RB_RPTR_ADDR (BR shadow @ +0)
+    gpuW64(0x00808u, kVaMemptrs + 8); // CP_RB_RPTR_ADDR_BV (BV shadow @ +8)
+
+    gpuW(0x00815u, 1u); // CP_SQE_CNTL = START!
+    const uint32_t sqeCntlRb = gpuR(0x00815u);
+
+    auto *ring = reinterpret_cast<uint32_t *>(gGpuRingBuf.va);
+    auto *memptrs = reinterpret_cast<uint32_t *>(gGpuMemptrsBuf.va);
+    uint32_t wp = 0;
+    auto emit = [&](uint32_t w) { ring[wp++] = w; };
+    auto kickAndWait = [&](uint32_t timeoutUs) -> bool {
+        cleanDcacheRange(gGpuRingBuf.va, 4096u);
+        gpuW(0x00807u, wp); // CP_RB_WPTR
+        const uint64_t t0 = nowUs();
+        while ((nowUs() - t0) < timeoutUs) {
+            cleanDcacheRange(gGpuMemptrsBuf.va, 256u);
+            const uint32_t rp = gpuR(0x00806u);
+            const uint32_t sh = memptrs[0];
+            if (rp == wp && sh == wp) return true;
+            IODelay(100);
+        }
+        return false;
+    };
+
+    // CP_THREAD_CONTROL (0x17, 1) + CP_ME_INIT (0x48, 7) = 10 dwords
+    emit(pm4Type7(0x17u, 1u));
+    emit(0x08000000u); // CONCURRENT_BIN_DISABLE
+    emit(pm4Type7(0x48u, 7u));
+    emit(0x0000014bu); // MULTI_CONTEXT | ERROR_DETECTION | DEFAULT_RESET | NO_PERFCTR_SAVE | PWRUP_LIST
+    emit(0x00000003u); // HW_CONTEXTS
+    emit(0x20000000u); // ERROR_DETECT
+    emit(0x00000002u); // OPERATION_MODE
+    emit(kVaPwrup);    // PWRUP_LIST lo
+    emit(0u);          // PWRUP_LIST hi
+    emit(0x80000000u); // DYN_TRIPLETS
+
+    const bool meInitOk = kickAndWait(250000u);
+    const uint32_t rpAfterMe = gpuR(0x00806u);
+    const uint32_t bvAfterMe = gpuR(0x0080au);
+    cleanDcacheRange(gGpuMemptrsBuf.va, 256u);
+    const uint32_t shAfterMe = memptrs[0];
+
+    // 4. ZAP PAS 13 (gen81100_zap.mbn -> PAS_INIT_IMAGE -> copy PT_LOAD to 0x9959c000 -> PAS_MEM_SETUP -> AUTH_AND_RESET)
+    int64_t zapInitRc = -99, zapMemRc = -99, zapAuthRc = -99;
+    uint64_t zapInitX1 = 0, zapMemX1 = 0, zapAuthX1 = 0;
+    bool secExitOk = false;
+    if (meInitOk) {
+        const volatile uint8_t *zf = &gNx819jGpuFwSlot.payload[gNx819jGpuFwSlot.hdr.zap_off];
+        // Parse ELF32 PHDRs: ph0=header, ph1=PT_LOAD (relocatable), ph2=HASH
+        const uint32_t phoff = rdLe32(zf + 28u);
+        const uint32_t phnum = (uint32_t)(zf[44] | ((uint32_t)zf[45] << 8));
+        uint32_t hdrSz = 0, hashOff = 0, hashSz = 0, loadOff = 0, loadFsz = 0, loadMsz = 0;
+        for (uint32_t i = 0; i < phnum && i < 8u; ++i) {
+            const uint32_t po = phoff + i * 32u;
+            const uint32_t pt = rdLe32(zf + po + 0u);
+            const uint32_t pof = rdLe32(zf + po + 4u);
+            const uint32_t fsz = rdLe32(zf + po + 16u);
+            const uint32_t msz = rdLe32(zf + po + 20u);
+            const uint32_t flg = rdLe32(zf + po + 24u);
+            if (i == 0u) hdrSz = fsz;
+            else if ((flg & (7u << 24)) == (2u << 24)) { hashOff = pof; hashSz = fsz; }
+            else if (pt == 1u && msz > 0u) { loadOff = pof; loadFsz = fsz; loadMsz = msz; }
+        }
+        ContigBuf metaBuf;
+        if (hdrSz > 0u && hashSz > 0u && hdrSz + hashSz <= 4096u && loadFsz > 0u && loadMsz <= NX819J_GPU_SZ_ZAP &&
+            metaBuf.alloc(4096u)) {
+            for (uint32_t i = 0; i < hdrSz; ++i) metaBuf.va[i] = zf[i];
+            for (uint32_t i = 0; i < hashSz; ++i) metaBuf.va[hdrSz + i] = zf[hashOff + i];
+            cleanDcacheRange(metaBuf.va, 4096u);
+            // SCM_ARGS(2, VAL=0, RW=2) -> arginfo = 2 | (0<<4) | (2<<6) = 0x82
+            zapInitRc = scmCall(0x42000201u, 0x82u, 13ULL, metaBuf.pa, 0, 0, &zapInitX1, nullptr);
+            if (zapInitRc == 0 && (uint32_t)zapInitX1 == 0u) {
+                GpuWin zapMem;
+                if (zapMem.open(NX819J_GPU_PA_ZAP, NX819J_GPU_SZ_ZAP)) {
+                    for (uint32_t i = 0; i < 4096u; ++i) zapMem.base[i] = 0u;
+                    for (uint32_t i = 0; i < loadFsz; ++i) zapMem.base[i] = zf[loadOff + i];
+                    __asm__ volatile("dsb sy" ::: "memory");
+                    zapMemRc = scmCall(0x42000202u, 3u, 13ULL, NX819J_GPU_PA_ZAP, 0x1000ULL, 0, &zapMemX1, nullptr);
+                    if (zapMemRc == 0 && (uint32_t)zapMemX1 == 0u) {
+                        zapAuthRc = scmCall(0x42000205u, 1u, 13ULL, 0, 0, 0, &zapAuthX1, nullptr);
+                    }
+                }
+            }
+        }
+        // Exit secure mode via CP_SET_SECURE_MODE (0x66, 1) -> 0
+        if (zapAuthRc == 0 && (uint32_t)zapAuthX1 == 0u) {
+            emit(pm4Type7(0x66u, 1u));
+            emit(0u);
+            secExitOk = kickAndWait(250000u);
+        }
+    }
+
+    // 5. Ring0 CP_MEM_WRITE + CP_EVENT_WRITE7 Fence Self-Test (proves live GPU DRAM DMA through CB0!)
+    bool fenceOk = false;
+    uint32_t testVal0 = 0, testVal1 = 0;
+    if (meInitOk) {
+        memptrs[4] = 0xdead0001u;
+        memptrs[5] = 0xdead0002u;
+        cleanDcacheRange(gGpuMemptrsBuf.va, 256u);
+
+        // CP_MEM_WRITE (0x3d, 3): addr_lo, addr_hi, val
+        emit(pm4Type7(0x3du, 3u));
+        emit(kVaMemptrs + 16u);
+        emit(0u);
+        emit(0x12345678u);
+        // CP_EVENT_WRITE7 (0x46, 4): CACHE_CLEAN(0x31)|WRITE_ENABLED(1<<27), addr_lo, addr_hi, val
+        emit(pm4Type7(0x46u, 4u));
+        emit(0x08000031u);
+        emit(kVaMemptrs + 20u);
+        emit(0u);
+        emit(0xfeedfaceu);
+
+        fenceOk = kickAndWait(250000u);
+        cleanDcacheRange(gGpuMemptrsBuf.va, 256u);
+        testVal0 = memptrs[4];
+        testVal1 = memptrs[5];
+    }
+
+    const uint32_t globalPages = 2u << ((smmuIdr1 >> 28) & 7u);
+    const uint32_t cb0Off = (globalPages + 0u) * 0x1000u;
+    const uint32_t cb0Fsr = smmu.r32(cb0Off + 0x058u);
+    const uint32_t cb0Far = smmu.r32(cb0Off + 0x060u);
+    const uint32_t int0 = gpuR(0x0006au);
+    const uint32_t cpGlb = gpuR(0x008b5u);
+    const uint32_t rbbmSt = gpuR(0x00012u);
+    uint32_t sqePcBr = 0;
+    setPipe(1u);
+    gpuW(0x008f0u, 0u);
+    sqePcBr = gpuR(0x008f1u);
+    setPipe(0u);
+
+    snprintf(buf, sizeof(buf),
+             "[nx-gpu] Stage-4A-5 CP+ZAP: ap=%lld sqe=%x me_ok=%d(rp=%u/%u bv=%u) "
+             "zap=%lld/%x,%lld/%x,%lld/%x sec0=%d | fence_ok=%d val=%08x/%08x "
+             "rbbm=%08x int0=%08x cpglb=%08x pc=%x cb0=%08x/%08x g2h=%08x\n",
+             (long long)apRc, sqeCntlRb, meInitOk, rpAfterMe, shAfterMe, bvAfterMe,
+             (long long)zapInitRc, (uint32_t)zapInitX1, (long long)zapMemRc, (uint32_t)zapMemX1,
+             (long long)zapAuthRc, (uint32_t)zapAuthX1, secExitOk,
+             fenceOk, testVal0, testVal1, rbbmSt, int0, cpGlb, sqePcBr, cb0Fsr, cb0Far,
+             gmu.r32(NX819J_GMU_G2H_INTR_INFO));
+    gpuLog(buf);
+    return meInitOk && fenceOk && testVal0 == 0x12345678u && testVal1 == 0xfeedfaceu;
 }
 
 bool runStage4a3GmuColdStart(const GpuWin &smmu, uint32_t idr1,
@@ -1346,14 +1648,14 @@ void gpuBringupThread(void *arg, wait_result_t) {
     gpuLog(buf);
 
     // 0. System Performance Tuning (runs on every boot unless nx-perf=0):
-    //    - Host DDR + CN0 bandwidth boost via RPMh DRV-2 (16.5 GB/s + ACV BIT0 + CN0)
-    //    - SM8975 Oryon CPU frequency boost via pdp-scmi protocol 0x13 (all 3 clusters)
+    //    - Host DDR + CN0 bandwidth boost via RPMh DRV-2 (8.17 GB/s cool default; enough for UI/GPU)
+    //    - SM8975 Oryon CPU frequency boost via pdp-scmi protocol 0x13 (45% cool default -> ~2.0 GHz)
     uint32_t perfEn = 1u;
     (void)PE_parse_boot_argn("nx-perf", &perfEn, sizeof(perfEn));
     if (perfEn) {
         int cn0Rc = -19, ddrRc = -19;
-        (void)voteHostDdrAndCn0(16500000u, &cn0Rc, &ddrRc);
-        snprintf(buf, sizeof(buf), "[nx-perf] host-ddr(16.5GB/s): cn0=%d ddr=%d\n", cn0Rc, ddrRc);
+        (void)voteHostDdrAndCn0(8171875u, &cn0Rc, &ddrRc);
+        snprintf(buf, sizeof(buf), "[nx-perf] host-ddr(8.17GB/s): cn0=%d ddr=%d\n", cn0Rc, ddrRc);
         gpuLog(buf);
         boostOryonCpuScmi();
     }
@@ -1539,7 +1841,10 @@ void gpuBringupThread(void *arg, wait_result_t) {
         }
         const bool gmuOk = runStage4a3GmuColdStart(smmu, smmuIdr1, gmu, rscc, kgsl);
         if (level >= 4u && gmuOk) {
-            runStage4a4HfiAndGxOn(gmu, rscc, gxclk, kgsl, cxMisc);
+            const bool gxOk = runStage4a4HfiAndGxOn(gmu, rscc, gxclk, kgsl, cxMisc);
+            if (level >= 5u && gxOk) {
+                (void)runStage4a5CpAndZap(smmu, smmuIdr1, kgsl, gmu);
+            }
         }
     }
 
