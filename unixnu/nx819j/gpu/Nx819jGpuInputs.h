@@ -9,9 +9,9 @@
 #pragma once
 #include <stdint.h>
 
-// Identity
+// Identity (qcom,adreno-gpu-gen8-11-1: ADRENO_GMU_REV(8, 11, 1) = 0x080b0100 -> gen81100_gmu.bin tbl 0x1d874, pll_type=7)
 #define NX819J_GPU_CHIP_ID          0x44051401u
-#define NX819J_GPU_GMU_CHIP_ID      0x08110100u
+#define NX819J_GPU_GMU_CHIP_ID      0x080b0100u
 #define NX819J_GPU_UBWC_MODE        6u
 #define NX819J_GPU_MIN_ACCESS_LEN   32u
 

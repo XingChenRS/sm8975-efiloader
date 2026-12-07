@@ -1056,6 +1056,9 @@ void runStage4a4HfiAndGxOn(const GpuWin &gmu, const GpuWin &rscc, const GpuWin &
              gmu.r32(NX819J_GMU_AO_HOST_INTR_STS), rscc.r32(NX819J_RSCC_STATUS0_DRV0),
              rscc.r32(NX819J_RSCC_SEQ_BUSY_DRV0));
     gpuLog(buf);
+    uint32_t gxPll0 = gxclk.base ? gxclk.r32(0x0000u) : 0u;
+    uint32_t gxOp = gxclk.base ? gxclk.r32(0x0004u) : 0u;
+    uint32_t gxL = gxclk.base ? gxclk.r32(0x0010u) : 0u;
     if (hfi.dbgCount > 0u) {
         char asc[68] = {};
         size_t ap = 0;
@@ -1091,9 +1094,6 @@ void runStage4a4HfiAndGxOn(const GpuWin &gmu, const GpuWin &rscc, const GpuWin &
                 }
             }
         }
-        uint32_t gxPll0 = gxclk.base ? gxclk.r32(0x0000u) : 0u;
-        uint32_t gxOp = gxclk.base ? gxclk.r32(0x0004u) : 0u;
-        uint32_t gxL = gxclk.base ? gxclk.r32(0x0010u) : 0u;
         snprintf(buf, sizeof(buf),
                  "[nx-gpu] GMU-LOG wptr=%u gxpll=%08x/%08x/%08x mmio(%u)=%08x %08x %08x %08x %08x %08x %08x %08x\n",
                  logWptr, gxPll0, gxOp, gxL, nHits,
@@ -1103,8 +1103,8 @@ void runStage4a4HfiAndGxOn(const GpuWin &gmu, const GpuWin &rscc, const GpuWin &
     }
     snprintf(buf, sizeof(buf),
              "[nx-gpu] Stage-4A-4 GX: oob=%d(%uus) gx_on=%d(%uus) gfx_pwr=%08x rpmh=%08x cx_gx=%08x "
-             "gx_gdsc=%08x rbbm=%08x/%08x\n",
-             oobOk, oobUs, gxOn, gxUs, gfxPwr, rpmhSt, cxGfxSt, gxGdsc, rbbmSt, rbbmSt1);
+             "gx_gdsc=%08x gxpll=%08x/%08x/%08x rbbm=%08x/%08x\n",
+             oobOk, oobUs, gxOn, gxUs, gfxPwr, rpmhSt, cxGfxSt, gxGdsc, gxPll0, gxOp, gxL, rbbmSt, rbbmSt1);
     gpuLog(buf);
 }
 
@@ -1263,7 +1263,9 @@ bool runStage4a3GmuColdStart(const GpuWin &smmu, uint32_t idr1,
     gmu.w32(NX819J_GMU_MRC_GBIF_QOS, 0x33u);
     kgsl.w32(NX819J_GBIF_HALT, 1u << 3);
     gmu.w32(NX819J_GMU_GENERAL_9, 0u);
-    gmu.w32(NX819J_GMU_GENERAL_10, NX819J_GPU_GMU_CHIP_ID);
+    uint32_t gmuCid = NX819J_GPU_GMU_CHIP_ID;
+    (void)PE_parse_boot_argn("nx-gmu-cid", &gmuCid, sizeof(gmuCid));
+    gmu.w32(NX819J_GMU_GENERAL_10, gmuCid);
     gmu.w32(NX819J_GMU_GENERAL_8, (NX819J_GMU_VA_LOG & 0xfffff000u) | ((NX819J_GMU_LOG_BYTES / 0x1000u) - 1u));
     gmu.w32(NX819J_GMU_SYS_BUS_CFG, 1u);
     gmu.w32(NX819J_GMU_ICACHE_CFG, 1u);
