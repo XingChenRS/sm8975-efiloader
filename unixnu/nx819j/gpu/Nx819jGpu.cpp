@@ -1776,6 +1776,7 @@ bool runStage4bAdreno850Publish(const GpuWin &smmu, const GpuWin &kgsl, const Gp
     static ArmSmmu4KIo gSmmuIo;
     static NativeAdrenoRingClock gRingClock;
     static NativeAdrenoRingIo gRingIo;
+    static NativeAdrenoRingCache gRingCache;
     static A830CpIo gCpIo;
     static A830CpSmmu gCpSmmu;
     static NativeAdrenoTimeIo gTimeIo;
@@ -1911,18 +1912,21 @@ bool runStage4bAdreno850Publish(const GpuWin &smmu, const GpuWin &kgsl, const Gp
     gRingIo.fence_status = [](void *c, int clear, uint32_t *st) -> int {
         const GpuWin *gm = static_cast<CpWins *>(c)->gmu;
         *st = gm->r32(A830_GMU_REG_BYTE(A8XX_GMUAO_AHB_FENCE_STATUS));
-        if (clear && (*st & 1u)) gm->w32(A830_GMU_REG_BYTE(A8XX_GMUAO_AHB_FENCE_STATUS_CLR), 1u);
+        if (clear && *st) gm->w32(A830_GMU_REG_BYTE(A8XX_GMUAO_AHB_FENCE_STATUS_CLR), A830_AHB_FENCE_STATUS_CLR_VALUE);
         return 0;
     };
     gRingIo.delay_us = [](void *, uint32_t us) { IODelay(us); };
 
-    if ((r = gRing.attach(&gRingIo, nullptr,
+    gRingCache = {};
+    if ((r = gRing.attach(&gRingIo, &gRingCache,
                           const_cast<void *>(bufs[GpuBufferRing].cpu), (size_t)bufs[GpuBufferRing].bytes, bufs[GpuBufferRing].iova,
                           const_cast<void *>(bufs[GpuBufferMemptrs].cpu), (size_t)bufs[GpuBufferMemptrs].bytes, bufs[GpuBufferMemptrs].iova)) != kIOReturnSuccess) {
         snprintf(buf, sizeof(buf), "[nx-gpu] Stage-4B FAIL: ring.attach rc=0x%x\n", (unsigned)r);
         gpuLog(buf);
         return false;
     }
+    memset(const_cast<void *>(bufs[GpuBufferPwrup].cpu), 0, (size_t)bufs[GpuBufferPwrup].bytes);
+    __asm__ volatile("dsb sy" ::: "memory");
 
     gCpIo = {};
     gCpIo.cookie = &gCpWins;
@@ -1964,16 +1968,16 @@ bool runStage4bAdreno850Publish(const GpuWin &smmu, const GpuWin &kgsl, const Gp
     if ((r = gCp.attach(&gCpIo, &gRing, &gCpSmmu)) != kIOReturnSuccess ||
         (r = gCp.hwInit(hwCfg)) != kIOReturnSuccess ||
         (r = gCp.loadMicrocode(GpuSqeIova, GpuAqeIova)) != kIOReturnSuccess ||
-        (r = gCp.startRing(GpuRingIova, GpuRingBytes, GpuMemptrsIova)) != kIOReturnSuccess ||
+        (r = gCp.startRing(bufs[GpuBufferRing].iova, bufs[GpuBufferRing].bytes, bufs[GpuBufferMemptrs].iova)) != kIOReturnSuccess ||
         (r = gCp.startCp(GpuPwrupIova, &meFence)) != kIOReturnSuccess) {
         const auto &f = gCp.failure();
         gCp.dumpStall(&adreno830_status);
         const auto &st = gCp.stall();
         snprintf(buf, sizeof(buf),
                  "[nx-gpu] Stage-4B FAIL: CP init/start rc=0x%x step=0x%x reason=%u reg=0x%llx val=0x%llx exp=0x%llx "
-                 "rp=%u/%u rbbm=%08x int0=%08x pc=%x\n",
+                 "rp=%u/%u rbbm=%08x cx=%08x int0=%08x pc=%x\n",
                  (unsigned)r, f.step, f.reason, (unsigned long long)f.reg, (unsigned long long)f.value,
-                 (unsigned long long)f.expect, st.rptr, st.shadow_rptr, st.rbbm_status, st.int0_status,
+                 (unsigned long long)f.expect, st.rptr, st.shadow_rptr, st.rbbm_status, st.cx_busy, st.int0_status,
                  st.pipe[0].sqe_stat[0]);
         gpuLog(buf);
         return false;
@@ -2057,6 +2061,7 @@ bool runStage4bAdreno850Publish(const GpuWin &smmu, const GpuWin &kgsl, const Gp
         gpuLog(buf);
         return false;
     }
+    gIrq.fallBack(); // polled mode: triggers immediate retire_call on fence completion!
     const A830FenceConfig fenceCfg = {
         reinterpret_cast<volatile uint32_t *>(const_cast<void *>(bufs[GpuBufferMemptrs].cpu)),
         &gIrq, 0u, 0u, 0u
