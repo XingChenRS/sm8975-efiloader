@@ -810,14 +810,12 @@ void boostOryonCpuScmi() {
         uint32_t lvlVal[64] = {};
         uint32_t lvlKhz[64] = {};
         uint32_t cnt = 0;
-        uint32_t lastRem = 0;
         for (uint32_t round = 0; round < 64u && cnt < 64u; ++round) {
             const uint32_t req[2] = {d, cnt};
             uint32_t lRx[24] = {}, lBytes = 0;
             if (scmiXfer(0x13u, 0x4u, req, 2u, lRx, 24u, &lBytes) != 0 || lBytes < 4u) break;
             const uint32_t ret = lRx[0] & 0xfffu;
             const uint32_t rem = (lRx[0] >> 16) & 0xffffu;
-            lastRem = rem;
             if (ret == 0u) break;
             for (uint32_t i = 0; i < ret && cnt < 64u; ++i) {
                 const uint32_t baseW = 1u + i * entryW;
@@ -845,19 +843,25 @@ void boostOryonCpuScmi() {
         uint32_t setTarget = curLvl;
         uint32_t setKhz = curKhz, maxKhz = (cnt ? lvlKhz[cnt - 1u] : 0u);
         int32_t setRc = 0;
+        uint32_t postLvl = curLvl;
         if (cnt > 0u && (flags & (1u << 30))) {
             uint32_t pick = (cnt - 1u) * targetPct / 100u;
             if (pick >= cnt) pick = cnt - 1u;
-            // Never downclock below UEFI boot performance level!
-            if (lvlVal[pick] > curLvl || curKhz == 0u) {
+            // Compare actual frequency in kHz (not opaque v4 level value!) and never downclock below UEFI boot freq.
+            if (lvlKhz[pick] > curKhz) {
                 setTarget = lvlVal[pick];
                 setKhz = lvlKhz[pick];
                 const uint32_t setReq[2] = {d, setTarget};
                 setRc = scmiXfer(0x13u, 0x7u, setReq, 2u, rx, 1u, &dBytes);
+                (void)scmiXfer(0x13u, 0x8u, &d, 1u, &postLvl, 1u, &dBytes);
             }
         }
-        int n = snprintf(buf + pos, sizeof(buf) - pos, " d%u(%u+%u:%uMHz->%u/%uMHz,rc=%d)",
-                         d, cnt, lastRem, curKhz / 1000u, setKhz / 1000u, maxKhz / 1000u, setRc);
+        uint32_t postKhz = setKhz;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            if (lvlVal[i] == postLvl) { postKhz = lvlKhz[i]; break; }
+        }
+        int n = snprintf(buf + pos, sizeof(buf) - pos, " d%u(%u:%u->%u/%uMHz,l=%u->%u,rc=%d)",
+                         d, cnt, curKhz / 1000u, postKhz / 1000u, maxKhz / 1000u, curLvl, postLvl, setRc);
         if (n > 0 && pos + (size_t)n < sizeof(buf) - 2u) pos += (size_t)n;
     }
     snprintf(buf + pos, sizeof(buf) - pos, "\n");
@@ -1064,9 +1068,37 @@ void runStage4a4HfiAndGxOn(const GpuWin &gmu, const GpuWin &rscc, const GpuWin &
         }
         asc[ap] = '\0';
         snprintf(buf, sizeof(buf),
-                 "[nx-gpu] Stage-4A-4 DBGQ(n=%u,sz=%u): hdr=%08x code=%08x w6..11=%08x %08x %08x %08x %08x %08x '%s'\n",
-                 hfi.dbgCount, hfi.lastDbgLen, hfi.lastDbg[0], hfi.lastDbg[1],
-                 hfi.lastDbg[6], hfi.lastDbg[7], hfi.lastDbg[8], hfi.lastDbg[9], hfi.lastDbg[10], hfi.lastDbg[11], asc);
+                 "[nx-gpu] Stage-4A-4 DBGQ(n=%u,sz=%u): hdr=%08x code=%08x '%s'\n",
+                 hfi.dbgCount, hfi.lastDbgLen, hfi.lastDbg[0], hfi.lastDbg[1], asc);
+        gpuLog(buf);
+
+        // Dump GMU log ring (gGmuLogBuf @ 0x60004000) around GENERAL_9 wptr + GXCLKCTL PLL/GDSCR!
+        // HAL_clk_ValidateRegTimeout logs the exact failing 0x440xxxxx register address right before timeout!
+        cleanDcacheRange(gGmuLogBuf.va, NX819J_GMU_LOG_BYTES);
+        const uint32_t logWptr = gmu.r32(NX819J_GMU_GENERAL_9);
+        const uint32_t *lw = reinterpret_cast<const uint32_t *>(gGmuLogBuf.va);
+        const uint32_t maxW = NX819J_GMU_LOG_BYTES / 4u;
+        uint32_t mmioHits[8] = {};
+        unsigned nHits = 0;
+        for (uint32_t i = 0; i < maxW; ++i) {
+            uint32_t v = lw[i];
+            if ((v & 0xfff00000u) == 0x44000000u) {
+                if (nHits < 8u) {
+                    mmioHits[nHits++] = v;
+                } else {
+                    for (unsigned k = 0; k < 7u; ++k) mmioHits[k] = mmioHits[k + 1u];
+                    mmioHits[7] = v;
+                }
+            }
+        }
+        uint32_t gxPll0 = gxclk.base ? gxclk.r32(0x0000u) : 0u;
+        uint32_t gxOp = gxclk.base ? gxclk.r32(0x0004u) : 0u;
+        uint32_t gxL = gxclk.base ? gxclk.r32(0x0010u) : 0u;
+        snprintf(buf, sizeof(buf),
+                 "[nx-gpu] GMU-LOG wptr=%u gxpll=%08x/%08x/%08x mmio(%u)=%08x %08x %08x %08x %08x %08x %08x %08x\n",
+                 logWptr, gxPll0, gxOp, gxL, nHits,
+                 mmioHits[0], mmioHits[1], mmioHits[2], mmioHits[3],
+                 mmioHits[4], mmioHits[5], mmioHits[6], mmioHits[7]);
         gpuLog(buf);
     }
     snprintf(buf, sizeof(buf),
