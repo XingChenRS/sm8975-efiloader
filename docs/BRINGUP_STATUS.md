@@ -228,7 +228,7 @@
 >   3. **盲区瓶颈**：由于当前缺少用户态 `os_log` 与 `.ips` 崩溃日志通道，无法看清卡顿瞬间是 `SpringBoard` / `backboardd` / `chronod` 等待同步、某项 GPU selector 回退，还是静态 CPU 频率 (`nx-cpufreq=45`) 下的任务抢占。
 >
 > **下一阶段接力目标**：
-> - **帧等待与输入**：GPU fence 轮询不再走 `IODelay(50)`（会并成 5–30 ms），触控空闲轮询 1 ms、按键 2 ms。
+> - **帧等待与输入**：GPU fence 不再走会睡成几十毫秒的 `IODelay(50)`。触控改挂 GICv3.1 ESPI 920，手指按下时 CPU 只在空闲档上再抬一档，松手回到 `nx-cpufreq=45`。DDR 仍是开机那一档 `8.17 GB/s`，不跟 CPU 一起拉高。
 > - **第一优先级仍是 USB**。要用 `UniXNU/QcomDwc3` 的 Apple `05ac:12ab` 路径，但地址必须是 Hawi 的：DWC3 `0x0a600000`、eUSB2 `0x00fe3000`、QMP `0x00fe8000`、`apps_rsc` `0x18900000`。不能直接套 SM8550 的 PHY `0x088e3000` / RSC `0x17a20000`，那会和现有触控/GPU 的 RPMh 抢 TCS。接上之后再抓 `os_log` 对随机卡顿。
 
 ---

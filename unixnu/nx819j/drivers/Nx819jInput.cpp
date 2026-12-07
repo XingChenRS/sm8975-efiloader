@@ -19,6 +19,7 @@
 #include <kern/clock.h>
 #include <kern/task.h>
 #include <kern/thread.h>
+#include <kern/sched_prim.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
@@ -31,6 +32,20 @@
 #include "Nx819jS3910.h"
 
 extern "C" void nx819j_ramoops_tail_puts(const char *s);
+extern "C" void nx819j_perf_interactive(int active);
+extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+                                      uint32_t *readback, uint64_t *router);
+extern "C" IOReturn armcpu_spi_mask(uint32_t intid, bool masked);
+
+// spi19 touch controller, GICv3.1 ESPI 920. INTID = 4096 + ESPI.
+constexpr uint32_t kNxTouchIrq = 4096u + 920u;
+static volatile uint32_t gTouchKick;
+static volatile int gWantInteractive;
+
+static void touchIrq(void *) {
+    __atomic_add_fetch(&gTouchKick, 1u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gTouchKick);
+}
 
 namespace {
 
@@ -153,7 +168,7 @@ struct SpmiV8Pon {
         const uint64_t off = (uint64_t)apid * 0x20ULL;
         const uint32_t cmd = (1u << 27) | ((uint32_t)reg << 4) | 0u;
         obsrvr.w32(off + 0x00ULL, cmd);
-        for (unsigned i = 0; i < 2000u; ++i) {
+        for (unsigned i = 0; i < 400u; ++i) {
             const uint32_t st = obsrvr.r32(off + 0x08ULL);
             if (st & 1u) {
                 if (st & 0x1eu) return false;
@@ -724,6 +739,15 @@ void inputWorker(void *, wait_result_t) {
         thread_t tth = nullptr;
         auto touchLoop = [](void *arg, wait_result_t) {
             thread_set_thread_name(current_thread(), "nx819j-touch");
+            uint32_t rb = 0;
+            uint64_t rt = 0;
+            const IOReturn irc = armcpu_spi_attach(kNxTouchIrq, false, touchIrq, nullptr, &rb, &rt);
+            const bool touchIrqOn = (irc == kIOReturnSuccess);
+            if (touchIrqOn) (void)armcpu_spi_mask(kNxTouchIrq, false);
+            char ibuf[128];
+            snprintf(ibuf, sizeof(ibuf), "[nx-touch] espi920 attach rc=%x rb=%u\n", (unsigned)irc, rb);
+            logBoth(ibuf);
+            uint32_t seenKick = __atomic_load_n(&gTouchKick, __ATOMIC_ACQUIRE);
             auto *ctx = static_cast<TouchThreadCtx *>(arg);
             struct s3910_frame prevFrame = {};
             uint32_t touchReports = 0;
@@ -735,7 +759,9 @@ void inputWorker(void *, wait_result_t) {
                     touchBound = nx819j_hid_bind_event_driver(ctx->touchDev, true);
                 }
                 const bool irqLow = ((ctx->tlmm->r32(158ULL * 0x1000ULL + 4ULL) & 1u) == 0u);
-                if (irqLow) {
+                const uint32_t kick = __atomic_load_n(&gTouchKick, __ATOMIC_ACQUIRE);
+                if (irqLow || kick != seenKick) {
+                    seenKick = kick;
                     struct s3910_frame cur = {};
                     const uint64_t tp0 = nowUs();
                     int prc = s3910_poll(ctx->ts, &cur);
@@ -762,12 +788,14 @@ void inputWorker(void *, wait_result_t) {
                         for (unsigned i = 0; i < S3910_CONTACTS; ++i) {
                             if (cur.contact[i].active) { fingersDown = true; break; }
                         }
+                        __atomic_store_n(&gWantInteractive, fingersDown ? 1 : 0, __ATOMIC_RELEASE);
                         prevFrame = cur;
                         touchErrors = 0;
                     } else if (prc == -104) {
                         if (s3910_start(ctx->ts) == 0) {
                             memset(&prevFrame, 0, sizeof(prevFrame));
                             fingersDown = false;
+                            __atomic_store_n(&gWantInteractive, 0, __ATOMIC_RELEASE);
                         }
                     } else if (prc < 0) {
                         if (++touchErrors <= 5u) {
@@ -777,12 +805,23 @@ void inputWorker(void *, wait_result_t) {
                     }
                 }
                 const bool irqMore = ((ctx->tlmm->r32(158ULL * 0x1000ULL + 4ULL) & 1u) == 0u);
-                if (irqMore) {
-                    preciseSleepUs(100ull); // Next queued frame is already pending
-                } else if (fingersDown) {
-                    preciseSleepUs(400ull); // ~2 kHz while a finger is down, so lift and fling stay timely
+                const uint32_t kickNow = __atomic_load_n(&gTouchKick, __ATOMIC_ACQUIRE);
+                if (irqMore || kickNow != seenKick) {
+                    continue;
+                }
+                if (fingersDown) {
+                    preciseSleepUs(400ull);
+                } else if (!touchIrqOn) {
+                    preciseSleepUs(1000ull);
                 } else {
-                    preciseSleepUs(1000ull); // 1 ms idle poll; first contact waits at most one period
+                    uint64_t delta = 0;
+                    nanoseconds_to_absolutetime(4000000ull, &delta);
+                    assert_wait_deadline((event_t)&gTouchKick, THREAD_UNINT, mach_absolute_time() + delta);
+                    if (__atomic_load_n(&gTouchKick, __ATOMIC_ACQUIRE) != seenKick) {
+                        clear_wait(current_thread(), THREAD_AWAKENED);
+                    } else {
+                        (void)thread_block(THREAD_CONTINUE_NULL);
+                    }
                 }
             }
         };
@@ -798,6 +837,7 @@ void inputWorker(void *, wait_result_t) {
     uint32_t btnEvents = 0;
     bool btnBound = false;
 
+    int perfApplied = 0;
     for (;;) {
         const uint64_t now = nowMs();
         if (btnDev) {
@@ -844,6 +884,12 @@ void inputWorker(void *, wait_result_t) {
                     md->release();
                 }
             }
+        }
+        const int wantPerf = (__atomic_load_n(&gWantInteractive, __ATOMIC_ACQUIRE) != 0 ||
+                              lastPwr || lastVolUp || lastVolDn) ? 1 : 0;
+        if (wantPerf != perfApplied) {
+            nx819j_perf_interactive(wantPerf);
+            perfApplied = wantPerf;
         }
         preciseSleepUs(2000ull); // 2 ms poll, 4 ms edge gap: press-to-report about 2-6 ms
     }
