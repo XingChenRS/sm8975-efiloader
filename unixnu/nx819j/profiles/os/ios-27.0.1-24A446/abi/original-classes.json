@@ -2,6 +2,16 @@
  "kernelcache_sha256": "fa07057bf34f33af1ec26681ad0c87c13e5aaa548a300740eddb0e92876e5f95",
  "addresses": "original kernelcache VAs; add the prelink collection slide for the linked kernel",
  "classes": {
+  "IOAcceleratorES": {
+   "bundle": "com.apple.iokit.IOGPUFamily",
+   "size": "0x88",
+   "slots": 168,
+   "vtable": "0xfffffff008298490",
+   "get_meta_class": "0xfffffff00a04e6f0",
+   "meta_class": "0xfffffff00b952818",
+   "constructor": "0xfffffff00a04e610",
+   "destructor": "0xfffffff00a04e680"
+  },
   "IOMobileFramebufferLegacy": {
    "bundle": "com.apple.iokit.IOMobileGraphicsFamily",
    "size": "0x1dd8",
