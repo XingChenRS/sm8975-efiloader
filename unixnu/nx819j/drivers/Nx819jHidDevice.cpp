@@ -149,7 +149,6 @@ const OSMetaClass *findMetaClass(const char *name) {
 }
 
 // Scoped IOHIDEventDriver personality for the SPI touchscreen (matching PaganiHidEvents.h:21-44).
-// Buttons use Apple's built-in generic HIDDefaultBehavior keyboard/consumer personality directly.
 bool registerTouchEventDriverPersonality(const char *product) {
     if (!gIOCatalogue || !product) return false;
     char xml[1024];
@@ -180,6 +179,37 @@ bool registerTouchEventDriverPersonality(const char *product) {
     OSSafeReleaseNULL(obj);
     char msg[160];
     snprintf(msg, sizeof(msg), "[nx-hid] touch personality (%s) -> %s\n", product, ok ? "OK" : "FAIL");
+    hidLog(msg);
+    return ok;
+}
+
+// Scoped IOHIDEventDriver personality for SPMI built-in side buttons (Power/Vol+/Vol-/Ring).
+// Required because iOS 27 stock IOHIDEventDriver Info.plist does not auto-match Transport="SPMI".
+bool registerButtonsEventDriverPersonality(const char *product) {
+    if (!gIOCatalogue || !product) return false;
+    char xml[1024];
+    int n = snprintf(
+        xml, sizeof(xml),
+        "<array><dict>"
+        "<key>IOClass</key><string>IOHIDEventDriver</string>"
+        "<key>IOProviderClass</key><string>IOHIDInterface</string>"
+        "<key>CFBundleIdentifier</key><string>com.apple.iokit.IOHIDFamily</string>"
+        "<key>HIDDefaultBehavior</key><string></string>"
+        "<key>Transport</key><string>SPMI</string>"
+        "<key>IOPropertyMatch</key><dict>"
+        "<key>Product</key><string>%s</string></dict>"
+        "<key>PrimaryUsagePage</key><integer>1</integer>"
+        "<key>PrimaryUsage</key><integer>6</integer>"
+        "<key>Built-In</key><true/>"
+        "</dict></array>",
+        product);
+    if (n <= 0 || (size_t)n >= sizeof(xml)) return false;
+    OSObject *obj = OSUnserializeXML(xml);
+    OSArray *arr = OSDynamicCast(OSArray, obj);
+    bool ok = arr && gIOCatalogue->addDrivers(arr, false);
+    OSSafeReleaseNULL(obj);
+    char msg[160];
+    snprintf(msg, sizeof(msg), "[nx-hid] buttons personality (%s) -> %s\n", product, ok ? "OK" : "FAIL");
     hidLog(msg);
     return ok;
 }
@@ -468,6 +498,8 @@ extern "C" IOService *nx819j_hid_create_device(IOService *provider, const Nx819j
     }
     if (cfg->digitizer) {
         (void)registerTouchEventDriverPersonality(cfg->product ? cfg->product : "NX819J Touch Screen");
+    } else {
+        (void)registerButtonsEventDriverPersonality(cfg->product ? cfg->product : "NX819J Hardware Buttons");
     }
 
     void *mem = OSObject::operator new(sizeof(Nx819jHidObj));

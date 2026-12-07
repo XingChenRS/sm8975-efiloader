@@ -328,8 +328,9 @@ struct GmuCb2Space {
     }
 
     bool mapRange(uint32_t iova, uint64_t pa, size_t bytes) {
-        // MAIR0 index 0 = NC (0x44), AP_EL0=1 (RW), SH_OUTER, AF=1, NG=1, executable for GMU CM3
-        const uint64_t pteFlags = 0x0000000000000e43ULL;
+        // MAIR0 idx0 = NC (0x44), AP=0b00 (EL1 RWX — NEVER AP=0b01 which forces implicit PXN=1 and faults CM3 ICACHE!),
+        // SH=0b11 (Inner Shareable), AF=1 (bit10), nG=1 (bit11), PXN=0, UXN=0 -> 0x0000000000000f03ULL
+        const uint64_t pteFlags = 0x0000000000000f03ULL;
         for (size_t off = 0; off < bytes; off += 4096u) {
             uint32_t va = iova + (uint32_t)off;
             uint64_t *l3 = nullptr;
@@ -382,8 +383,8 @@ struct GmuCb2Space {
             if ((smmu.r32(cbOff + 0x7f4u) & 1u) == 0u) break;
             IODelay(1);
         }
-        // 5. Enable CB2 translation
-        smmu.w32(cbOff + 0x000u, 0x00001167u); // SCTLR: M | TRE | AFE | CFRE | CFIE | HUPCF | ASIDPNE
+        // 5. Enable CB2 translation (M | TRE | AFE | CFRE; faults are polled)
+        smmu.w32(cbOff + 0x000u, 0x00000027u);
         // 6. Route SID 5 (GMU) -> CB2 via SMR[1] / S2CR[1]
         smmu.w32(0xc00u + 4u * slot, 0x00000300u | cb);               // S2CR: TRANS | NSH | CB2
         smmu.w32(0x800u + 4u * slot, (1u << 31) | NX819J_GPU_SID_GMU); // SMR: VALID | SID=5
@@ -612,14 +613,15 @@ void runStage4a3GmuColdStart(const GpuWin &smmu, uint32_t idr1,
     const uint32_t globalPages = 2u << ((idr1 >> 28) & 7u);
     const uint32_t cb2Off = (globalPages + 2u) * 0x1000u;
     const uint32_t cb2Fsr = smmu.r32(cb2Off + 0x058u);
+    const uint32_t cb2Fsynr0 = smmu.r32(cb2Off + 0x068u);
     const uint32_t cb2FarLo = smmu.r32(cb2Off + 0x060u);
     snprintf(buf, sizeof(buf),
              "[nx-gpu] Stage-4A-3 RESULT: tcm_w=%u ddr=%u itcm0=%08x ver=%08x/%08x/%08x | "
-             "fw_ok=%d init=%08x(%uus) hfi_ok=%d hfi=%08x g2h=%08x ao=%08x cb2_fsr=%08x far=%08x\n",
+             "fw_ok=%d init=%08x(%uus) hfi_ok=%d hfi=%08x g2h=%08x ao=%08x cb2_fsr=%08x syn=%08x far=%08x\n",
              tcmWords, ddrMapped, itcm0, coreVer, pwrVer, hfiVer,
              fwReady, initRes, initUs, hfiReady, hfiSts,
              gmu.r32(NX819J_GMU_G2H_INTR_INFO), gmu.r32(NX819J_GMU_AO_HOST_INTR_STS),
-             cb2Fsr, cb2FarLo);
+             cb2Fsr, cb2Fsynr0, cb2FarLo);
     gpuLog(buf);
 }
 
