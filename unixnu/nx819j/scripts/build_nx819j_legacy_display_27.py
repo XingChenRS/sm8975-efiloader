@@ -790,7 +790,15 @@ extern "C" OSObject *native_legacy_default_surface_create(OSObject *root,uint32_
 extern "C" uint64_t native_legacy_surface_allocation(OSObject *surface) {
     IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);return memory?memory->getLength():0;
 }
+unsigned NativeAdrenoSmmuOutputBits(uint32_t idr2) {
+    static const uint8_t bits[6] = {32, 36, 40, 42, 44, 48};
+    const unsigned code = (idr2 >> 4) & 15u;
+    return code > 5u ? 0u : bits[code];
+}
 extern "C" {
+int Sm8750ScmSetGpuSmmuAperture(void *, uint32_t, void *) { return 1; }
+void adreno830_recovery_report(uint8_t, uint64_t) {}
+uint8_t adreno830_recovery_gate(void) { return 0; }
 char boot_progress_ext[8][48];
 int boot_progress_prepare_scanout(void) { return 1; }
 void boot_progress_cancel_scanout(void) {}
