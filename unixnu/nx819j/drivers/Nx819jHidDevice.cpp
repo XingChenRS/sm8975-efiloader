@@ -341,7 +341,7 @@ bool install(IORegistryEntry *driver) {
     gOriginalDispatch = orig;
     __asm__ volatile("dmb ish" ::: "memory");
     *reinterpret_cast<void **>(driver) = ptrauth_sign_unauthenticated(
-        gWrappedVtable, ptrauth_key_process_independent_data,
+        static_cast<void *>(gWrappedVtable), ptrauth_key_process_independent_data,
         ptrauth_blend_discriminator(driver, kMetaClassBaseDiversity));
     char msg[160];
     snprintf(msg, sizeof(msg), "[nx-hid] edge hook installed on %s (edgeX=%d edgeY=%d)\n", name, gEdgeX, gEdgeY);
