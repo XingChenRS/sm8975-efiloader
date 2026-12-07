@@ -778,11 +778,11 @@ void inputWorker(void *, wait_result_t) {
                 }
                 const bool irqMore = ((ctx->tlmm->r32(158ULL * 0x1000ULL + 4ULL) & 1u) == 0u);
                 if (irqMore) {
-                    preciseSleepUs(250ull); // Drain next queued frame with real timestamp spacing
+                    preciseSleepUs(100ull); // Next queued frame is already pending
                 } else if (fingersDown) {
-                    preciseSleepUs(800ull); // High-rate active touch sampling (~800-1000 Hz) for instant lift & fling inertia
+                    preciseSleepUs(400ull); // ~2 kHz while a finger is down, so lift and fling stay timely
                 } else {
-                    preciseSleepUs(2000ull); // 2ms zero-coalescing idle poll
+                    preciseSleepUs(1000ull); // 1 ms idle poll; first contact waits at most one period
                 }
             }
         };
@@ -805,18 +805,18 @@ void inputWorker(void *, wait_result_t) {
                 btnBound = nx819j_hid_bind_event_driver(btnDev, false);
             }
             const bool volUpRaw = ((tlmm.r32(101ULL * 0x1000ULL + 4ULL) & 1u) == 0u);
-            if (volUpRaw != lastVolUp && (now - volUpChgMs) >= 10ull) {
+            if (volUpRaw != lastVolUp && (now - volUpChgMs) >= 4ull) {
                 lastVolUp = volUpRaw;
                 volUpChgMs = now;
             }
             if (ponOk) {
                 bool pwrRaw = false, volDnRaw = false;
                 if (spmiPon.pollKeys(&pwrRaw, &volDnRaw)) {
-                    if (pwrRaw != lastPwr && (now - pwrChgMs) >= 10ull) {
+                    if (pwrRaw != lastPwr && (now - pwrChgMs) >= 4ull) {
                         lastPwr = pwrRaw;
                         pwrChgMs = now;
                     }
-                    if (volDnRaw != lastVolDn && (now - volDnChgMs) >= 10ull) {
+                    if (volDnRaw != lastVolDn && (now - volDnChgMs) >= 4ull) {
                         lastVolDn = volDnRaw;
                         volDnChgMs = now;
                     }
@@ -845,7 +845,7 @@ void inputWorker(void *, wait_result_t) {
                 }
             }
         }
-        preciseSleepUs(8000ull); // 8ms zero-coalescing button poll -> ~15ms press/release latency (vs 80-120ms IOSleep)
+        preciseSleepUs(2000ull); // 2 ms poll, 4 ms edge gap: press-to-report about 2-6 ms
     }
 }
 

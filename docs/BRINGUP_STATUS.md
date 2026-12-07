@@ -228,7 +228,8 @@
 >   3. **盲区瓶颈**：由于当前缺少用户态 `os_log` 与 `.ips` 崩溃日志通道，无法看清卡顿瞬间是 `SpringBoard` / `backboardd` / `chronod` 等待同步、某项 GPU selector 回退，还是静态 CPU 频率 (`nx-cpufreq=45`) 下的任务抢占。
 >
 > **下一阶段接力目标**：
-> - **第一优先级：修通 USB（如 SM8975 `dwc3` / USB NCM / `usbmuxd`）**，使 PC 端能够直接实时捕获 iOS 系统内详细 `os_log` / 采样与崩溃报告，再据此彻底解决随机卡顿问题。
+> - **帧等待与输入**：GPU fence 轮询不再走 `IODelay(50)`（会并成 5–30 ms），触控空闲轮询 1 ms、按键 2 ms。
+> - **第一优先级仍是 USB**。要用 `UniXNU/QcomDwc3` 的 Apple `05ac:12ab` 路径，但地址必须是 Hawi 的：DWC3 `0x0a600000`、eUSB2 `0x00fe3000`、QMP `0x00fe8000`、`apps_rsc` `0x18900000`。不能直接套 SM8550 的 PHY `0x088e3000` / RSC `0x17a20000`，那会和现有触控/GPU 的 RPMh 抢 TCS。接上之后再抓 `os_log` 对随机卡顿。
 
 ---
 

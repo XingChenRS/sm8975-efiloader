@@ -145,6 +145,18 @@ uint64_t nowUs() {
     return ns / 1000ull;
 }
 
+// IODelay(1..50) goes through delay_for_interval and, once ml_delay_should_spin
+// is false, blocks on a coalesced timer for 5-30 ms. Fence polling must not do that.
+void spinUs(uint32_t us) {
+    if (!us) return;
+    uint64_t t0 = 0, t1 = 0;
+    const uint64_t ticks = ((uint64_t)us * 192ull + 9ull) / 10ull;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(t0));
+    do {
+        __asm__ volatile("yield\n\tmrs %0, cntpct_el0" : "=r"(t1));
+    } while ((t1 - t0) < ticks);
+}
+
 bool enableBranchVoted(const GpuWin &w, uint64_t reg, bool haltDelayOnly = false) {
     w.setBits(reg, 1u);
     if (haltDelayOnly) {
@@ -1513,7 +1525,7 @@ bool runStage4a5CpAndZap(const GpuWin &smmu, uint32_t smmuIdr1, const GpuWin &kg
     const uint32_t indirect[] = {pm4Type7(0x3f, 3), kVaIb, 0, 4};
     uint32_t fence = 0, observed = 0;
     IOReturn submit = nativeRing.submit(indirect, 4, &fence);
-    NativeAdrenoRingClock clock = {nullptr, [](void *) { return nowUs(); }, [](void *) { IODelay(50); return 0; }};
+    NativeAdrenoRingClock clock = {nullptr, [](void *) { return nowUs(); }, [](void *) { spinUs(50); return 0; }};
     const bool retired = !submit && nativeRing.wait(fence, &clock, 250000, &observed) == NativeAdrenoRingFenceComplete;
     cleanDcacheRange(result.va, sizeof(token));
     const uint32_t pixel = *reinterpret_cast<volatile uint32_t *>(result.va);
@@ -2268,7 +2280,7 @@ bool runStage4bAdreno850Publish(const GpuWin &smmu, const GpuWin &kgsl, const Gp
 
     gRingClock = {};
     gRingClock.now_us = [](void *) -> uint64_t { return nowUs(); };
-    gRingClock.idle = [](void *) -> int { IODelay(50); return 0; };
+    gRingClock.idle = [](void *) -> int { spinUs(50); return 0; };
 
     r = native_adreno_publish(gGpuCtx.vm(), &gSubmit, &gRing, &gRingClock, &gTimer, &gInfo,
                               gGpuCtx.inputBits(), gSmmu.outputBits());
