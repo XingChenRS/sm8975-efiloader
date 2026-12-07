@@ -603,7 +603,11 @@ public:
     compile_cpp(drv_dir / "Nx819jRpmh.cpp", out_dir / "Nx819jRpmh.o", inc_flags)
     compile_cpp(drv_dir / "Nx819jInput.cpp", out_dir / "Nx819jInput.o", inc_flags)
     compile_c(gpu_dir / "Nx819jGpuFwSlot.c", out_dir / "Nx819jGpuFwSlot.o", inc_flags)
-    compile_cpp(gpu_dir / "Nx819jGpu.cpp", out_dir / "Nx819jGpu.o", inc_flags)
+    ring_src = drv_dir / "Adreno830"
+    pm4_src = unixnu_checkout / "kits/AdrenoPM4"
+    compile_c(pm4_src / "AdrenoPM4.c", out_dir / "AdrenoPM4.o")
+    compile_cpp(ring_src / "NativeAdrenoRing.cpp", out_dir / "NativeAdrenoRing.o", ("-I", str(pm4_src)))
+    compile_cpp(gpu_dir / "Nx819jGpu.cpp", out_dir / "Nx819jGpu.o", (*inc_flags, "-I", str(ring_src)))
     accel_obj = out_dir / "Nx819jAccelerator.o"
     accel_late = out_dir / "Nx819jAccelerator.late.o"
     compile_cpp(gpu_dir / "Nx819jAccelerator.cpp", accel_obj, inc_flags)
@@ -947,6 +951,8 @@ extern "C" void nx819j_stage3_peripherals_start(void) {
         out_dir / "Nx819jInput.o",
         out_dir / "Nx819jGpuFwSlot.o",
         out_dir / "Nx819jGpu.o",
+        out_dir / "AdrenoPM4.o",
+        out_dir / "NativeAdrenoRing.o",
         accel_late,
         gop_late,
         out_dir / "KeyStoreProbe.o",

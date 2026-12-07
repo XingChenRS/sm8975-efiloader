@@ -263,6 +263,14 @@ jobs:
           echo "$XCODE_APP/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin" >> "$GITHUB_PATH"
           "$XCODE_APP/Contents/Developer/usr/bin/xcodebuild" -version || true
 
+      - name: Checkout Gen8 ring for NX819J
+        if: ${{ inputs.os_profile == 'ios-27.0.1-24A446' }}
+        uses: actions/checkout@v4
+        with:
+          repository: Shad0w23333/Adreno830
+          ref: 1a1321056ffc5428ae925f4680093718b46ca7c2
+          path: device-repo/unixnu/nx819j/drivers/Adreno830
+
       - name: Install mtools, dtc, llvm, lld (& ipsw if Stage-2 cache cold) on macOS
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
