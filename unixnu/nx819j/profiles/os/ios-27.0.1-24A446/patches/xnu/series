@@ -4,7 +4,3 @@ arch:../../../patches/xnu-12377/zzz-boot-progress.patch
 arch:../../../patches/xnu-12377/darwin26-syscalls.patch
 arch:../../../patches/xnu-12377/darwin26-kpi.patch
 arch:../../../patches/xnu-12377/darwin26-shared-region.patch
-arch:../../../patches/xnu-12377/zzx-pmap-sync-64bit-pa.patch
-arch:../../../patches/xnu-12377/zzw-native-adreno-sandbox-grant.patch
-arch:../../../patches/xnu-12377/zzwb-native-sandbox-grant-set-properties.patch
-arch:../../../patches/xnu-12377/zzy-native-gpu-addon-mount.patch
