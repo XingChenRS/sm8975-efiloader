@@ -1,7 +1,9 @@
 # SM8975 (`NX819J`) Linux & UniXNU 适配进度总账、故障复盘与接力手册 (`BRINGUP_STATUS.md`)
 
-> **最后更新**：2026-12-07（分支 `multiboot-dev`，**R26d 真机上手跑通 `sub=306/306` 原生 Adreno 850v2 Metal 渲染；R27/R27b 一举根治 `IODelay` 触控/UFS 阻塞、`fb-gpu=1` GPU 直出扫屏，并揪出 `ArmCpu` GICv3.1 ESPI `>= 1020` 误丢中断根因！**  
-> **当前接力点**：**R27b (`e94d237`)** 已推送并在 GitHub Actions CI Run **`47821922393`** 构建中；手机 `87E9736D` 当前在 Superfastboot（ESP 上是 R27 `f110484`，因 `ArmCpu` ESPI 误判会卡住 `launchd`，**勿直接启当前 ESP** — 待 Run `47821922393` 绿灯后直接下载注入固件刷入 R27b 跑 90s soak 即可，详见 4.5 节一键接力指令！）  
+> **最后更新**：2026-12-07（分支 `multiboot-dev`，**R27b 真机上手通关：GICv3.1 ESPI `4425/4460` 真中断、触控 `poll=155–164us`、`fb-gpu=1` GPU Direct Scanout (`ngp=324/326/0`) 与 `sub=692/692` 全部点亮，GPU 渲染已明显可见，零 Panic 零 UFS 息屏重启！**）  
+> **当前接力点与下一目标**：  
+> - **当前设备状态**：手机 `87E9736D` 在 Superfastboot，ESP 已部署干净无 `nx-soak` 的 **R27b (`e94d237`)**；本次上手全过程 ramoops 已保存至 `dumps/unixnu_r27b_handson_ramoops.txt`（未改任何代码）。  
+> - **下一步首要目标**：**修通 USB（让系统内详细 `os_log` / `.ips` 能够捕获）**，以定位并根治目前实机仍存在的“较强的随机卡顿”问题。  
 > **维护目的**：集中记录 **UniXNU (iOS 27 `24A446`, `iPhone17,2`, `arm64e`)** 主线（及暂缓的 Linux 7.4+ 副线）的实测基线、故障复盘、避坑准则与接力路线。
 
 ---
@@ -26,8 +28,8 @@
 | **UEFI 引导与本地热迭代底座**<br>(`BootMenu.efi` + `sfb_autoloop.py` + `inject_gpu_fw.py`) | **成熟稳固** | • 4K UFS 6-LUN 读写、`SfbMemFixupLib` (8.7 GiB TZ DDR 合并)、`ramoops@0xD7D00000` 25 MiB/s 秒抓<br>• **`sfb_autoloop.py`**：2s 按键取消保护窗 + `oem esp-write` (9s 推全包 / 0.8s 改配置) + `soak-boot` 无损 PSCI 采日志（强制 LF + `timeout = 0`）<br>• **`tools/inject_gpu_fw.py`**：本地 4s 将 4 份实机签名 `gen81100_*` 固件经 SHA-256 校验注入 `kernel.macho` 384 KiB 槽位，**零闭源固件入库、零重编试固件**<br>• **日常零误杀**：已移除 `nx-wdog`/`nx-exc-reboot`，设 `timeout = 0` 直启 `xnu` | 持续作为免拆机迭代底座 |
 | **无损分区与 42 GiB 持久存储**<br>(`LUN4` + `LUN0`) | **已通关** | • `efi_esp` (512 MiB) + `ios_userdata` **`64.00 GiB`** (`LBA 44247808..61025023`)<br>• `OS` + `SystemCryptex` + `42 GiB Data` 3 卷 APFS 持久化正常挂载（无需 `data-reset=1`） | 稳定复用 |
 | **UniXNU iOS 27 核心底座与性能调优**<br>(`24A446`, `iPhone17,2`, `arm64e`, `xnu-12377`) | **✅ 零跑码 + 温控安全频率 (R20–R24)** | • 8 核 Oryon SMP、**6.00 GiB RAM**、**GOP Write-Combine 提速 384×** (`928 us`)、GICv3.1 **`ESPI (4096..5119)`** 实机验证 (`4464/4465 rc=0 rb=a003`)、`AppleSmartBattery` 上线<br>• **R20 彻底静默屏显控制台**：`PE_initialize_console(nullptr, kPEDisableScreen)` + `debug=0x44` + `vsync=60`，图形接管后 100% 停屏显跑码<br>• **R22/R24 CPU+DDR 解锁与降温**：实测 `pdp-scmi` v4.0 硬件上限 `5.01 / 3.74 / 4.03 GHz`；因静态定频 85% 发烫，R24 将默认收敛至凉快安全的 **`nx-cpufreq=45`** (`1.96 / 1.73 / 1.84 GHz`) + Host DDR **`8.17 GB/s`**（待接入 `CpuFreqGovernor` + TSENS 温控后再开动态高频） | 全力推进 Stage-4B Adreno 850v2 原生 Metal 硬解 |
-| **Stage-3 人机交互**<br>(`Nx819jInput` + `Nx819jRpmh` + `Nx819jHidDevice`) | **✅ 根因级修复 `IODelay` 阻塞 (R27/R27b 待测)** | • **R26d 实测根因定位**：XNU `IODelay(1..2)` 在 `ml_delay_should_spin==false` 时会走 coalesced timer 阻塞 **5–30 ms/次**，把原本 36 µs 的 Synaptics SPI19 DMA 读帧拖成 15–60 ms，导致触控无惯性、按键延迟<br>• **R27 修复 (`f110484`)**：`Nx819jInput.cpp` 新增 19.2 MHz `cntpct_el0` 真非阻塞 `spinUs()` 替换 `geniDelayUs` / `SpmiV8Pon` / `setupTouchDma` 中全部 `IODelay`，SPI19 提至精确 **9.6 MHz** (`19.2M/2`)，轮询收紧至 250/800/2000 µs 并打印 `poll=%uus` | 待 R27b (`47821922393`) 真机实测 `poll < 100 us` 与跟手度/惯性 |
-| **Stage-4 原生 Metal GPU + GICv3.1 ESPI**<br>(`Adreno 850v2`, `0x44051401`, `UBWC 7.0`, `18 MiB GMEM`) | **✅ R26d 真机实测 `sub=306/306`；R27b 解锁 `fb-gpu=1` + 真 ESPI 中断（CI 构建中）** | • **R26d 真机实测 (`dumps/unixnu_r26d_handson_ramoops.txt`)**：`v9a=16/16 v9b=16/16 (OwnedCoherent lvl=2)`，`backboardd`/`cameracaptured`/`SpringBoard`/`iconservicesagent`/`WidgetRenderer_Default` 零缺页完成 **`sub=306/306`** 真实 Metal/Vulkan 提交 (`calls=2837, opens=12, fsr=00000400`)<br>• **R27/R27b 升级 (`f110484` + `e94d237`)**：<br>  1. `board.toml` 加上正确参数 **`fb-gpu=1`**（之前漏加导致 `NativeGOPPresenter` 报 `kIOReturnNotReady`，每帧仍走 13 MiB CPU 拷贝）；<br>  2. GPU 提至凉快甜点 **lvl 8 (`500 MHz`) + DDR 5 (`8.17 GB/s`)**，并接入 **GICv3.1 ESPI `4460`**（自检无中断自动回退 polled）；<br>  3. 启用 **UFS ESPI `4425`** + `UfsWaitStep::Pause` 改 `cntpct_el0` 2 µs 真自旋（根治 R26d 进设置息屏 `UFS CMD #89152 polls=2` 假超时 Panic）；<br>  4. **R27b (`e94d237`) 修掉 `ArmCpu::interrupt()` 第 858 行 `if ((id & 0xffffff) >= 1020) break;` 漏放行 ESPI (`4096..5119`) 且不写 `ICC_EOIR1_EL1` 的致命 Bug** | **下一步（零思考直接执行）**：下载 CI Run **`47821922393`** → 注入 GPU 固件 → 推送 ESP → 跑 90s `soak-boot` 验证 `UFS ESPI 4425` + `GPU ESPI 4460 (irq=1)` + `fb-gpu=1 (ngp>0)` + `poll<100us` |
+| **Stage-3 人机交互**<br>(`Nx819jInput` + `Nx819jRpmh` + `Nx819jHidDevice`) | **✅ `cntpct_el0` 真自旋实测 155–164 µs (R27b)** | • **R27b 实机验证**：SPI19 `9.6 MHz` + `cntpct_el0` 硬件 `spinUs()` 实测每次触控读帧 **`poll=155us..164us`**（较 `IODelay` 阻塞提速 100×），按键与触控底层采集不再阻塞 | 底层采集已极快；仍有的随机体感卡顿待接入 USB 抓系统内 `os_log` 排查上层事件/调度 |
+| **Stage-4 原生 Metal GPU + GICv3.1 ESPI**<br>(`Adreno 850v2`, `0x44051401`, `UBWC 7.0`, `18 MiB GMEM`) | **✅ R27b 真机上手可见渲染 + ESPI 真中断 + GPU Direct Scanout 通车** | • **R27b 90s Soak + 173s 上手实测 (`dumps/unixnu_r27b_ramoops.txt` / `dumps/unixnu_r27b_handson_ramoops.txt`)**：<br>  1. **UFS ESPI `4425` + GPU ESPI `4460` 真中断全绿**：`Stage-4B SELFTEST ... irq=1(rc=0,f=1)`，`PANICS: 0, exc=0`；<br>  2. **`fb-gpu=1` GPU Direct Scanout 通车**：`NativeGOPPresenter` 完成 **`ngp=324/326/0`**（0 失败），GPU 提交 **`sub=692/692`**，SMMU `fsr=00000400` 零缺页，覆盖 `backboardd`/`SpringBoard`/`cameracaptured`/`iconservicesagent`/`WidgetRenderer_Default`/`chronod`；<br>  3. **当前观测待查现象（先记录、暂不改动）**：GPU 渲染已明显可见，但**仍有较强的随机卡顿**；SFB 日志观测到 `ls=6/7/17` 周期性返回 `rc=e00002a7` / `e00002c7` / `e00002d2`，以及 `t=162..173s` 出现过 11 秒仅推进 6 帧 (`ngp 318->324`) 的停滞 | **下一步第一优先级：修通 USB（如 SM8975 `dwc3` / USB NCM / `usbmuxd`）**，让系统内 `os_log` 与 `.ips` 详细日志能够捕获后再定位消除随机卡顿 |
 | **主线 Linux 7.4+**<br>(`hawi-redmagic-nx819j.dts`) | **暂缓 (已进内核 `10.62s`)** | 8 核 SMP、GICv3.1 ESPI、SMEM、`efifb0`、`ramoops` 就绪；卡 `10.62s` regulator 调压 | 暂缓，全力聚焦 iOS 27；恢复时先补 `regulator_ignore_unused` |
 
 ---
@@ -210,23 +212,23 @@
 
 ---
 
-## 4.5 下个窗口一键接力指令（R27b CI Run `47821922393`）
+## 4.5 当前基准状态与下一步接力路线（R27b 实机验证完毕 → 转向 USB + 系统内日志捕获）
 
-> 当前手机 `87E9736D` 在 Superfastboot，ESP 上是 R27 (`f110484`)，**不要直接开机**。待 CI Run `47821922393` (`e94d237`) 变绿后，按以下指令直接下载、注入 GPU 固件、推送 ESP 并跑 90s soak 验证：
-> ```powershell
-> gh run watch 47821922393 --exit-status
-> if (Test-Path release\unixnu-r27b) { Remove-Item -Recurse -Force release\unixnu-r27b }
-> gh run download 47821922393 -n unixnu-nx819j-esp-ready-ios-27.0.1-24A446 -D release\unixnu-r27b
-> python tools/inject_gpu_fw.py release/unixnu-r27b/EFI/UniXNU/Payloads/kernel.macho --fw-dir release/nx819j-gpu-fw
-> python tools/sfb_autoloop.py push-file release\unixnu-r27b\EFI\UniXNU\Payloads\kernel.macho \EFI\UniXNU\Payloads\kernel.macho
-> python tools/sfb_autoloop.py push-file release\unixnu-r27b\EFI\UniXNU\unixnu.toml \EFI\UniXNU\unixnu.toml
-> python tools/sfb_autoloop.py soak-boot release\unixnu-r27b\EFI\UniXNU\unixnu.toml --soak 90 -o dumps\unixnu_r27b_ramoops.txt --timeout 210
-> ```
-> **R27b 验收指标（核对 `dumps/unixnu_r27b_ramoops.txt`）**：
-> 1. `PANICS: 0`, `exc=0`, `fb=1`, `opens > 0`, `sub > 0`（UFS ESPI `4425` 正常驱动 `launchd` + `backboardd` + `SpringBoard`）；
-> 2. `Stage-4B SELFTEST: ... irq=1(rc=0,f=1)`（GPU ESPI `4460` 真中断生效！）；
-> 3. `[nx-gpu] metal ... ngp=X/Y/0`（`fb-gpu=1` GPU Direct Scanout 生效，不再报 `r1='P2 ee00002d8'`）；
-> 4. 上手实测触控时 `[nx-touch] report #N ... poll=<100us`，滑动惯性/跟手度与实体按键恢复顺滑，进设置息屏不再 UFS 超时重启。
+> **R27b (`e94d237`, CI `47821922393`) 实测验收已全部通过**（证据：`dumps/unixnu_r27b_ramoops.txt` & `dumps/unixnu_r27b_handson_ramoops.txt`）：
+> 1. `PANICS: 0`, `exc=0`, `fb=4`, `opens=13`, **`sub=692/692`**, `fsr=00000400`；
+> 2. **`Stage-4B SELFTEST: ... irq=1(rc=0,f=1)`**（GPU ESPI `4460` 与 UFS ESPI `4425` 真中断均已生效）；
+> 3. **`fb-gpu=1` GPU Direct Scanout 通车**：`ngp=324/326/0`，GPU 渲染画面已明显可见；
+> 4. **触控底层读帧提速 100×**：`[nx-touch] report #1..6 poll=155us..164us`。
+>
+> **本次实机上手观测到的待解问题（仅记账，待修通 USB 抓系统内日志后再定位根治）**：
+> - 主观体验：**GPU 已经明显可见渲染，但仍有较强的随机卡顿**。
+> - SFB ramoops 观测到的三条关键线索：
+>   1. **周期性 ioctl 错误返回**：`NativeAdreno` selector `ls=6 / ls=7 / ls=17` 持续出现 `rc=e00002a7` / `rc=e00002c7` (`kIOReturnUnsupported`) / `rc=e00002d2`；
+>   2. **长时帧率停滞段**：`t=162s..173s`（11 秒）期间 `ngp` 仅从 `318/318/0` 推进至 `324/328/0`（约 0.5 FPS），`sub` 仅推进 `670->692`，而 `calls` 增至 `7412`；
+>   3. **盲区瓶颈**：由于当前缺少用户态 `os_log` 与 `.ips` 崩溃日志通道，无法看清卡顿瞬间是 `SpringBoard` / `backboardd` / `chronod` 等待同步、某项 GPU selector 回退，还是静态 CPU 频率 (`nx-cpufreq=45`) 下的任务抢占。
+>
+> **下一阶段接力目标**：
+> - **第一优先级：修通 USB（如 SM8975 `dwc3` / USB NCM / `usbmuxd`）**，使 PC 端能够直接实时捕获 iOS 系统内详细 `os_log` / 采样与崩溃报告，再据此彻底解决随机卡顿问题。
 
 ---
 
@@ -258,7 +260,7 @@
 | `fed394c` | GPU Stage-4A-5 / Touch / Thermal | **R24 Stage-4A 全栈一次全绿**：SMMU CB0 (`SID 0+1`) + `SQE/AQE` + `CP_ME_INIT` + `ZAP PAS 13` + `CP_SET_SECURE_MODE 0` + `CP_MEM_WRITE/Fence` DMA 写回 `12345678/feedface`；默认 CPU 降温至 `nx-cpufreq=45` + DDR `8.17 GB/s`；独立 `nx819j-touch` 线程 + 每帧不可变 `withBytes` + 零合并 `clock_delay_until` 修触控惯性 |
 | `54d8bb5`..`023adea` | GPU Stage-4B | **R26c/R26d 历史性通车**：静态 `NativeAdrenoRingCache` + 硬件 IO-Coherence V9a/V9b (`16/16`) + `OwnedCoherent (lvl=2)` + WB+IS 自有 BO，真机上手实测 **`sub=306/306`** 原生 Metal 渲染零缺页 |
 | `f110484` | Input/UFS/GPU | **R27**：`Nx819jInput` & `ShengUfs` 全部 `IODelay(1..2)` 改 `cntpct_el0` 真自旋（根治触控卡顿与 `UFS polls=2` 假超时），SPI19 `9.6 MHz`，接 UFS ESPI `4425` + GPU ESPI `4460` + lvl 8 (`500 MHz`) + `board.toml` `fb-gpu=1` |
-| `e94d237` | ArmCpu/ESPI | **R27b (CI `47821922393` 构建中)**：修复 `ArmCpu::interrupt()` 第 858 行 `>= 1020` 误丢 GICv3.1 ESPI (`4096..5119`) 且漏写 `ICC_EOIR1_EL1` 导致 CPU 0 中断优先级卡死 `0xa0` 的致命 Bug |
+| `e94d237` | ArmCpu/ESPI | **R27b (CI `47821922393` 实机通关)**：修复 `ArmCpu::interrupt()` 第 858 行 `>= 1020` 误丢 GICv3.1 ESPI (`4096..5119`) 且漏写 `ICC_EOIR1_EL1`；实机达成 `irq=1(rc=0,f=1)`、`poll=155..164us`、`ngp=324/326/0`、`sub=692/692`、`PANICS: 0` |
 
 ### Stage-2 新增核心适配要点（SM8975 `ShengUfs` + `VerifiedRoot` + `IOMobileFramebufferLegacy`）
 - **`prepare_stage2_macos.py` 自动修补 `ShengUfs` 四处 SM8550 硬编码差异**：

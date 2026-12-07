@@ -1,6 +1,6 @@
 # UniXNU Stage-2 (`launchd` / `SpringBoard`) 与 SM8975 (`Adreno 850v2`) GPU 实证知识库 (`UNIXNU_STAGE2_TO_GPU_KB.md`)
 
-> **最后更新**：2026-12-07（分支 `multiboot-dev`，**R26d 实机通关 Stage-4B：Adreno 850v2 (`0x44051401`, UBWC 7.0, 18 MiB GMEM, IO-Coherence `v9a=16/16 v9b=16/16`) 原生 Metal 硬件渲染已点亮，`backboardd` + `cameracaptured` + `SpringBoard` 全部零故障运行并完成真实 GPU 渲染提交 `sub=5/5`！**）  
+> **最后更新**：2026-12-07（分支 `multiboot-dev`，**R27b 实机通关 Stage-4B + GICv3.1 ESPI + GPU Direct Scanout：UFS ESPI `4425` 与 GPU ESPI `4460` (`irq=1, f=1`) 真中断生效、`fb-gpu=1` (`ngp=324/326/0`)、触控 `poll=155..164us`、GPU 提交 `sub=692/692` 明显可见渲染；下一步主攻 USB 以捕获系统内详细 `os_log`，定位并根治较强的随机卡顿！**）  
 > **方法论**：严格区分 **[本机实测]**（NX819J 真机日志或本地原厂镜像提取）、**[上游实证]**（`UniXNU/UniXNU-sheng`、`Shad0w23333/Adreno830`、`IssacL04/UniXNU-Pagani-Drivers`、`lenzhang/UniXNU-xiaomipad8pro`、`ShueiTsuki/data-a-live`、主线 Linux 7.4+）、**[推断/待实机验证]**。**凡遇简单判断无法解决的卡点，立即停止硬撞，先调研社区与原厂证据再出手，并实时更新本库与清理过时内容。**
 
 ---
