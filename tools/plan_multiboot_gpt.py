@@ -34,7 +34,14 @@ GPT_HEADER_SIZE = 92
 GPT_ENTRY_SIZE = 128
 
 # Standard GPT Partition Type GUIDs
-GUID_EFI_SYSTEM = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B")
+# IMPORTANT: On SM8975 (Hawi), stock `android_esp_a` (LUN4 slot 50) uses the
+# standard EFI System Partition GUID (C12A7328-F81F-11D2-BA4B-00A0C93EC93B) as
+# the unique PIL lookup key for ABL_IMAGE (OSLoaderApp -> ProcessPil).
+# Creating a second partition with C12A7328-... on LUN4 breaks OSLoaderApp!
+# Therefore `efi_esp` MUST use Microsoft Basic Data (EBD0A0A2-...) instead:
+# UEFI FatDxe, BootMenu.efi, GRUB, Linux, UniXNU, and Windows all mount FAT32
+# on Basic Data seamlessly without colliding with `android_esp_a`.
+GUID_FORBIDDEN_ANDROID_ESP = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B")
 GUID_LINUX_FS = uuid.UUID("0FC63DAF-8483-4772-8E79-3D69D8477DE4")
 GUID_BASIC_DATA = uuid.UUID("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7")
 
@@ -245,7 +252,7 @@ def main() -> int:
         if os_start >= os_end:
             raise SystemExit("--esp-mib leaves no space for alt_os")
         planned = [
-            ("efi_esp", GUID_EFI_SYSTEM, esp_start, esp_end),
+            ("efi_esp", GUID_BASIC_DATA, esp_start, esp_end),
             ("alt_os", GUID_LINUX_FS, os_start, os_end),
         ]
     else:
@@ -261,10 +268,24 @@ def main() -> int:
         if xnu_start >= xnu_end:
             raise SystemExit("--esp-mib + --linux-mib leaves no space for unixnu_os")
         planned = [
-            ("efi_esp", GUID_EFI_SYSTEM, esp_start, esp_end),
+            ("efi_esp", GUID_BASIC_DATA, esp_start, esp_end),
             ("linux_root", GUID_LINUX_FS, lin_start, lin_end),
             ("unixnu_os", GUID_BASIC_DATA, xnu_start, xnu_end),
         ]
+
+    # Safety assertion: never collide with any existing stock PartitionTypeGUID
+    # (especially android_esp_a's C12A7328-... used by OSLoaderApp PIL lookup!)
+    stock_type_guids = {
+        uuid.UUID(bytes_le=bytes(pri_ents[s * GPT_ENTRY_SIZE : s * GPT_ENTRY_SIZE + 16]))
+        for s, _, _, _ in used_slots
+    }
+    for name, tguid, _, _ in planned:
+        assert tguid != GUID_FORBIDDEN_ANDROID_ESP, (
+            f"SAFETY VIOLATION: {name} must not use C12A7328-... (collides with android_esp_a PIL!)"
+        )
+        assert tguid not in stock_type_guids, (
+            f"SAFETY VIOLATION: {name} TypeGUID {tguid} collides with an existing stock LUN4 partition!"
+        )
 
     # Build new entry array strictly in the free slots
     new_ents = bytearray(pri_ents)

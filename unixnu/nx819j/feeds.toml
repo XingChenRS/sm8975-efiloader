@@ -1,0 +1,9 @@
+# Temporary pinned upstream SoC feed until a dedicated UniXNU-sm8975-common
+# repository exists. SM8975 (Hawi) exact MMIO bases (GIC 0x17000000/0x17080000,
+# TLMM 0x0f100000, UFS 0x01d84000, GOP 0xF8C7A000, Ramoops 0xD7D00000) are
+# defined directly in dts/nx819j.dts.
+[[source]]
+kind = "soc"
+name = "sm8550"
+git = "https://github.com/UniXNU/UniXNU-sm8550-common.git"
+commit = "2dc650ca76ae38715cd0712e60a44b14fe251745"

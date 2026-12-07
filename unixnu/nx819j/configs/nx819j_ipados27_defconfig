@@ -1,0 +1,14 @@
+# Stage-1 bring-up defconfig for RedMagic NX819J (SM8975 / Hawi)
+# Target OS profile: ipados-27.0.1-24A446 (arm64e / XNU 12377)
+# Goal: clean first-boot arm64e XNU kernel.macho with ArmDTPlatform + ArmCpu +
+# CoreCrypto(source) + DT panic region (ramoops@0xD7D00000) + BootProgress.
+CONFIG_XNU_BUILD_ARCHIVES=y
+CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
+CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
+CONFIG_XNU_DT_PANIC_REGION=y
+CONFIG_XNU_BOOT_PROGRESS=n
+CONFIG_XNU_NATIVE_RAM_BLOCK=n
+CONFIG_XNU_NATIVE_UFS=n
+CONFIG_XNU_NATIVE_LEGACY_DISPLAY=n
+CONFIG_XNU_NATIVE_MOBILE_DISPLAY=n
+CONFIG_XNU_ARMVIRT_PLATFORM=n

@@ -1,5 +1,7 @@
 # SM8975 (`NX819J`) UniXNU (Format-2) 静态预研与复用蓝图 (`UNIXNU_PORTING_PREP.md`)
 
+> **最新实机进度与故障台账**：本文档为前期架构对照蓝图，当前 `ios-27.0.1-24A446` (`arm64e`) 实机进度（已进 XNU Kext 初始化后期）与补丁细节请查阅 **[docs/BRINGUP_STATUS.md](BRINGUP_STATUS.md)**。
+>
 > **核心策略：绝不重复造轮子**。充分复用 [UniXNU/UniXNU](https://github.com/UniXNU/UniXNU) Format-2 现有组件，吸收同代高通 Oryon 社区移植（小米 17 SM8850 [UniXNU-pudding](https://github.com/daisukiKaffuChino/UniXNU-pudding) 与一加 13 SM8750 [UniXNU-dodge](https://github.com/Biaogo/UniXNU-dodge)）的实测经验，并直接发挥本仓库 `BootMenu.efi` + 原厂 SM8975 UEFI 的独特红利。
 
 ---
@@ -52,10 +54,11 @@
 
 ---
 
-## 4. 真机 `hwdiag.txt` 实测回填的 4 个动态参数（已全部锁定）
+## 4. 真机 `hwdiag.txt` 实测回填的动态参数（已全部锁定）
 
-来自 2026-12-05 真机实测 `dumps/sm8975_diag/hwdiag.txt`：
+来自 2026-12-05 真机实测 `fastboot oem hwdiag` / `dumps/sm8975_diag/hwdiag.txt`：
 1. **`ID_AA64MMFR0_EL1 = 0x2100122200101024`**：**`TGran4=0 / TGran16=1 / TGran64=0` 全支持**，44-bit PA — 原生 16K 与 4K XNU 均可选择！
-2. **`CurrentEL = EL1 (0x4)`**：确认 Gunyah EL2 托管下采用 `NO_MONITOR` EL1 入口，配合 `SfbMemFixupLib`。
-3. **GOP 精确参数**：`FrameBufferBase = 0xF8C7A000`、`FrameBufferSize = 0xC78000`、`1216 x 2688`、`PixelsPerScanLine = 1216` (`Stride = 4864`)、`BGRA8888 (PixelFormat=1)`。
-4. **连续大块物理 RAM 窗口**：`0x08C0000000 .. 0x0A9F000000`（单块连续 **7664 MiB** `EfiConventionalMemory`，外加 `0x0880000000` 761 MiB 等），XNU 与 `DarwinBoot` 加载空间极其充裕。
+2. **`ID_AA64ISAR2_EL1 = 0x0010000011005110`**：**`APA3=5 / GPA3=1`（QARMA3 PAC + FEAT_PAuth2 + FPAC 满血支持）** — 满足 UniXNU **`arm64e` (`ipados-27.0.1-24A446` / iOS 27)** 硬件 PAC 门槛！
+3. **`CurrentEL = EL1 (0x4)`**：确认 Gunyah EL2 托管下采用 `NO_MONITOR` EL1 入口，配合 `SfbMemFixupLib`。
+4. **GOP 精确参数**：`FrameBufferBase = 0xF8C7A000`、`FrameBufferSize = 0xC78000`、`1216 x 2688`、`PixelsPerScanLine = 1216` (`Stride = 4864`)、`BGRA8888 (PixelFormat=1)`。
+5. **连续大块物理 RAM 窗口**：`0x08C0000000 .. 0x0A9F000000`（单块连续 **7664 MiB** `EfiConventionalMemory`，外加 `0x0880000000` 761 MiB 等），XNU 与 `DarwinBoot` 加载空间极其充裕。

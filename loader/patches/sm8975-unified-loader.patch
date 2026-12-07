@@ -17,10 +17,10 @@ index bbb3c29..15238e9 100755
                  )
  
 diff --git a/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/LinuxLoader.c b/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/LinuxLoader.c
-index a808661..9e28fd5 100644
+index a808661..710fde8 100644
 --- a/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/LinuxLoader.c
 +++ b/submodules/uefi/edk2/QcomModulePkg/Application/LinuxLoader/LinuxLoader.c
-@@ -1,344 +1,418 @@
+@@ -1,344 +1,436 @@
 -/*
 - * Copyright (c) 2009, Google Inc.
 - * All rights reserved.
@@ -367,74 +367,52 @@ index a808661..9e28fd5 100644
 +  EFI_STATUS    Status;
 +  CHAR16        ProdLine[64];
 +  CONST CHAR16  *Lines[4];
++
++  UiDrawStatusScreen (UiAccentCyan, L"SUPERFASTBOOT",
++                      L"Initializing UFS partition table...",
++                      NULL, 0, L"PLEASE WAIT...");
++
++  SfbEnsurePartitionsEnumerated ();
++
++  UnicodeSPrint (ProdLine, sizeof (ProdLine),
++                 L"Product: %a   USB Transport: Active", PRODUCT_NAME);
++  Lines[0] = ProdLine;
++#if defined(SFB_MINIMAL_BUILD) && (SFB_MINIMAL_BUILD == 1)
++  Lines[1] = L"Cmds: getvar / flash / erase / fetch / boot / reboot";
++  Lines[2] = L"Exit on-device: Power (Return to Boot Menu)";
++#else
++  Lines[1] = L"Fetch: <part> | lun0..5 | gpt0..5 | ramoops | hwdiag | readbuf";
++  Lines[2] = L"OEM: help | hwdiag | parts | read | dump | refresh | edl | exit";
++#endif
++  Lines[3] = L"Exit: Power (Return to Menu)  |  Host: fastboot oem exit";
  
 -  EFI_STATUS Status;
--
++  UiDrawStatusScreen (UiAccentGreen, L"SUPERFASTBOOT MODE",
++                      L"WAITING FOR FASTBOOT HOST",
++                      Lines, 4,
++                      L"POWER: RETURN TO MENU   |   HOST: fastboot oem exit");
+ 
 -   /* Update stack check guard with random value for better security */
 -  /* SilentMode Boot */
 -  /* MultiSlot Boot */
 -  /* Flashless Boot */
 -  /* set ROT, BootState and VBH only once per boot*/
--
++  Status = FastbootInitialize ();
++  UiSettleAndDrainKeys (200);
++  if (EFI_ERROR (Status)) {
++    UiShowNotice (L"SUPERFASTBOOT FAILED",
++                  L"FastbootInitialize returned an error.", Status, TRUE);
++  }
++}
+ 
 -  /* RED = entry point reached */
-+  UiDrawStatusScreen (UiAccentCyan, L"SUPERFASTBOOT",
-+                      L"Initializing UFS partition table...",
-+                      NULL, 0, L"PLEASE WAIT...");
++#if !defined(SFB_MINIMAL_BUILD) || (SFB_MINIMAL_BUILD == 0)
  
 -  DEBUG ((EFI_D_INFO, "Loader Build Info: %a %a\n", __DATE__, __TIME__));
 -  DEBUG ((EFI_D_VERBOSE, "LinuxLoader Load Address to debug ABL: 0x%llx\n",
 -         (UINTN)LinuxLoaderEntry & (~ (0xFFF))));
 -  DEBUG ((EFI_D_VERBOSE, "LinuxLoaderEntry Address: 0x%llx\n",
 -         (UINTN)LinuxLoaderEntry));
-+  SfbEnsurePartitionsEnumerated ();
- 
--  Status = InitThreadUnsafeStack ();
-+  UnicodeSPrint (ProdLine, sizeof (ProdLine),
-+                 L"Product: %a   USB Transport: Active", PRODUCT_NAME);
-+  Lines[0] = ProdLine;
-+  Lines[1] = L"Cmds: getvar / flash / erase / fetch / boot / oem refresh";
-+  Lines[2] = L"Fetch: <part> | lun0..5 | gpt0..5 | ramoops | hwdiag";
-+  Lines[3] = L"Exit: Power (Return to Menu)  |  Host: fastboot oem exit";
- 
--  if (Status != EFI_SUCCESS) {
--    DEBUG ((EFI_D_ERROR, "Unable to Allocate memory for Unsafe Stack: %r\n",
--            Status));
--    goto stack_guard_update_default;
--  }
-+  UiDrawStatusScreen (UiAccentGreen, L"SUPERFASTBOOT MODE",
-+                      L"WAITING FOR FASTBOOT HOST",
-+                      Lines, 4,
-+                      L"POWER: RETURN TO MENU   |   HOST: fastboot oem exit");
- 
--  /*
--   * Platform memory fix-ups, once per boot session and before anything
--   * else: the memory attribute protocol an EFI-stub kernel needs to make
--   * its relocated copy executable, and the GetMemoryMap view carrying the
--   * TZ-usable DDR the firmware map omits. They depend only on firmware
--   * protocols that exist at entry (CPU arch, RAM partitions), not on the
--   * storage stack or the config store, and they stay installed for every
--   * launch from the stored entries, the menu and fastboot. Not fatal: a
--   * failure only means launched payloads see the stock firmware behaviour.
--   */
--  Status = SfbMemFixupInstall ();
-+  Status = FastbootInitialize ();
-+  UiSettleAndDrainKeys (200);
-   if (EFI_ERROR (Status)) {
--    DEBUG ((EFI_D_ERROR, "Memory fix-ups incomplete: %r\n", Status));
-+    UiShowNotice (L"SUPERFASTBOOT FAILED",
-+                  L"FastbootInitialize returned an error.", Status, TRUE);
-   }
-+}
- 
--  Status = EnumeratePartitions ();
-+#if !defined(SFB_MINIMAL_BUILD) || (SFB_MINIMAL_BUILD == 0)
- 
--  if (EFI_ERROR (Status)) {
--    DEBUG ((EFI_D_ERROR, "LinuxLoader: Could not enumerate partitions: %r\n",
--            Status));
--    /* Leave the partition table alone; it was never populated. */
--  } else {
--    UpdatePartitionEntries ();
 +STATIC
 +VOID
 +RunPowerRebootMenu (
@@ -476,8 +454,60 @@ index a808661..9e28fd5 100644
 +    break;
 +  default:
 +    break;
-   }
++  }
 +}
+ 
+-  Status = InitThreadUnsafeStack ();
++#endif /* !SFB_MINIMAL_BUILD */
+ 
+-  if (Status != EFI_SUCCESS) {
+-    DEBUG ((EFI_D_ERROR, "Unable to Allocate memory for Unsafe Stack: %r\n",
+-            Status));
+-    goto stack_guard_update_default;
+-  }
++STATIC
++VOID
++RunUnifiedRescueMenu (
++  IN EFI_HANDLE  ImageHandle
++  )
++{
++  CHAR16  Subtitle[96];
+ 
+-  /*
+-   * Platform memory fix-ups, once per boot session and before anything
+-   * else: the memory attribute protocol an EFI-stub kernel needs to make
+-   * its relocated copy executable, and the GetMemoryMap view carrying the
+-   * TZ-usable DDR the firmware map omits. They depend only on firmware
+-   * protocols that exist at entry (CPU arch, RAM partitions), not on the
+-   * storage stack or the config store, and they stay installed for every
+-   * launch from the stored entries, the menu and fastboot. Not fatal: a
+-   * failure only means launched payloads see the stock firmware behaviour.
+-   */
+-  Status = SfbMemFixupInstall ();
+-  if (EFI_ERROR (Status)) {
+-    DEBUG ((EFI_D_ERROR, "Memory fix-ups incomplete: %r\n", Status));
+-  }
++  /* Absorb the Volume-Down hold that entered the rescue menu so it cannot
++   * immediately move the cursor off row 0. */
++  UiSettleAndDrainKeys (180);
+ 
+-  Status = EnumeratePartitions ();
++#if defined(SFB_MINIMAL_BUILD) && (SFB_MINIMAL_BUILD == 1)
++  STATIC CONST UI_MENU_ITEM  Items[2] = {
++    { L"[FB ]", L"Superfastboot" },
++    { L"[OS ]", L"No Patch (Native Android)" }
++  };
++  UINTN  Cursor = 0;
+ 
+-  if (EFI_ERROR (Status)) {
+-    DEBUG ((EFI_D_ERROR, "LinuxLoader: Could not enumerate partitions: %r\n",
+-            Status));
+-    /* Leave the partition table alone; it was never populated. */
+-  } else {
+-    UpdatePartitionEntries ();
+-  }
++  UnicodeSPrint (Subtitle, sizeof (Subtitle),
++                 L"PRODUCT: %a   [MINIMAL RELEASE]", PRODUCT_NAME);
  
 -  {
 -    UINT8  MenuRequested;
@@ -502,30 +532,6 @@ index a808661..9e28fd5 100644
 -    Status = SfbStartFatStack ();
 -    if (EFI_ERROR (Status)) {
 -      DEBUG ((EFI_D_ERROR, "Unable to start the FAT stack: %r\n", Status));
-+#endif /* !SFB_MINIMAL_BUILD */
-+
-+STATIC
-+VOID
-+RunUnifiedRescueMenu (
-+  IN EFI_HANDLE  ImageHandle
-+  )
-+{
-+  CHAR16  Subtitle[96];
-+
-+  /* Absorb the Volume-Down hold that entered the rescue menu so it cannot
-+   * immediately move the cursor off row 0. */
-+  UiSettleAndDrainKeys (180);
-+
-+#if defined(SFB_MINIMAL_BUILD) && (SFB_MINIMAL_BUILD == 1)
-+  STATIC CONST UI_MENU_ITEM  Items[2] = {
-+    { L"[FB ]", L"Superfastboot" },
-+    { L"[OS ]", L"No Patch (Native Android)" }
-+  };
-+  UINTN  Cursor = 0;
-+
-+  UnicodeSPrint (Subtitle, sizeof (Subtitle),
-+                 L"PRODUCT: %a   [MINIMAL RELEASE]", PRODUCT_NAME);
-+
 +  while (TRUE) {
 +    INTN  Chosen = UiRunChoiceMenu (L"SM8975 EFI LOADER", Subtitle,
 +                                    Items, ARRAY_SIZE (Items), Cursor, FALSE);
@@ -543,19 +549,20 @@ index a808661..9e28fd5 100644
      }
 +  }
 +#else
-+  STATIC CONST UI_MENU_ITEM  Items[7] = {
++  STATIC CONST UI_MENU_ITEM  Items[8] = {
++    { L"[PAT]", L"Patched Boot Continue (Android)" },
 +    { L"[FB ]", L"Superfastboot" },
-+    { L"[OS ]", L"No Patch (Native Android)" },
 +    { L"[MSC]", L"USB Mass Storage" },
 +    { L"[FS ]", L"Volumes & EFI Browser" },
 +    { L"[LOG]", L"LogFS View & Dump" },
 +    { L"[DBG]", L"Hardware & Ramoops Diag" },
++    { L"[OS ]", L"No Patch (Native Android)" },
 +    { L"[PWR]", L"Power & Reboot" }
 +  };
 +  UINTN  Cursor = 0;
 +
 +  UnicodeSPrint (Subtitle, sizeof (Subtitle),
-+                 L"PRODUCT: %a   [FULL RESCUE]", PRODUCT_NAME);
++                 L"PRODUCT: %a   [FULL MULTIBOOT-DEV]", PRODUCT_NAME);
  
 -    /* Operator memory map overrides (CONFIG\MEMCFG); an absent file is an
 -     * empty table. Resident from here on, like the certificates. */
@@ -600,8 +607,7 @@ index a808661..9e28fd5 100644
 -        Status = EFI_SUCCESS;
 -        goto stack_guard_update_default;
 -      }
-+    Cursor = (UINTN)Chosen;
- 
+-
 -      SfbShowFastbootMode ();
 -      DEBUG ((EFI_D_INFO, "Boot menu requested fastboot\n"));
 -      /* Fastboot may rewrite or erase efisp underneath the container: drop
@@ -616,15 +622,19 @@ index a808661..9e28fd5 100644
 -      DEBUG ((EFI_D_INFO, "Fastboot exited to the boot menu\n"));
 -      (VOID)SfbConfigStoreMount ();
 -      (VOID)SfbLoadStoredEntries (SfbEntries ());
++    Cursor = (UINTN)Chosen;
++
 +    switch (Chosen) {
 +    case 0:
-+      RunSuperfastbootSession ();
-+      break;
-+    case 1:
-+      /* Cleanly remove any lazy-installed drivers/hooks before unload */
++      /* Cleanly tear down lazy drivers/hooks, arm resident LinuxLoader patch
++       * driver, and continue booting native Android with hook active. */
 +      SfbStopFatStack ();
 +      SfbMemFixupUninstall ();
++      ArmResidentDriver (ImageHandle);
 +      return;
++    case 1:
++      RunSuperfastbootSession ();
++      break;
 +    case 2:
 +      SfbRunMassStorageMenu ();
 +      break;
@@ -638,6 +648,12 @@ index a808661..9e28fd5 100644
 +      SfbRunDiagMenu (ImageHandle);
 +      break;
 +    case 6:
++      /* Cleanly remove any lazy-installed drivers/hooks and boot stock Android
++       * without loading MemPatchDrv.efi. */
++      SfbStopFatStack ();
++      SfbMemFixupUninstall ();
++      return;
++    case 7:
 +      RunPowerRebootMenu ();
 +      break;
 +    default:
@@ -704,15 +720,19 @@ index a808661..9e28fd5 100644
 -stack_guard_update_default:
 -  /*Update stack check guard with defualt value then return*/
 -  __stack_chk_guard = DEFAULT_STACK_CHK_GUARD;
-+  /* Normal boot path: silent Volume-Down poll -> arm resident driver ->
-+   * return EFI_WARN_STALE_DATA to continue native Android boot cleanly. */
++#if defined(SFB_MINIMAL_BUILD) && (SFB_MINIMAL_BUILD == 1)
++  /* MINIMAL profile: normal boot silently arms resident driver and falls back
++   * to native Android; only holding Volume Down enters the 2-item menu. */
 +  if (!UiDetectVolDownSilent (VOL_DOWN_WINDOW_MS)) {
 +    ArmResidentDriver (ImageHandle);
 +    goto ExitFallback;
 +  }
++#endif
  
 -  DeInitThreadUnsafeStack ();
-+  /* Volume Down held: enter unified large-font GOP Rescue Menu. */
++  /* FULL (multiboot-dev) always opens BootMenu directly on normal boot so
++   * multi-OS bring-up & debugging never require holding Volume Down. Choose
++   * "Patched Boot Continue" in the menu to arm MemPatchDrv and boot Android. */
 +  RunUnifiedRescueMenu (ImageHandle);
  
 -  return Status;
@@ -4350,7 +4370,7 @@ index 4756027..d281c05 100644
 +
  #endif /* __SFB_MEM_FIXUP_H__ */
 diff --git a/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/FastbootCmds.c b/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/FastbootCmds.c
-index 88cafe3..6cf56aa 100644
+index 88cafe3..38a4955 100644
 --- a/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/FastbootCmds.c
 +++ b/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/FastbootCmds.c
 @@ -78,7 +78,9 @@ found at
@@ -4386,11 +4406,72 @@ index 88cafe3..6cf56aa 100644
        if (EFI_ERROR (Status)) {
          continue;
        }
-@@ -1246,6 +1248,45 @@ STATIC VOID WaitForTransferComplete (VOID)
+@@ -1246,6 +1248,463 @@ STATIC VOID WaitForTransferComplete (VOID)
      }
    }
  }
 +#if !defined(SFB_MINIMAL_BUILD) || (SFB_MINIMAL_BUILD == 0)
++typedef struct {
++  BOOLEAN  Valid;
++  CHAR8    Target[MAX_GPT_NAME_SIZE];
++  UINT64   Offset;
++  UINT64   Size;
++} SFB_OEM_READ_WIN;
++
++STATIC SFB_OEM_READ_WIN  mOemReadWin;
++
++STATIC VOID
++FastbootInfoLine (IN CONST CHAR8 *Line)
++{
++  CHAR8        Chunk[SFB_FASTBOOT_PAYLOAD_BYTES + 1u];
++  CONST CHAR8  *P = Line;
++
++  if (P == NULL) {
++    return;
++  }
++  if (*P == '\0') {
++    FastbootInfo (" ");
++    WaitForTransferComplete ();
++    return;
++  }
++  while (*P != '\0') {
++    UINTN  N = 0;
++    while (*P != '\0' && N < SFB_FASTBOOT_PAYLOAD_BYTES) {
++      Chunk[N++] = *P++;
++    }
++    Chunk[N] = '\0';
++    FastbootInfo (Chunk);
++    WaitForTransferComplete ();
++  }
++}
++
++STATIC VOID
++FastbootInfoMultiline (IN CONST CHAR8 *Text)
++{
++  CONST CHAR8  *Cur = Text;
++  CHAR8        Line[192];
++
++  if (Cur == NULL) {
++    return;
++  }
++  while (*Cur != '\0') {
++    UINTN  Len = 0;
++    while (*Cur != '\0' && *Cur != '\n' && *Cur != '\r') {
++      if (Len + 1 < sizeof (Line)) {
++        Line[Len++] = *Cur;
++      }
++      Cur++;
++    }
++    while (*Cur == '\r' || *Cur == '\n') {
++      Cur++;
++    }
++    Line[Len] = '\0';
++    if (Len > 0) {
++      FastbootInfoLine (Line);
++    }
++  }
++}
++
 +STATIC BOOLEAN
 +ParseSingleDigitSuffix (
 +  IN  CONST CHAR8  *Name,
@@ -4410,6 +4491,362 @@ index 88cafe3..6cf56aa 100644
 +  return TRUE;
 +}
 +
++STATIC EFI_STATUS
++OemParseHexToken (IN CONST CHAR8 *Token, OUT UINT64 *OutVal)
++{
++  CONST CHAR8  *C = Token;
++
++  if (C == NULL || *C == '\0') {
++    return EFI_INVALID_PARAMETER;
++  }
++  if (C[0] == '0' && (C[1] == 'x' || C[1] == 'X')) {
++    C += 2;
++  }
++  if (*C == '\0') {
++    return EFI_INVALID_PARAMETER;
++  }
++  while (*C != '\0') {
++    if (!((*C >= '0' && *C <= '9') ||
++          (*C >= 'a' && *C <= 'f') ||
++          (*C >= 'A' && *C <= 'F'))) {
++      return EFI_INVALID_PARAMETER;
++    }
++    C++;
++  }
++  *OutVal = AsciiStrHexToUint64 (Token);
++  return EFI_SUCCESS;
++}
++
++STATIC UINTN
++OemSplitArgs (
++  IN  CONST CHAR8  *ArgStr,
++  OUT CHAR8        *Scratch,
++  IN  UINTN        ScratchSz,
++  OUT CHAR8        *Tokens[],
++  IN  UINTN        MaxTokens
++  )
++{
++  UINTN  Count = 0;
++  CHAR8  *P;
++
++  if (ArgStr == NULL || Scratch == NULL || ScratchSz < 2) {
++    return 0;
++  }
++  AsciiStrnCpyS (Scratch, ScratchSz, ArgStr, ScratchSz - 1);
++  Scratch[ScratchSz - 1] = '\0';
++  P = Scratch;
++  while (*P != '\0' && Count < MaxTokens) {
++    while (*P == ' ' || *P == '\t') {
++      P++;
++    }
++    if (*P == '\0') {
++      break;
++    }
++    Tokens[Count++] = P;
++    while (*P != '\0' && *P != ' ' && *P != '\t') {
++      P++;
++    }
++    if (*P != '\0') {
++      *P++ = '\0';
++    }
++  }
++  return Count;
++}
++
++/* Resolve a readable target (named GPT partition, lun0..7, gpt0..7, or ramoops)
++ * and read [Offset, Offset + Length) into OutBuf. */
++STATIC EFI_STATUS
++OemReadTargetBytes (
++  IN  CONST CHAR8  *Target,
++  IN  UINT64       Offset,
++  IN  UINTN        Length,
++  OUT UINT8        *OutBuf,
++  OUT UINT64       *OutTargetSize OPTIONAL
++  )
++{
++  EFI_STATUS             Status;
++  EFI_BLOCK_IO_PROTOCOL  *BlkIo = NULL;
++  EFI_HANDLE             *PartHandle = NULL;
++  UINT32                 TargetLun = 0;
++  BOOLEAN                IsGptOnly = FALSE;
++  UINT64                 TotalSize = 0;
++  UINT64                 BlockSize;
++  UINT8                  *Bounce;
++  UINT64                 StartBlock;
++  UINT64                 InBlockOff;
++  UINTN                  ReadBytes;
++
++  if (AsciiStrCmp (Target, "ramoops") == 0) {
++    UINTN  Got = 0;
++    TotalSize = SFB_RAMOOPS_SIZE_BYTES;
++    if (OutTargetSize != NULL) {
++      *OutTargetSize = TotalSize;
++    }
++    if (Offset > TotalSize || (UINT64)Length > TotalSize - Offset) {
++      return EFI_INVALID_PARAMETER;
++    }
++    if (Length == 0) {
++      return EFI_SUCCESS;
++    }
++    Status = SfbDiagReadRamoops (Offset, Length, OutBuf, &Got);
++    return (!EFI_ERROR (Status) && Got == Length) ? EFI_SUCCESS : EFI_DEVICE_ERROR;
++  }
++
++  if (ParseSingleDigitSuffix (Target, "lun", &TargetLun) ||
++      (IsGptOnly = ParseSingleDigitSuffix (Target, "gpt", &TargetLun))) {
++    Status = SfbDiagGetLunBlockIo (TargetLun, &BlkIo, NULL);
++    if (EFI_ERROR (Status) || BlkIo == NULL || BlkIo->Media == NULL) {
++      return EFI_NOT_FOUND;
++    }
++    BlockSize = BlkIo->Media->BlockSize;
++    TotalSize = IsGptOnly
++                  ? (SFB_GPT_PRIMARY_SECTORS * BlockSize)
++                  : GetPartitionSize (BlkIo);
++  } else {
++    CHAR16  PartName[MAX_GPT_NAME_SIZE];
++    if (AsciiStrLen (Target) == 0 || AsciiStrLen (Target) >= MAX_GPT_NAME_SIZE) {
++      return EFI_INVALID_PARAMETER;
++    }
++    AsciiStrToUnicodeStr (Target, PartName);
++    Status = PartitionGetInfo (PartName, &BlkIo, &PartHandle);
++    if (EFI_ERROR (Status) || BlkIo == NULL || BlkIo->Media == NULL) {
++      return EFI_NOT_FOUND;
++    }
++    BlockSize = BlkIo->Media->BlockSize;
++    TotalSize = GetPartitionSize (BlkIo);
++  }
++
++  if (OutTargetSize != NULL) {
++    *OutTargetSize = TotalSize;
++  }
++  if (BlockSize == 0 || Offset > TotalSize || (UINT64)Length > TotalSize - Offset) {
++    return EFI_INVALID_PARAMETER;
++  }
++  if (Length == 0) {
++    return EFI_SUCCESS;
++  }
++
++  StartBlock = Offset / BlockSize;
++  InBlockOff = Offset % BlockSize;
++  ReadBytes  = (UINTN)(InBlockOff + Length);
++  if (ReadBytes % (UINTN)BlockSize != 0) {
++    ReadBytes += (UINTN)BlockSize - (ReadBytes % (UINTN)BlockSize);
++  }
++
++  Bounce = AllocatePool (ReadBytes);
++  if (Bounce == NULL) {
++    return EFI_OUT_OF_RESOURCES;
++  }
++  Status = BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId,
++                              StartBlock, ReadBytes, Bounce);
++  if (!EFI_ERROR (Status)) {
++    CopyMem (OutBuf, Bounce + InBlockOff, Length);
++  }
++  FreePool (Bounce);
++  return Status;
++}
++
++STATIC VOID
++CmdOemHelp (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
++{
++  (VOID)arg;
++  (VOID)data;
++  (VOID)sz;
++
++  FastbootInfoLine ("=== SM8975 Superfastboot (Official fastboot CLI) ===");
++  FastbootInfoLine ("fastboot fetch <part|lun0..5|gpt0..5|ramoops|hwdiag> <out>");
++  FastbootInfoLine ("fastboot oem hwdiag      : print CPU/16K/GOP/UFS/MemMap");
++  FastbootInfoLine ("fastboot oem parts       : list UFS LUNs & tail free space");
++  FastbootInfoLine ("fastboot oem read <tgt> <hex_off> <hex_sz>");
++  FastbootInfoLine ("  -> then: fastboot fetch readbuf <out>");
++  FastbootInfoLine ("fastboot oem dump <tgt> [hex_off] [hex_sz<=1000]");
++  FastbootInfoLine ("fastboot oem refresh     : rescan UFS GPT & partitions");
++  FastbootInfoLine ("fastboot oem edl         : reboot to EDL (9008)");
++  FastbootInfoLine ("fastboot oem exit        : return to BootMenu");
++  FastbootOkay ("");
++}
++
++STATIC VOID
++CmdOemHwDiag (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
++{
++  EFI_STATUS  Status;
++  CHAR8       *Report = NULL;
++  UINTN       ReportSize = 0;
++
++  (VOID)arg;
++  (VOID)data;
++  (VOID)sz;
++
++  Status = SfbDiagBuildReport (&Report, &ReportSize);
++  if (EFI_ERROR (Status) || Report == NULL) {
++    FastbootFail ("Failed to build hwdiag report");
++    return;
++  }
++  FastbootInfoMultiline (Report);
++  FreePool (Report);
++  FastbootOkay ("");
++}
++
++STATIC VOID
++CmdOemParts (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
++{
++  EFI_STATUS  Status;
++  CHAR8       *Report = NULL;
++  UINTN       ReportSize = 0;
++  CHAR8       *Start;
++  CHAR8       *End;
++
++  (VOID)arg;
++  (VOID)data;
++  (VOID)sz;
++
++  Status = SfbDiagBuildReport (&Report, &ReportSize);
++  if (EFI_ERROR (Status) || Report == NULL) {
++    FastbootFail ("Failed to inspect UFS LUNs");
++    return;
++  }
++  Start = AsciiStrStr (Report, "=== [4] UFS LUN");
++  if (Start != NULL) {
++    End = AsciiStrStr (Start, "=== [5]");
++    if (End != NULL) {
++      *End = '\0';
++    }
++    FastbootInfoMultiline (Start);
++  } else {
++    FastbootInfoMultiline (Report);
++  }
++  FreePool (Report);
++  FastbootOkay ("");
++}
++
++STATIC VOID
++CmdOemRead (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
++{
++  CHAR8   Scratch[MAX_FASTBOOT_COMMAND_SIZE + 1];
++  CHAR8   *Tok[4];
++  UINTN   NTok;
++  UINT64  Off = 0;
++  UINT64  Len = 0;
++  UINT64  TotalSz = 0;
++  CHAR8   Msg[SFB_FASTBOOT_PAYLOAD_BYTES + 1];
++
++  (VOID)data;
++  (VOID)sz;
++
++  WaitForFlashFinished ();
++  NTok = OemSplitArgs (arg, Scratch, sizeof (Scratch), Tok, 4);
++  if (NTok < 3) {
++    FastbootFail ("Usage: oem read <target> <hex_offset> <hex_size>");
++    return;
++  }
++  if (EFI_ERROR (OemParseHexToken (Tok[1], &Off)) ||
++      EFI_ERROR (OemParseHexToken (Tok[2], &Len)) ||
++      Len == 0) {
++    FastbootFail ("Invalid hex offset or size");
++    return;
++  }
++  if (AsciiStrLen (Tok[0]) >= sizeof (mOemReadWin.Target)) {
++    FastbootFail ("Target name too long");
++    return;
++  }
++  if (EFI_ERROR (OemReadTargetBytes (Tok[0], 0, 0, NULL, &TotalSz))) {
++    FastbootFail ("Target not found");
++    return;
++  }
++  if (Off > TotalSz || Len > TotalSz - Off) {
++    FastbootFail ("Requested slice exceeds target size");
++    return;
++  }
++
++  AsciiStrnCpyS (mOemReadWin.Target, sizeof (mOemReadWin.Target),
++                 Tok[0], sizeof (mOemReadWin.Target) - 1);
++  mOemReadWin.Offset = Off;
++  mOemReadWin.Size   = Len;
++  mOemReadWin.Valid  = TRUE;
++
++  AsciiSPrint (Msg, sizeof (Msg), "readbuf armed: %a @0x%Lx +0x%Lx",
++               mOemReadWin.Target, mOemReadWin.Offset, mOemReadWin.Size);
++  FastbootInfoLine (Msg);
++  FastbootInfoLine ("Run: fastboot fetch readbuf <outfile>");
++  FastbootOkay ("");
++}
++
++STATIC VOID
++CmdOemDump (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
++{
++  CHAR8       Scratch[MAX_FASTBOOT_COMMAND_SIZE + 1];
++  CHAR8       *Tok[4];
++  UINTN       NTok;
++  UINT64      Off = 0;
++  UINT64      Len = 0x100;
++  UINT8       *Buf;
++  EFI_STATUS  Status;
++  UINTN       Row;
++
++  (VOID)data;
++  (VOID)sz;
++
++  WaitForFlashFinished ();
++  NTok = OemSplitArgs (arg, Scratch, sizeof (Scratch), Tok, 4);
++  if (NTok < 1) {
++    FastbootFail ("Usage: oem dump <target> [hex_offset] [hex_size]");
++    return;
++  }
++  if (NTok >= 2 && EFI_ERROR (OemParseHexToken (Tok[1], &Off))) {
++    FastbootFail ("Invalid hex offset");
++    return;
++  }
++  if (NTok >= 3 && EFI_ERROR (OemParseHexToken (Tok[2], &Len))) {
++    FastbootFail ("Invalid hex size");
++    return;
++  }
++  if (Len == 0) {
++    FastbootFail ("Dump size must be > 0");
++    return;
++  }
++  if (Len > 0x1000) {
++    Len = 0x1000;
++  }
++
++  Buf = AllocatePool ((UINTN)Len);
++  if (Buf == NULL) {
++    FastbootFail ("Out of memory");
++    return;
++  }
++  Status = OemReadTargetBytes (Tok[0], Off, (UINTN)Len, Buf, NULL);
++  if (EFI_ERROR (Status)) {
++    FreePool (Buf);
++    FastbootFail ("Failed to read dump range");
++    return;
++  }
++
++  for (Row = 0; Row < (UINTN)Len; Row += 8) {
++    CHAR8  Line[SFB_FASTBOOT_PAYLOAD_BYTES + 1];
++    CHAR8  Ascii[9];
++    UINTN  Cols = ((UINTN)Len - Row >= 8) ? 8 : ((UINTN)Len - Row);
++    UINTN  Pos;
++    UINTN  C;
++
++    Pos = AsciiSPrint (Line, sizeof (Line), "%08Lx:", Off + Row);
++    for (C = 0; C < 8; C++) {
++      if (C < Cols) {
++        UINT8  B = Buf[Row + C];
++        Pos += AsciiSPrint (Line + Pos, sizeof (Line) - Pos, " %02x", B);
++        Ascii[C] = (B >= 0x20 && B <= 0x7E) ? (CHAR8)B : '.';
++      } else {
++        Pos += AsciiSPrint (Line + Pos, sizeof (Line) - Pos, "   ");
++        Ascii[C] = ' ';
++      }
++    }
++    Ascii[8] = '\0';
++    AsciiSPrint (Line + Pos, sizeof (Line) - Pos, " |%a|", Ascii);
++    FastbootInfoLine (Line);
++  }
++
++  FreePool (Buf);
++  FastbootOkay ("");
++}
++
 +STATIC VOID
 +CmdOemRefresh (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
 +{
@@ -4425,6 +4862,7 @@ index 88cafe3..6cf56aa 100644
 +    FastbootFail ("Failed to refresh partitions");
 +    return;
 +  }
++  FastbootInfoLine ("UFS GPT & partition table refreshed");
 +  FastbootOkay ("");
 +}
 +#endif
@@ -4432,7 +4870,7 @@ index 88cafe3..6cf56aa 100644
  #ifdef ENABLE_UPDATE_PARTITIONS_CMDS
  STATIC EFI_STATUS
  FetchParseHex (IN CONST CHAR8 *Token, OUT UINT64 *Value)
-@@ -1268,16 +1309,75 @@ FetchParseHex (IN CONST CHAR8 *Token, OUT UINT64 *Value)
+@@ -1268,16 +1727,75 @@ FetchParseHex (IN CONST CHAR8 *Token, OUT UINT64 *Value)
    return EFI_SUCCESS;
  }
  
@@ -4517,7 +4955,7 @@ index 88cafe3..6cf56aa 100644
   */
  STATIC VOID
  CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
-@@ -1291,7 +1391,7 @@ CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+@@ -1291,7 +1809,7 @@ CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
    CHAR8 *SizeStr;
    UINT64 ByteOffset = 0;
    UINT64 RequestSize = 0;
@@ -4526,7 +4964,7 @@ index 88cafe3..6cf56aa 100644
    UINT64 BlockSize;
    UINT64 MaxChunk;
    UINT64 CurrentOffset;
-@@ -1301,6 +1401,10 @@ CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+@@ -1301,6 +1819,10 @@ CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
    UINT64 ReadBytes;
    VOID *TxBuffer;
    BOOLEAN SizeGiven = FALSE;
@@ -4537,7 +4975,7 @@ index 88cafe3..6cf56aa 100644
  
    /* A flash queued by parallel download may still be running; finish it so the
     * data we read back is consistent, and clear any LUN filter left by flash. */
-@@ -1314,7 +1418,7 @@ CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+@@ -1314,7 +1836,7 @@ CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
    }
    AsciiStrnCpyS (FetchArg, sizeof (FetchArg), arg, AsciiStrLen (arg));
  
@@ -4546,7 +4984,7 @@ index 88cafe3..6cf56aa 100644
     * appends ":0:<partition-size>" when it knows the size. Qualcomm partition
     * names never contain ':', so a left-to-right split is unambiguous. */
    OffsetStr = AsciiStrStr (FetchArg, ":");
-@@ -1343,58 +1447,111 @@ CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+@@ -1343,58 +1865,171 @@ CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
      return;
    }
  
@@ -4555,7 +4993,84 @@ index 88cafe3..6cf56aa 100644
 -   * it and flashes the signature back as "flash sb_challenge.sig". */
 -  if (AsciiStrCmp (FetchArg, "sb_challenge") == 0) {
 -    CONST UINT8 *Nonce;
+-
+-    if ((SizeGiven && (ByteOffset != 0 ||
+-                       RequestSize < SFB_SECURITY_CHALLENGE_SIZE))) {
+-      FastbootFail ("Invalid challenge range");
 +#if !defined(SFB_MINIMAL_BUILD) || (SFB_MINIMAL_BUILD == 0)
++  /* Virtual target 0: armed slice from `fastboot oem read <target> <off> <sz>` */
++  if (AsciiStrCmp (FetchArg, "readbuf") == 0) {
++    UINT64  WinTotal;
++    if (!mOemReadWin.Valid) {
++      FastbootFail ("readbuf not armed (run: fastboot oem read <tgt> <off> <sz>)");
++      return;
++    }
++    WinTotal = mOemReadWin.Size;
++    if (ByteOffset > WinTotal) {
++      FastbootFail ("Fetch offset exceeds readbuf");
+       return;
+     }
+-    Nonce = SfbSecurityChallenge ();
++    if (!SizeGiven) {
++      RequestSize = WinTotal - ByteOffset;
++    } else if (CHECK_ADD64 (ByteOffset, RequestSize) ||
++               ByteOffset + RequestSize > WinTotal) {
++      FastbootFail ("Fetch range exceeds readbuf");
++      return;
++    }
++    if (RequestSize > MaxUSBBufferSize) {
++      FastbootFail ("Requested fetch size is more than max allowed");
++      return;
++    }
++
+     TxBuffer = GetFastbootDeviceData ()->gTxBuffer;
+-    AsciiSPrint (TxBuffer, MAX_RSP_SIZE, "DATA%08x",
+-                 SFB_SECURITY_CHALLENGE_SIZE);
++    AsciiSPrint (TxBuffer, MAX_RSP_SIZE, "DATA%08x", (UINT32)RequestSize);
+     Status = GetFastbootDeviceData ()->UsbDeviceProtocol->Send (
+         ENDPOINT_OUT, AsciiStrLen (TxBuffer), TxBuffer);
+     if (Status != EFI_SUCCESS) {
+-      FastbootFail ("Failed to send challenge header");
++      FastbootFail ("Failed to send fetch response");
+       return;
+     }
+     WaitForTransferComplete ();
+-    Status = GetFastbootDeviceData ()->UsbDeviceProtocol->Send (
+-        ENDPOINT_OUT, SFB_SECURITY_CHALLENGE_SIZE, (UINT8 *)Nonce);
+-    if (Status != EFI_SUCCESS) {
+-      FastbootFail ("Failed to send challenge");
+-      return;
++
++    CurrentOffset = mOemReadWin.Offset + ByteOffset;
++    RemainingBytes = RequestSize;
++    while (RemainingBytes > 0) {
++      UINTN  Chunk = (RemainingBytes > USB_BUFFER_SIZE)
++                       ? USB_BUFFER_SIZE
++                       : (UINTN)RemainingBytes;
++      Status = OemReadTargetBytes (mOemReadWin.Target, CurrentOffset, Chunk,
++                                   (UINT8 *)TxBuffer, NULL);
++      if (EFI_ERROR (Status)) {
++        FastbootFail ("Failed to read target slice");
++        return;
++      }
++      Status = GetFastbootDeviceData ()->UsbDeviceProtocol->Send (
++          ENDPOINT_OUT, Chunk, TxBuffer);
++      if (Status != EFI_SUCCESS) {
++        FastbootFail ("Failed to send fetch data");
++        return;
++      }
++      WaitForTransferComplete ();
++      CurrentOffset += Chunk;
++      RemainingBytes -= Chunk;
+     }
+-    WaitForTransferComplete ();
+     FastbootOkay ("");
+     return;
+   }
+ 
+-  /* Locked mode exposes no partition reads beyond the challenge. */
+-  if (SfbSecurityLocked ()) {
+-    FastbootFail ("Device locked; only fetch:sb_challenge is available");
 +  /* Virtual target 1: live UEFI hardware diagnostics report */
 +  if (AsciiStrCmp (FetchArg, "hwdiag") == 0) {
 +    CHAR8  *Report = NULL;
@@ -4568,12 +5083,13 @@ index 88cafe3..6cf56aa 100644
 +    FastbootSendMemorySlice ((CONST UINT8 *)Report, (UINT64)ReportSize,
 +                             ByteOffset, SizeGiven, RequestSize);
 +    FreePool (Report);
-+    return;
-+  }
+     return;
+   }
  
--    if ((SizeGiven && (ByteOffset != 0 ||
--                       RequestSize < SFB_SECURITY_CHALLENGE_SIZE))) {
--      FastbootFail ("Invalid challenge range");
+-  AsciiStrToUnicodeStr (FetchArg, PartitionName);
+-  Status = PartitionGetInfo (PartitionName, &BlockIo, &Handle);
+-  if (Status != EFI_SUCCESS) {
+-    FastbootFail ("Partition not found");
 +  /* Virtual target 2: SM8975 ramoops crash buffer at 0xD7D00000 (2 MiB) */
 +  if (AsciiStrCmp (FetchArg, "ramoops") == 0) {
 +    UINT64  Total = SFB_RAMOOPS_SIZE_BYTES;
@@ -4595,27 +5111,18 @@ index 88cafe3..6cf56aa 100644
 +    if (RequestSize > 0 &&
 +        !SfbDiagIsPhysRangeMapped (SFB_RAMOOPS_BASE_ADDR + ByteOffset, RequestSize)) {
 +      FastbootFail ("Ramoops physical region is not mapped in UEFI");
-       return;
-     }
--    Nonce = SfbSecurityChallenge ();
++      return;
++    }
 +
-     TxBuffer = GetFastbootDeviceData ()->gTxBuffer;
--    AsciiSPrint (TxBuffer, MAX_RSP_SIZE, "DATA%08x",
--                 SFB_SECURITY_CHALLENGE_SIZE);
++    TxBuffer = GetFastbootDeviceData ()->gTxBuffer;
 +    AsciiSPrint (TxBuffer, MAX_RSP_SIZE, "DATA%08x", (UINT32)RequestSize);
-     Status = GetFastbootDeviceData ()->UsbDeviceProtocol->Send (
-         ENDPOINT_OUT, AsciiStrLen (TxBuffer), TxBuffer);
-     if (Status != EFI_SUCCESS) {
--      FastbootFail ("Failed to send challenge header");
++    Status = GetFastbootDeviceData ()->UsbDeviceProtocol->Send (
++        ENDPOINT_OUT, AsciiStrLen (TxBuffer), TxBuffer);
++    if (Status != EFI_SUCCESS) {
 +      FastbootFail ("Failed to send fetch response");
-       return;
-     }
-     WaitForTransferComplete ();
--    Status = GetFastbootDeviceData ()->UsbDeviceProtocol->Send (
--        ENDPOINT_OUT, SFB_SECURITY_CHALLENGE_SIZE, (UINT8 *)Nonce);
--    if (Status != EFI_SUCCESS) {
--      FastbootFail ("Failed to send challenge");
--      return;
++      return;
++    }
++    WaitForTransferComplete ();
 +
 +    CurrentOffset = ByteOffset;
 +    RemainingBytes = RequestSize;
@@ -4638,27 +5145,14 @@ index 88cafe3..6cf56aa 100644
 +      WaitForTransferComplete ();
 +      CurrentOffset += Chunk;
 +      RemainingBytes -= Chunk;
-     }
--    WaitForTransferComplete ();
-     FastbootOkay ("");
++    }
++    FastbootOkay ("");
      return;
    }
- 
--  /* Locked mode exposes no partition reads beyond the challenge. */
--  if (SfbSecurityLocked ()) {
--    FastbootFail ("Device locked; only fetch:sb_challenge is available");
--    return;
--  }
--
--  AsciiStrToUnicodeStr (FetchArg, PartitionName);
--  Status = PartitionGetInfo (PartitionName, &BlockIo, &Handle);
--  if (Status != EFI_SUCCESS) {
--    FastbootFail ("Partition not found");
--    return;
--  }
 -  if (BlockIo == NULL || BlockIo->Media == NULL) {
 -    FastbootFail ("Partition is corrupted");
 -    return;
++
 +  /* Virtual target 3 & 4: raw UFS LUN (lun0..lun7) or primary GPT (gpt0..gpt7) */
 +  if (ParseSingleDigitSuffix (FetchArg, "lun", &TargetLun) ||
 +      (IsGptOnly = ParseSingleDigitSuffix (FetchArg, "gpt", &TargetLun))) {
@@ -4693,7 +5187,7 @@ index 88cafe3..6cf56aa 100644
    if (PartitionSize == 0 || BlockSize == 0 || BlockSize > USB_BUFFER_SIZE) {
      FastbootFail ("Invalid partition geometry");
      return;
-@@ -1558,6 +1715,7 @@ ReenumeratePartTable (VOID)
+@@ -1558,6 +2193,7 @@ ReenumeratePartTable (VOID)
    }
  
    Status = gBS->SignalEvent (gBlockIoRefreshEvt);
@@ -4701,7 +5195,7 @@ index 88cafe3..6cf56aa 100644
    if (Status != EFI_SUCCESS) {
      DEBUG ((EFI_D_ERROR, "Error Signalling event for Block Io refresh:%x\n",
              Status));
-@@ -1612,31 +1770,6 @@ CmdFlash (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+@@ -1612,31 +2248,6 @@ CmdFlash (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
    }
    AsciiStrToUnicodeStr (arg, PartitionName);
  
@@ -4733,7 +5227,7 @@ index 88cafe3..6cf56aa 100644
    /* Handle virtual partition avb_custom_key */
  
    /* Find the lun number from input string */
-@@ -1826,11 +1959,6 @@ CmdErase (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+@@ -1826,11 +2437,6 @@ CmdErase (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
  
    WaitForFlashFinished ();
  
@@ -4745,7 +5239,7 @@ index 88cafe3..6cf56aa 100644
    if (AsciiStrLen (arg) >= MAX_GPT_NAME_SIZE) {
      FastbootFail ("Invalid partition name");
      return;
-@@ -1842,7 +1970,9 @@ CmdErase (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+@@ -1842,7 +2448,9 @@ CmdErase (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
                   L"Erasing partition %s\r\n", PartitionName);
    Status = FastbootErasePartition (PartitionName);
    if (EFI_ERROR (Status)) {
@@ -4756,7 +5250,30 @@ index 88cafe3..6cf56aa 100644
      DEBUG ((EFI_D_ERROR, "Couldn't erase image:  %r\n", Status));
    } else {
      FastbootOkay ("");
-@@ -2444,6 +2574,68 @@ CmdGetVar (CONST CHAR8 *Arg, VOID *Data, UINT32 Size)
+@@ -2369,6 +2977,22 @@ CmdReboot (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+   FastbootFail ("Failed to reboot");
+ }
+ 
++#if !defined(SFB_MINIMAL_BUILD) || (SFB_MINIMAL_BUILD == 0)
++STATIC VOID
++CmdOemEdl (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
++{
++  (VOID)arg;
++  (VOID)data;
++  (VOID)sz;
++
++  FastbootInfoLine ("Rebooting to Qualcomm EDL (9008)...");
++  FastbootOkay ("");
++  WaitForTransferComplete ();
++  RebootDevice (EMERGENCY_DLOAD);
++  FastbootFail ("Failed to reboot to EDL");
++}
++#endif
++
+ /*
+  * Leave fastboot and hand control back to the boot menu, in answer to either
+  * "exit" or "oem exit" from the host. The OKAY must leave the wire before the
+@@ -2444,6 +3068,74 @@ CmdGetVar (CONST CHAR8 *Arg, VOID *Data, UINT32 Size)
      }
    }
  
@@ -4770,6 +5287,11 @@ index 88cafe3..6cf56aa 100644
 +    EFI_BLOCK_IO_PROTOCOL  *BlkIo = NULL;
 +    EFI_HANDLE             *PartHandle = NULL;
 +
++    if (AsciiStrCmp (Target, "readbuf") == 0 && mOemReadWin.Valid) {
++      AsciiSPrint (SizeRsp, sizeof (SizeRsp), "0x%Lx", mOemReadWin.Size);
++      FastbootOkay (SizeRsp);
++      return;
++    }
 +    if (AsciiStrCmp (Target, "ramoops") == 0) {
 +      AsciiSPrint (SizeRsp, sizeof (SizeRsp), "0x%Lx", SFB_RAMOOPS_SIZE_BYTES);
 +      FastbootOkay (SizeRsp);
@@ -4812,7 +5334,8 @@ index 88cafe3..6cf56aa 100644
 +  } else if (AsciiStrnCmp (Arg, "partition-type:", 15) == 0) {
 +    CONST CHAR8  *Target = Arg + 15;
 +    UINT32        TargetLun = 0;
-+    if (AsciiStrCmp (Target, "ramoops") == 0 ||
++    if (AsciiStrCmp (Target, "readbuf") == 0 ||
++        AsciiStrCmp (Target, "ramoops") == 0 ||
 +        AsciiStrCmp (Target, "hwdiag") == 0 ||
 +        ParseSingleDigitSuffix (Target, "lun", &TargetLun) ||
 +        ParseSingleDigitSuffix (Target, "gpt", &TargetLun)) {
@@ -4825,7 +5348,7 @@ index 88cafe3..6cf56aa 100644
    FastbootFail ("GetVar Variable Not found");
  }
  
-@@ -2521,13 +2713,9 @@ STATIC VOID
+@@ -2521,13 +3213,9 @@ STATIC VOID
  CmdBoot (CONST CHAR8 *Arg, VOID *Data, UINT32 Size)
  {
    boot_img_hdr *hdr = Data;
@@ -4840,17 +5363,23 @@ index 88cafe3..6cf56aa 100644
    /* ============================================
     * 新增：检测并处理 EFI 可执行文件
     * ============================================ */
-@@ -2823,6 +3011,9 @@ FastbootCommandSetup (IN VOID *Base, IN UINT64 Size)
+@@ -2823,6 +3511,15 @@ FastbootCommandSetup (IN VOID *Base, IN UINT64 Size)
        {"reboot", CmdReboot},
        {"exit", CmdExitToMenu},
        {"oem exit", CmdExitToMenu},
 +#if !defined(SFB_MINIMAL_BUILD) || (SFB_MINIMAL_BUILD == 0)
++      {"oem help", CmdOemHelp},
++      {"oem hwdiag", CmdOemHwDiag},
++      {"oem parts", CmdOemParts},
++      {"oem read", CmdOemRead},
++      {"oem dump", CmdOemDump},
 +      {"oem refresh", CmdOemRefresh},
++      {"oem edl", CmdOemEdl},
 +#endif
        {"getvar:", CmdGetVar},
        {"download:", CmdDownload},
    };
-@@ -2834,19 +3025,6 @@ FastbootCommandSetup (IN VOID *Base, IN UINT64 Size)
+@@ -2834,19 +3531,6 @@ FastbootCommandSetup (IN VOID *Base, IN UINT64 Size)
    FastbootPublishVar ("max-download-size", MaxBufferSizeStr);
    FastbootPublishVar ("max-fetch-size", MaxBufferSizeStr);
  
