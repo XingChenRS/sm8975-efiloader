@@ -212,6 +212,9 @@ jobs:
     if: ${{ inputs.build_kernel }}
     runs-on: macos-26
     timeout-minutes: 300
+    permissions:
+      contents: read
+      actions: read
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
@@ -284,6 +287,22 @@ jobs:
           brew install --quiet "${PKGS[@]}"
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+
+      - name: Stage prebuilt AdrenoMetal gpuaddon.bin & trust.json (ios-27.0.1-24A446)
+        if: ${{ inputs.os_profile == 'ios-27.0.1-24A446' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p UniXNU/out/nx819j-stage2
+          if [ ! -f UniXNU/out/nx819j-stage2/gpuaddon.bin ] || [ ! -f UniXNU/out/nx819j-stage2/metal-trust.json ]; then
+            rm -rf /tmp/nx819j-metal
+            gh run download 47778999570 -R "${{ github.repository }}" -n nx819j-r25-metal-ios27 -D /tmp/nx819j-metal
+            cp -v /tmp/nx819j-metal/gpuaddon.bin UniXNU/out/nx819j-stage2/gpuaddon.bin
+            cp -v /tmp/nx819j-metal/adreno-metal-plugin27/trust.json UniXNU/out/nx819j-stage2/metal-trust.json
+            rm -rf /tmp/nx819j-metal
+          fi
+          ls -lh UniXNU/out/nx819j-stage2/gpuaddon.bin UniXNU/out/nx819j-stage2/metal-trust.json
 
       - name: Build XNU kernel.macho & extract payload
         working-directory: UniXNU
@@ -371,6 +390,9 @@ jobs:
           fi
           if [ -f "$OUT_ROOT/owner-trust.bundle" ]; then
             PAYLOAD_EXTRA_ARGS+=(--owner-trust-cache "$OUT_ROOT/owner-trust.bundle")
+          fi
+          if [ -f "$OUT_ROOT/gpuaddon.bin" ]; then
+            PAYLOAD_EXTRA_ARGS+=(--gpu-addon "$OUT_ROOT/gpuaddon.bin")
           fi
           if ! ./unixnu build payload --os "${{ inputs.os_profile }}" --unique-chip-id "0000047E42E94BE6" "${PAYLOAD_EXTRA_ARGS[@]}" 2>&1 | tee ../kernel-out/logs/build-payload.log; then
             for lf in "$OUT_ROOT"/logs/payload*.log; do
