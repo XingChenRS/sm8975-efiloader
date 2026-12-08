@@ -4370,7 +4370,7 @@ index 4756027..d281c05 100644
 +
  #endif /* __SFB_MEM_FIXUP_H__ */
 diff --git a/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/FastbootCmds.c b/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/FastbootCmds.c
-index 88cafe3..38a4955 100644
+index 88cafe3..5bb6540 100644
 --- a/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/FastbootCmds.c
 +++ b/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/FastbootCmds.c
 @@ -78,7 +78,9 @@ found at
@@ -4406,10 +4406,25 @@ index 88cafe3..38a4955 100644
        if (EFI_ERROR (Status)) {
          continue;
        }
-@@ -1246,6 +1248,463 @@ STATIC VOID WaitForTransferComplete (VOID)
-     }
-   }
+@@ -1227,25 +1229,500 @@ CmdDownload (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+   DEBUG ((EFI_D_VERBOSE, "CmdDownload: Send 12 %a\n",
+           GetFastbootDeviceData ()->gTxBuffer));
  }
+-STATIC VOID WaitForTransferComplete (VOID)
+-{
+-  USB_DEVICE_EVENT Msg;
+-  USB_DEVICE_EVENT_DATA Payload;
+-  UINTN PayloadSize;
+-
+-  /* Wait for the transfer to complete */
+-  while (1) {
+-    GetFastbootDeviceData ()->UsbDeviceProtocol->HandleEvent (&Msg,
+-            &PayloadSize, &Payload);
+-    if (UsbDeviceEventTransferNotification == Msg) {
+-      if (1 == USB_INDEX_TO_EP (Payload.TransferOutcome.EndpointIndex)) {
+-        if (USB_ENDPOINT_DIRECTION_IN ==
+-            USB_INDEX_TO_EPDIR (Payload.TransferOutcome.EndpointIndex))
+-          break;
 +#if !defined(SFB_MINIMAL_BUILD) || (SFB_MINIMAL_BUILD == 0)
 +typedef struct {
 +  BOOLEAN  Valid;
@@ -4420,19 +4435,19 @@ index 88cafe3..38a4955 100644
 +
 +STATIC SFB_OEM_READ_WIN  mOemReadWin;
 +
-+STATIC VOID
++STATIC EFI_STATUS
 +FastbootInfoLine (IN CONST CHAR8 *Line)
 +{
 +  CHAR8        Chunk[SFB_FASTBOOT_PAYLOAD_BYTES + 1u];
 +  CONST CHAR8  *P = Line;
++  EFI_STATUS   Status;
 +
 +  if (P == NULL) {
-+    return;
++    return EFI_SUCCESS;
 +  }
 +  if (*P == '\0') {
 +    FastbootInfo (" ");
-+    WaitForTransferComplete ();
-+    return;
++    return FastbootWaitForTxComplete (SFB_TX_CTRL_TIMEOUT_MS);
 +  }
 +  while (*P != '\0') {
 +    UINTN  N = 0;
@@ -4441,18 +4456,23 @@ index 88cafe3..38a4955 100644
 +    }
 +    Chunk[N] = '\0';
 +    FastbootInfo (Chunk);
-+    WaitForTransferComplete ();
++    Status = FastbootWaitForTxComplete (SFB_TX_CTRL_TIMEOUT_MS);
++    if (EFI_ERROR (Status)) {
++      return Status;
++    }
 +  }
++  return EFI_SUCCESS;
 +}
 +
-+STATIC VOID
++STATIC EFI_STATUS
 +FastbootInfoMultiline (IN CONST CHAR8 *Text)
 +{
 +  CONST CHAR8  *Cur = Text;
 +  CHAR8        Line[192];
++  EFI_STATUS   Status;
 +
 +  if (Cur == NULL) {
-+    return;
++    return EFI_SUCCESS;
 +  }
 +  while (*Cur != '\0') {
 +    UINTN  Len = 0;
@@ -4467,9 +4487,13 @@ index 88cafe3..38a4955 100644
 +    }
 +    Line[Len] = '\0';
 +    if (Len > 0) {
-+      FastbootInfoLine (Line);
-+    }
-+  }
++      Status = FastbootInfoLine (Line);
++      if (EFI_ERROR (Status)) {
++        return Status;
+       }
+     }
+   }
++  return EFI_SUCCESS;
 +}
 +
 +STATIC BOOLEAN
@@ -4649,20 +4673,30 @@ index 88cafe3..38a4955 100644
 +STATIC VOID
 +CmdOemHelp (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
 +{
++  STATIC CONST CHAR8 *CONST Lines[] = {
++    "=== SM8975 Superfastboot (Official fastboot CLI) ===",
++    "fastboot fetch <part|lun0..5|gpt0..5|ramoops|hwdiag> <out>",
++    "fastboot oem hwdiag      : print CPU/16K/GOP/UFS/MemMap",
++    "fastboot oem parts       : list UFS LUNs & tail free space",
++    "fastboot oem read <tgt> <hex_off> <hex_sz>",
++    "  -> then: fastboot fetch readbuf <out>",
++    "fastboot oem dump <tgt> [hex_off] [hex_sz<=1000]",
++    "fastboot oem refresh     : rescan UFS GPT & partitions",
++    "fastboot oem edl         : reboot to EDL (9008)",
++    "fastboot oem exit        : return to BootMenu",
++  };
++  UINTN  Idx;
++
 +  (VOID)arg;
 +  (VOID)data;
 +  (VOID)sz;
 +
-+  FastbootInfoLine ("=== SM8975 Superfastboot (Official fastboot CLI) ===");
-+  FastbootInfoLine ("fastboot fetch <part|lun0..5|gpt0..5|ramoops|hwdiag> <out>");
-+  FastbootInfoLine ("fastboot oem hwdiag      : print CPU/16K/GOP/UFS/MemMap");
-+  FastbootInfoLine ("fastboot oem parts       : list UFS LUNs & tail free space");
-+  FastbootInfoLine ("fastboot oem read <tgt> <hex_off> <hex_sz>");
-+  FastbootInfoLine ("  -> then: fastboot fetch readbuf <out>");
-+  FastbootInfoLine ("fastboot oem dump <tgt> [hex_off] [hex_sz<=1000]");
-+  FastbootInfoLine ("fastboot oem refresh     : rescan UFS GPT & partitions");
-+  FastbootInfoLine ("fastboot oem edl         : reboot to EDL (9008)");
-+  FastbootInfoLine ("fastboot oem exit        : return to BootMenu");
++  for (Idx = 0; Idx < ARRAY_SIZE (Lines); Idx++) {
++    if (EFI_ERROR (FastbootInfoLine (Lines[Idx]))) {
++      FastbootRequeueCmdRx ();
++      return;
++    }
++  }
 +  FastbootOkay ("");
 +}
 +
@@ -4682,8 +4716,12 @@ index 88cafe3..38a4955 100644
 +    FastbootFail ("Failed to build hwdiag report");
 +    return;
 +  }
-+  FastbootInfoMultiline (Report);
++  Status = FastbootInfoMultiline (Report);
 +  FreePool (Report);
++  if (EFI_ERROR (Status)) {
++    FastbootRequeueCmdRx ();
++    return;
++  }
 +  FastbootOkay ("");
 +}
 +
@@ -4711,13 +4749,17 @@ index 88cafe3..38a4955 100644
 +    if (End != NULL) {
 +      *End = '\0';
 +    }
-+    FastbootInfoMultiline (Start);
++    Status = FastbootInfoMultiline (Start);
 +  } else {
-+    FastbootInfoMultiline (Report);
++    Status = FastbootInfoMultiline (Report);
 +  }
 +  FreePool (Report);
++  if (EFI_ERROR (Status)) {
++    FastbootRequeueCmdRx ();
++    return;
++  }
 +  FastbootOkay ("");
-+}
+ }
 +
 +STATIC VOID
 +CmdOemRead (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
@@ -4766,8 +4808,11 @@ index 88cafe3..38a4955 100644
 +
 +  AsciiSPrint (Msg, sizeof (Msg), "readbuf armed: %a @0x%Lx +0x%Lx",
 +               mOemReadWin.Target, mOemReadWin.Offset, mOemReadWin.Size);
-+  FastbootInfoLine (Msg);
-+  FastbootInfoLine ("Run: fastboot fetch readbuf <outfile>");
++  if (EFI_ERROR (FastbootInfoLine (Msg)) ||
++      EFI_ERROR (FastbootInfoLine ("Run: fastboot fetch readbuf <outfile>"))) {
++    FastbootRequeueCmdRx ();
++    return;
++  }
 +  FastbootOkay ("");
 +}
 +
@@ -4840,7 +4885,11 @@ index 88cafe3..38a4955 100644
 +    }
 +    Ascii[8] = '\0';
 +    AsciiSPrint (Line + Pos, sizeof (Line) - Pos, " |%a|", Ascii);
-+    FastbootInfoLine (Line);
++    if (EFI_ERROR (FastbootInfoLine (Line))) {
++      FreePool (Buf);
++      FastbootRequeueCmdRx ();
++      return;
++    }
 +  }
 +
 +  FreePool (Buf);
@@ -4862,7 +4911,10 @@ index 88cafe3..38a4955 100644
 +    FastbootFail ("Failed to refresh partitions");
 +    return;
 +  }
-+  FastbootInfoLine ("UFS GPT & partition table refreshed");
++  if (EFI_ERROR (FastbootInfoLine ("UFS GPT & partition table refreshed"))) {
++    FastbootRequeueCmdRx ();
++    return;
++  }
 +  FastbootOkay ("");
 +}
 +#endif
@@ -4870,7 +4922,7 @@ index 88cafe3..38a4955 100644
  #ifdef ENABLE_UPDATE_PARTITIONS_CMDS
  STATIC EFI_STATUS
  FetchParseHex (IN CONST CHAR8 *Token, OUT UINT64 *Value)
-@@ -1268,16 +1727,75 @@ FetchParseHex (IN CONST CHAR8 *Token, OUT UINT64 *Value)
+@@ -1268,16 +1745,81 @@ FetchParseHex (IN CONST CHAR8 *Token, OUT UINT64 *Value)
    return EFI_SUCCESS;
  }
  
@@ -4920,7 +4972,10 @@ index 88cafe3..38a4955 100644
 +    FastbootFail ("Failed to send fetch response");
 +    return;
 +  }
-+  WaitForTransferComplete ();
++  if (EFI_ERROR (FastbootWaitForTxComplete (SFB_TX_CTRL_TIMEOUT_MS))) {
++    FastbootRequeueCmdRx ();
++    return;
++  }
 +
 +  Cursor = ByteOffset;
 +  Remaining = RequestSize;
@@ -4933,7 +4988,10 @@ index 88cafe3..38a4955 100644
 +      FastbootFail ("Failed to send fetch data");
 +      return;
 +    }
-+    WaitForTransferComplete ();
++    if (EFI_ERROR (FastbootWaitForTxComplete (SFB_TX_DATA_TIMEOUT_MS))) {
++      FastbootRequeueCmdRx ();
++      return;
++    }
 +    Cursor += Chunk;
 +    Remaining -= Chunk;
 +  }
@@ -4955,7 +5013,7 @@ index 88cafe3..38a4955 100644
   */
  STATIC VOID
  CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
-@@ -1291,7 +1809,7 @@ CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+@@ -1291,7 +1833,7 @@ CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
    CHAR8 *SizeStr;
    UINT64 ByteOffset = 0;
    UINT64 RequestSize = 0;
@@ -4964,7 +5022,7 @@ index 88cafe3..38a4955 100644
    UINT64 BlockSize;
    UINT64 MaxChunk;
    UINT64 CurrentOffset;
-@@ -1301,6 +1819,10 @@ CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+@@ -1301,6 +1843,10 @@ CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
    UINT64 ReadBytes;
    VOID *TxBuffer;
    BOOLEAN SizeGiven = FALSE;
@@ -4975,7 +5033,7 @@ index 88cafe3..38a4955 100644
  
    /* A flash queued by parallel download may still be running; finish it so the
     * data we read back is consistent, and clear any LUN filter left by flash. */
-@@ -1314,7 +1836,7 @@ CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+@@ -1314,7 +1860,7 @@ CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
    }
    AsciiStrnCpyS (FetchArg, sizeof (FetchArg), arg, AsciiStrLen (arg));
  
@@ -4984,7 +5042,7 @@ index 88cafe3..38a4955 100644
     * appends ":0:<partition-size>" when it knows the size. Qualcomm partition
     * names never contain ':', so a left-to-right split is unambiguous. */
    OffsetStr = AsciiStrStr (FetchArg, ":");
-@@ -1343,58 +1865,171 @@ CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+@@ -1343,58 +1889,183 @@ CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
      return;
    }
  
@@ -5034,12 +5092,16 @@ index 88cafe3..38a4955 100644
 +      FastbootFail ("Failed to send fetch response");
        return;
      }
-     WaitForTransferComplete ();
+-    WaitForTransferComplete ();
 -    Status = GetFastbootDeviceData ()->UsbDeviceProtocol->Send (
 -        ENDPOINT_OUT, SFB_SECURITY_CHALLENGE_SIZE, (UINT8 *)Nonce);
 -    if (Status != EFI_SUCCESS) {
 -      FastbootFail ("Failed to send challenge");
--      return;
++    if (EFI_ERROR (FastbootWaitForTxComplete (SFB_TX_CTRL_TIMEOUT_MS))) {
++      FastbootRequeueCmdRx ();
+       return;
+     }
+-    WaitForTransferComplete ();
 +
 +    CurrentOffset = mOemReadWin.Offset + ByteOffset;
 +    RemainingBytes = RequestSize;
@@ -5059,11 +5121,13 @@ index 88cafe3..38a4955 100644
 +        FastbootFail ("Failed to send fetch data");
 +        return;
 +      }
-+      WaitForTransferComplete ();
++      if (EFI_ERROR (FastbootWaitForTxComplete (SFB_TX_DATA_TIMEOUT_MS))) {
++        FastbootRequeueCmdRx ();
++        return;
++      }
 +      CurrentOffset += Chunk;
 +      RemainingBytes -= Chunk;
-     }
--    WaitForTransferComplete ();
++    }
      FastbootOkay ("");
      return;
    }
@@ -5122,7 +5186,10 @@ index 88cafe3..38a4955 100644
 +      FastbootFail ("Failed to send fetch response");
 +      return;
 +    }
-+    WaitForTransferComplete ();
++    if (EFI_ERROR (FastbootWaitForTxComplete (SFB_TX_CTRL_TIMEOUT_MS))) {
++      FastbootRequeueCmdRx ();
++      return;
++    }
 +
 +    CurrentOffset = ByteOffset;
 +    RemainingBytes = RequestSize;
@@ -5142,7 +5209,10 @@ index 88cafe3..38a4955 100644
 +        FastbootFail ("Failed to send ramoops data");
 +        return;
 +      }
-+      WaitForTransferComplete ();
++      if (EFI_ERROR (FastbootWaitForTxComplete (SFB_TX_DATA_TIMEOUT_MS))) {
++        FastbootRequeueCmdRx ();
++        return;
++      }
 +      CurrentOffset += Chunk;
 +      RemainingBytes -= Chunk;
 +    }
@@ -5187,7 +5257,31 @@ index 88cafe3..38a4955 100644
    if (PartitionSize == 0 || BlockSize == 0 || BlockSize > USB_BUFFER_SIZE) {
      FastbootFail ("Invalid partition geometry");
      return;
-@@ -1558,6 +2193,7 @@ ReenumeratePartTable (VOID)
+@@ -1432,7 +2103,10 @@ CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+     FastbootFail ("Failed to send fetch response");
+     return;
+   }
+-  WaitForTransferComplete ();
++  if (EFI_ERROR (FastbootWaitForTxComplete (SFB_TX_CTRL_TIMEOUT_MS))) {
++    FastbootRequeueCmdRx ();
++    return;
++  }
+ 
+   CurrentOffset = ByteOffset;
+   RemainingBytes = RequestSize;
+@@ -1462,7 +2136,10 @@ CmdFetch (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+       FastbootFail ("Failed to send fetch data");
+       return;
+     }
+-    WaitForTransferComplete ();
++    if (EFI_ERROR (FastbootWaitForTxComplete (SFB_TX_DATA_TIMEOUT_MS))) {
++      FastbootRequeueCmdRx ();
++      return;
++    }
+ 
+     CurrentOffset += SendBytes;
+     RemainingBytes -= SendBytes;
+@@ -1558,6 +2235,7 @@ ReenumeratePartTable (VOID)
    }
  
    Status = gBS->SignalEvent (gBlockIoRefreshEvt);
@@ -5195,7 +5289,7 @@ index 88cafe3..38a4955 100644
    if (Status != EFI_SUCCESS) {
      DEBUG ((EFI_D_ERROR, "Error Signalling event for Block Io refresh:%x\n",
              Status));
-@@ -1612,31 +2248,6 @@ CmdFlash (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+@@ -1612,31 +2290,6 @@ CmdFlash (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
    }
    AsciiStrToUnicodeStr (arg, PartitionName);
  
@@ -5227,7 +5321,7 @@ index 88cafe3..38a4955 100644
    /* Handle virtual partition avb_custom_key */
  
    /* Find the lun number from input string */
-@@ -1826,11 +2437,6 @@ CmdErase (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+@@ -1826,11 +2479,6 @@ CmdErase (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
  
    WaitForFlashFinished ();
  
@@ -5239,7 +5333,7 @@ index 88cafe3..38a4955 100644
    if (AsciiStrLen (arg) >= MAX_GPT_NAME_SIZE) {
      FastbootFail ("Invalid partition name");
      return;
-@@ -1842,7 +2448,9 @@ CmdErase (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+@@ -1842,7 +2490,9 @@ CmdErase (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
                   L"Erasing partition %s\r\n", PartitionName);
    Status = FastbootErasePartition (PartitionName);
    if (EFI_ERROR (Status)) {
@@ -5250,7 +5344,40 @@ index 88cafe3..38a4955 100644
      DEBUG ((EFI_D_ERROR, "Couldn't erase image:  %r\n", Status));
    } else {
      FastbootOkay ("");
-@@ -2369,6 +2977,22 @@ CmdReboot (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+@@ -2057,19 +2707,24 @@ ReadFromPartition (EFI_GUID *Ptype, VOID **Msg, UINT32 Size)
+ EFI_STATUS
+ FastbootCmdsUnInit (VOID)
+ {
+-  EFI_STATUS Status;
++  EFI_STATUS StopSt;
++  EFI_STATUS FreeSt = EFI_SUCCESS;
+ 
+-  if (mDataBuffer) {
+-    Status = GetFastbootDeviceData ()->UsbDeviceProtocol->FreeTransferBuffer (
++  /* Halt the peripheral controller before freeing the download DMA buffer. */
++  StopSt = FastbootUsbStopController ();
++
++  if (mDataBuffer != NULL) {
++    FreeSt = GetFastbootDeviceData ()->UsbDeviceProtocol->FreeTransferBuffer (
+         (VOID *)mDataBuffer);
+-    if (Status != EFI_SUCCESS) {
+-      DEBUG ((EFI_D_ERROR, "Failed to free up fastboot buffer\n"));
+-      return Status;
++    mDataBuffer = NULL;
++    mUsbDataBuffer = NULL;
++    mFlashDataBuffer = NULL;
++    if (FreeSt != EFI_SUCCESS) {
++      DEBUG ((EFI_D_ERROR, "Failed to free up fastboot buffer: %r\n", FreeSt));
+     }
+   }
+   FastbootUnInit ();
+-  GetFastbootDeviceData ()->UsbDeviceProtocol->Stop ();
+-  return EFI_SUCCESS;
++  return EFI_ERROR (StopSt) ? StopSt : FreeSt;
+ }
+ 
+ /* This function must be called to check maximum allocatable chunk for
+@@ -2369,6 +3024,23 @@ CmdReboot (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
    FastbootFail ("Failed to reboot");
  }
  
@@ -5262,9 +5389,10 @@ index 88cafe3..38a4955 100644
 +  (VOID)data;
 +  (VOID)sz;
 +
-+  FastbootInfoLine ("Rebooting to Qualcomm EDL (9008)...");
-+  FastbootOkay ("");
-+  WaitForTransferComplete ();
++  if (!EFI_ERROR (FastbootInfoLine ("Rebooting to Qualcomm EDL (9008)..."))) {
++    FastbootOkay ("");
++    (VOID)FastbootWaitForTxComplete (SFB_TX_EXIT_TIMEOUT_MS);
++  }
 +  RebootDevice (EMERGENCY_DLOAD);
 +  FastbootFail ("Failed to reboot to EDL");
 +}
@@ -5273,7 +5401,52 @@ index 88cafe3..38a4955 100644
  /*
   * Leave fastboot and hand control back to the boot menu, in answer to either
   * "exit" or "oem exit" from the host. The OKAY must leave the wire before the
-@@ -2444,6 +3068,74 @@ CmdGetVar (CONST CHAR8 *Arg, VOID *Data, UINT32 Size)
+@@ -2384,7 +3056,7 @@ CmdExitToMenu (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+ 
+   DEBUG ((EFI_D_INFO, "exit to boot menu requested\n"));
+   FastbootOkay ("");
+-  WaitForTransferComplete ();
++  (VOID)FastbootWaitForTxComplete (SFB_TX_EXIT_TIMEOUT_MS);
+   FastbootRequestExitToMenu ();
+ }
+ 
+@@ -2392,22 +3064,32 @@ STATIC VOID UpdateGetVarVariable (VOID)
+ {
+ }
+ 
++STATIC EFI_STATUS mGetVarAllStatus = EFI_SUCCESS;
++
+ STATIC VOID
+ FastbootGetVarInfo (CONST CHAR8 *Payload)
+ {
++  if (EFI_ERROR (mGetVarAllStatus)) {
++    return;
++  }
+   FastbootInfo (Payload);
+   /* The next fragment must not overwrite an in-flight transfer buffer. */
+-  WaitForTransferComplete ();
++  mGetVarAllStatus = FastbootWaitForTxComplete (SFB_TX_CTRL_TIMEOUT_MS);
+ }
+ 
+ STATIC VOID CmdGetVarAll (VOID)
+ {
+   FASTBOOT_VAR *Var;
+ 
+-  for (Var = Varlist; Var; Var = Var->next)
++  mGetVarAllStatus = EFI_SUCCESS;
++  for (Var = Varlist; Var && !EFI_ERROR (mGetVarAllStatus); Var = Var->next)
+     SfbFastbootGetVarInfo (Var->name, Var->value, FastbootGetVarInfo);
+ 
+-  FastbootOkay ("");
++  if (!EFI_ERROR (mGetVarAllStatus)) {
++    FastbootOkay ("");
++  } else {
++    FastbootRequeueCmdRx ();
++  }
+ }
+ 
+ STATIC VOID
+@@ -2444,6 +3126,74 @@ CmdGetVar (CONST CHAR8 *Arg, VOID *Data, UINT32 Size)
      }
    }
  
@@ -5348,7 +5521,7 @@ index 88cafe3..38a4955 100644
    FastbootFail ("GetVar Variable Not found");
  }
  
-@@ -2521,13 +3213,9 @@ STATIC VOID
+@@ -2521,13 +3271,9 @@ STATIC VOID
  CmdBoot (CONST CHAR8 *Arg, VOID *Data, UINT32 Size)
  {
    boot_img_hdr *hdr = Data;
@@ -5363,7 +5536,15 @@ index 88cafe3..38a4955 100644
    /* ============================================
     * 新增：检测并处理 EFI 可执行文件
     * ============================================ */
-@@ -2823,6 +3511,15 @@ FastbootCommandSetup (IN VOID *Base, IN UINT64 Size)
+@@ -2535,6 +3281,7 @@ CmdBoot (CONST CHAR8 *Arg, VOID *Data, UINT32 Size)
+     DEBUG ((EFI_D_INFO, "CmdBoot: EFI image in boot.img, size=%u\n", EfiSize));
+ 
+     FastbootOkay ("Booting EFI image...");
++    (VOID)FastbootWaitForTxComplete (SFB_TX_EXIT_TIMEOUT_MS);
+     FastbootUsbDeviceStop ();
+ 
+      BootEfiImage (EfiData, EfiSize);
+@@ -2823,6 +3570,15 @@ FastbootCommandSetup (IN VOID *Base, IN UINT64 Size)
        {"reboot", CmdReboot},
        {"exit", CmdExitToMenu},
        {"oem exit", CmdExitToMenu},
@@ -5379,7 +5560,7 @@ index 88cafe3..38a4955 100644
        {"getvar:", CmdGetVar},
        {"download:", CmdDownload},
    };
-@@ -2834,19 +3531,6 @@ FastbootCommandSetup (IN VOID *Base, IN UINT64 Size)
+@@ -2834,19 +3590,6 @@ FastbootCommandSetup (IN VOID *Base, IN UINT64 Size)
    FastbootPublishVar ("max-download-size", MaxBufferSizeStr);
    FastbootPublishVar ("max-fetch-size", MaxBufferSizeStr);
  
@@ -5434,10 +5615,18 @@ index c95c177..11887cc 100644
    gEfiUsbfnIoProtocolGuid
    gEfiMemCardInfoProtocolGuid
 diff --git a/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/FastbootMain.c b/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/FastbootMain.c
-index feeb8ad..6f87b70 100755
+index feeb8ad..ae2b03c 100755
 --- a/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/FastbootMain.c
 +++ b/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/FastbootMain.c
-@@ -90,6 +90,7 @@ found at
+@@ -79,6 +79,7 @@ found at
+  */
+ 
+ #include <Uefi.h>
++#include <Library/BaseMemoryLib.h>
+ #include <Library/DebugLib.h>
+ #include <Library/Debug.h>
+ #include <Library/LinuxLoaderLib.h>
+@@ -90,6 +91,7 @@ found at
  #include <Library/UefiRuntimeServicesTableLib.h>
  #include <Protocol/EFIUsbDevice.h>
  #include <Protocol/SimpleTextIn.h>
@@ -5445,7 +5634,157 @@ index feeb8ad..6f87b70 100755
  
  #include "FastbootCmds.h"
  #include "FastbootMain.h"
-@@ -410,15 +411,128 @@ VOID ShutdownDevice (VOID);
+@@ -100,6 +102,8 @@ found at
+ /* Global fastboot data */
+ static FastbootDeviceData Fbd;
+ static USB_DEVICE_DESCRIPTOR_SET DescSet;
++STATIC BOOLEAN mUsbConnected = FALSE;
++STATIC BOOLEAN mUsbControllerActive = FALSE;
+ 
+ STATIC
+ CONST
+@@ -233,12 +237,15 @@ STATIC EFI_STATUS FastbootUsbDeviceStart (VOID)
+   DescSet.StringDescritors = StrDescriptors;
+ 
+   /* Start the usb device */
++  mUsbConnected = FALSE;
++  mUsbControllerActive = FALSE;
+   Status = Fbd.UsbDeviceProtocol->StartEx (&DescSet);
+   if (EFI_ERROR (Status)) {
+     DEBUG ((EFI_D_ERROR,
+             "Error start the usb device, cannot enter fastboot mode\n"));
+     return EFI_NOT_STARTED;
+   }
++  mUsbControllerActive = TRUE;
+ 
+   /* Allocate buffers required to receive the data from Host*/
+   Status = Fbd.UsbDeviceProtocol->AllocateTransferBuffer (USB_BUFF_SIZE,
+@@ -263,26 +270,64 @@ STATIC EFI_STATUS FastbootUsbDeviceStart (VOID)
+   return Status;
+ }
+ 
+-/* API to stop USB device when booting to kernel, used for "fastboot boot" */
++EFI_STATUS
++FastbootUsbStopController (VOID)
++{
++  EFI_STATUS Status = EFI_SUCCESS;
++
++  if (!mUsbControllerActive || Fbd.UsbDeviceProtocol == NULL) {
++    mUsbControllerActive = FALSE;
++    mUsbConnected = FALSE;
++    return EFI_SUCCESS;
++  }
++
++  if (Fbd.UsbDeviceProtocol->Stop != NULL) {
++    Status = Fbd.UsbDeviceProtocol->Stop ();
++  }
++  mUsbControllerActive = FALSE;
++  mUsbConnected = FALSE;
++  return Status;
++}
++
++/* API to stop USB device when exiting fastboot or booting to kernel */
+ EFI_STATUS
+ FastbootUsbDeviceStop (VOID)
+ {
+   EFI_STATUS Status;
+-
+-  /* Free the Rx & Tx Buffers */
+-  Status = Fbd.UsbDeviceProtocol->FreeTransferBuffer (Fbd.gTxBuffer);
+-  if (EFI_ERROR (Status)) {
+-    DEBUG ((EFI_D_ERROR, "Fastboot USB: Unable to free Tx Buffer\n"));
+-    return Status;
++  EFI_STATUS FreeSt;
++
++  /* Halt the peripheral controller before freeing DMA transfer buffers. */
++  Status = FastbootUsbStopController ();
++
++  if (Fbd.UsbDeviceProtocol != NULL && Fbd.gTxBuffer != NULL) {
++    FreeSt = Fbd.UsbDeviceProtocol->FreeTransferBuffer (Fbd.gTxBuffer);
++    Fbd.gTxBuffer = NULL;
++    if (EFI_ERROR (FreeSt)) {
++      DEBUG ((EFI_D_ERROR, "Fastboot USB: Unable to free Tx Buffer: %r\n", FreeSt));
++      if (!EFI_ERROR (Status)) {
++        Status = FreeSt;
++      }
++    }
+   }
+-  Status = Fbd.UsbDeviceProtocol->FreeTransferBuffer (Fbd.gRxBuffer);
+-  if (EFI_ERROR (Status)) {
+-    DEBUG ((EFI_D_ERROR, "Fastboot USB: Unable to free Rx Buffer\n"));
+-    return Status;
++  if (Fbd.UsbDeviceProtocol != NULL && Fbd.gRxBuffer != NULL) {
++    FreeSt = Fbd.UsbDeviceProtocol->FreeTransferBuffer (Fbd.gRxBuffer);
++    Fbd.gRxBuffer = NULL;
++    if (EFI_ERROR (FreeSt)) {
++      DEBUG ((EFI_D_ERROR, "Fastboot USB: Unable to free Rx Buffer: %r\n", FreeSt));
++      if (!EFI_ERROR (Status)) {
++        Status = FreeSt;
++      }
++    }
+   }
+ 
+-  FreePool ((DescSet.Descriptors));
+-  FreePool ((DescSet.SSDescriptors));
++  if (DescSet.Descriptors != NULL) {
++    FreePool (DescSet.Descriptors);
++    DescSet.Descriptors = NULL;
++  }
++  if (DescSet.SSDescriptors != NULL) {
++    FreePool (DescSet.SSDescriptors);
++    DescSet.SSDescriptors = NULL;
++  }
+   return Status;
+ }
+ 
+@@ -297,6 +342,8 @@ ProcessBulkXfrCompleteRx (IN USB_DEVICE_TRANSFER_OUTCOME *Uto)
+   case UsbDeviceTransferStatusCompleteOK:
+     if (FastbootCurrentState () == ExpectDataState)
+       DataReady (Uto->BytesCompleted, FastbootDloadBuffer ());
++    else if (Uto->BytesCompleted == 0)
++      FastbootRequeueCmdRx ();
+     else
+       DataReady (Uto->BytesCompleted, Fbd.gRxBuffer);
+     break;
+@@ -350,20 +397,34 @@ ProcessBulkXfrCompleteTx (IN USB_DEVICE_TRANSFER_OUTCOME *Uto)
+ EFI_STATUS HandleUsbEvents (VOID)
+ {
+   EFI_STATUS Status = EFI_SUCCESS;
+-  USB_DEVICE_EVENT Msg;
++  USB_DEVICE_EVENT Msg = UsbDeviceEventNoEvent;
+   USB_DEVICE_EVENT_DATA Payload;
+-  UINTN PayloadSize;
++  UINTN PayloadSize = sizeof (Payload);
++
++  ZeroMem (&Payload, sizeof (Payload));
+ 
+   /* Look for Event from Usb device protocol */
+-  Fbd.UsbDeviceProtocol->HandleEvent (&Msg, &PayloadSize, &Payload);
++  Status = Fbd.UsbDeviceProtocol->HandleEvent (&Msg, &PayloadSize, &Payload);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((EFI_D_ERROR, "Fastboot USB: HandleEvent failed: %r\n", Status));
++    return EFI_ABORTED;
++  }
++  if (UsbDeviceEventOemEvent == Msg) {
++    if (Payload.OemData.Context != NULL) {
++      FreePool (Payload.OemData.Context);
++    }
++    return EFI_SUCCESS;
++  }
+   if (UsbDeviceEventDeviceStateChange == Msg) {
+     if (UsbDeviceStateConnected == Payload.DeviceState) {
+       DEBUG ((EFI_D_VERBOSE, "Fastboot Device connected\n"));
++      mUsbConnected = TRUE;
+       /* Queue receive buffer */
+       Status = Fbd.UsbDeviceProtocol->Send (0x1, 511, Fbd.gRxBuffer);
+     }
+     if (UsbDeviceStateDisconnected == Payload.DeviceState) {
+       DEBUG ((EFI_D_VERBOSE, "Fastboot Device disconnected\n"));
++      mUsbConnected = FALSE;
+     }
+   } else if (UsbDeviceEventTransferNotification == Msg) {
+     /* Check if the transfer notification is on the Bulk EP and process it*/
+@@ -410,15 +471,128 @@ VOID ShutdownDevice (VOID);
   * header is deliberately not pulled in here just for these constants. */
  #define NORMAL_MODE  0x0
  
@@ -5576,7 +5915,16 @@ index feeb8ad..6f87b70 100755
  /*
   * Set by the exit-to-menu command; the fastboot event loop observes it, tears
   * the gadget down through the ordinary exit path and returns to its caller,
-@@ -453,13 +567,14 @@ FastbootDrawModeScreen (VOID)
+@@ -443,6 +617,8 @@ typedef enum {
+   FbActionExitMenu
+ } FB_ACTION;
+ 
++STATIC FB_ACTION mPendingAction = FbActionNone;
++
+ STATIC
+ VOID
+ FastbootDrawModeScreen (VOID)
+@@ -453,13 +629,14 @@ FastbootDrawModeScreen (VOID)
    gST->ConOut->ClearScreen (gST->ConOut);
    gST->ConOut->EnableCursor (gST->ConOut, FALSE);
  
@@ -5593,7 +5941,7 @@ index feeb8ad..6f87b70 100755
             (Index == mFbActionCursor) ? L">" : L" ",
             mFbActionRow[Index]);
    }
-@@ -482,49 +597,55 @@ FastbootShowActionScreen (IN CONST CHAR16 *Text)
+@@ -482,49 +659,174 @@ FastbootShowActionScreen (IN CONST CHAR16 *Text)
  }
  
  /*
@@ -5663,22 +6011,142 @@ index feeb8ad..6f87b70 100755
 +    default:
 +      return FbActionPowerOff;
 +    }
-   }
++  }
 +
 +  return FbActionNone;
++}
++
++VOID
++FastbootRequeueCmdRx (VOID)
++{
++  if (mUsbConnected && !mFbExitToMenu && mPendingAction == FbActionNone &&
++      Fbd.UsbDeviceProtocol != NULL && Fbd.gRxBuffer != NULL) {
++    (VOID)Fbd.UsbDeviceProtocol->Send (ENDPOINT_IN, GetXfrSize (), Fbd.gRxBuffer);
++  }
++}
++
++STATIC VOID
++FastbootAbortTxAndDrain (IN UINT32 DrainMs)
++{
++  UINT64 StartMs;
++
++  if (Fbd.UsbDeviceProtocol == NULL) {
++    return;
++  }
++  if (Fbd.UsbDeviceProtocol->AbortXfer != NULL) {
++    (VOID)Fbd.UsbDeviceProtocol->AbortXfer (ENDPOINT_OUT);
++  }
++  StartMs = GetTimerCountms ();
++  while ((GetTimerCountms () - StartMs) < DrainMs) {
++    USB_DEVICE_EVENT Msg = UsbDeviceEventNoEvent;
++    USB_DEVICE_EVENT_DATA Payload;
++    UINTN PayloadSize = sizeof (Payload);
++
++    ZeroMem (&Payload, sizeof (Payload));
++    if (EFI_ERROR (Fbd.UsbDeviceProtocol->HandleEvent (&Msg, &PayloadSize, &Payload))) {
++      break;
++    }
++    if (Msg == UsbDeviceEventOemEvent) {
++      if (Payload.OemData.Context != NULL) {
++        FreePool (Payload.OemData.Context);
++      }
++      continue;
++    }
++    if (Msg == UsbDeviceEventDeviceStateChange) {
++      mUsbConnected = (Payload.DeviceState == UsbDeviceStateConnected);
++      break;
++    }
++    if (Msg == UsbDeviceEventTransferNotification &&
++        1 == USB_INDEX_TO_EP (Payload.TransferOutcome.EndpointIndex) &&
++        USB_ENDPOINT_DIRECTION_IN ==
++            USB_INDEX_TO_EPDIR (Payload.TransferOutcome.EndpointIndex) &&
++        Payload.TransferOutcome.Status != UsbDeviceTransferStatusActive) {
++      break;
++    }
++    if (Msg == UsbDeviceEventNoEvent) {
++      gBS->Stall (1000);
++    }
++  }
++}
++
++EFI_STATUS
++FastbootWaitForTxComplete (IN UINT32 TimeoutMs)
++{
++  UINT64 StartMs;
++
++  if (Fbd.UsbDeviceProtocol == NULL) {
++    return EFI_NOT_STARTED;
+   }
++
++  StartMs = GetTimerCountms ();
++  while ((GetTimerCountms () - StartMs) < TimeoutMs) {
++    USB_DEVICE_EVENT Msg = UsbDeviceEventNoEvent;
++    USB_DEVICE_EVENT_DATA Payload;
++    UINTN PayloadSize = sizeof (Payload);
++    EFI_STATUS Status;
++
++    ZeroMem (&Payload, sizeof (Payload));
++    Status = Fbd.UsbDeviceProtocol->HandleEvent (&Msg, &PayloadSize, &Payload);
++    if (EFI_ERROR (Status)) {
++      FastbootAbortTxAndDrain (50);
++      return Status;
++    }
++    if (Msg == UsbDeviceEventOemEvent) {
++      if (Payload.OemData.Context != NULL) {
++        FreePool (Payload.OemData.Context);
++      }
++      continue;
++    }
++    if (Msg == UsbDeviceEventDeviceStateChange) {
++      if (Payload.DeviceState == UsbDeviceStateDisconnected) {
++        mUsbConnected = FALSE;
++        FastbootAbortTxAndDrain (50);
++        return EFI_NO_MEDIA;
++      }
++      if (Payload.DeviceState == UsbDeviceStateConnected) {
++        mUsbConnected = TRUE;
++        FastbootAbortTxAndDrain (50);
++        return EFI_ABORTED;
++      }
++    } else if (Msg == UsbDeviceEventTransferNotification &&
++               1 == USB_INDEX_TO_EP (Payload.TransferOutcome.EndpointIndex) &&
++               USB_ENDPOINT_DIRECTION_IN ==
++                   USB_INDEX_TO_EPDIR (Payload.TransferOutcome.EndpointIndex)) {
++      if (Payload.TransferOutcome.Status == UsbDeviceTransferStatusCompleteOK) {
++        return EFI_SUCCESS;
++      }
++      if (Payload.TransferOutcome.Status != UsbDeviceTransferStatusActive) {
++        return EFI_ABORTED;
++      }
++    } else {
++      FB_ACTION Action = FastbootPollActionKey ();
++      if (Action != FbActionNone) {
++        mPendingAction = Action;
++        FastbootAbortTxAndDrain (50);
++        return EFI_ABORTED;
++      }
++      gBS->Stall (1000);
++    }
++  }
++
++  DEBUG ((EFI_D_WARN, "Fastboot USB: TX wait timed out after %u ms, aborting EP 0x81\n",
++          TimeoutMs));
++  FastbootAbortTxAndDrain (150);
++  return EFI_TIMEOUT;
  }
  
  EFI_STATUS FastbootInitialize (VOID)
-@@ -533,6 +654,8 @@ EFI_STATUS FastbootInitialize (VOID)
+@@ -533,6 +835,9 @@ EFI_STATUS FastbootInitialize (VOID)
  
    DEBUG ((EFI_D_INFO, "Fastboot Build Info: %a %a\n", __DATE__, __TIME__));
  
 +  mFbExitToMenu = FALSE;
++  mPendingAction = FbActionNone;
 +
    /* Start the USB device enumeration */
    Status = FastbootUsbDeviceStart ();
    if (Status != EFI_SUCCESS) {
-@@ -542,13 +665,10 @@ EFI_STATUS FastbootInitialize (VOID)
+@@ -542,13 +847,10 @@ EFI_STATUS FastbootInitialize (VOID)
    StoreRootDeviceType ();
  
    /*
@@ -5695,7 +6163,34 @@ index feeb8ad..6f87b70 100755
    mFbActionCursor = 0;
    FastbootDrawModeScreen ();
  
-@@ -595,6 +715,8 @@ EFI_STATUS FastbootInitialize (VOID)
+@@ -567,7 +869,13 @@ EFI_STATUS FastbootInitialize (VOID)
+       break;
+     }
+ 
+-    switch (FastbootPollActionKey ()) {
++    {
++      FB_ACTION Action = mPendingAction;
++      mPendingAction = FbActionNone;
++      if (Action == FbActionNone) {
++        Action = FastbootPollActionKey ();
++      }
++      switch (Action) {
+     case FbActionPowerOff:
+       FastbootShowActionScreen (L"Powering off...");
+       ShutdownDevice ();
+@@ -585,8 +893,9 @@ EFI_STATUS FastbootInitialize (VOID)
+       mFbExitToMenu = TRUE;
+       break;
+ 
+-    default:
+-      break;
++      default:
++        break;
++      }
+     }
+ 
+     if (FastbootFatal ()) {
+@@ -595,6 +904,8 @@ EFI_STATUS FastbootInitialize (VOID)
      }
    }
  
@@ -5704,6 +6199,23 @@ index feeb8ad..6f87b70 100755
    /* Close the fastboot app and stop USB device */
    Status = FastbootCmdsUnInit ();
    if (Status != EFI_SUCCESS) {
+diff --git a/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/FastbootMain.h b/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/FastbootMain.h
+index c7ae088..3e2dd56 100755
+--- a/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/FastbootMain.h
++++ b/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/FastbootMain.h
+@@ -64,4 +64,12 @@ EFI_STATUS FastbootInitialize (VOID);
+  * USB event has been serviced, so an in-flight response still completes.
+  */
+ VOID FastbootRequestExitToMenu (VOID);
++
++#define SFB_TX_CTRL_TIMEOUT_MS  3000u
++#define SFB_TX_DATA_TIMEOUT_MS  10000u
++#define SFB_TX_EXIT_TIMEOUT_MS  2000u
++
++EFI_STATUS FastbootWaitForTxComplete (IN UINT32 TimeoutMs);
++EFI_STATUS FastbootUsbStopController (VOID);
++VOID FastbootRequeueCmdRx (VOID);
+ #endif
 diff --git a/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/LinuxLoaderLib.c b/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/LinuxLoaderLib.c
 index d10a794..ea1efed 100644
 --- a/submodules/uefi/edk2/QcomModulePkg/Library/FastbootLib/LinuxLoaderLib.c
