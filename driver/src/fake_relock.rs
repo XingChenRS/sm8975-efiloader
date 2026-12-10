@@ -5,8 +5,10 @@
 //! OEM targets and tested directly on host against stock images.
 //!
 //! All three sites are located dynamically from PE executable sections using
-//! string cross-references and ARM64 instruction decoding — zero fixed RVAs,
-//! zero hardcoded registers, and zero hardcoded struct/stack offsets:
+//! string cross-references and ARM64 instruction decoding — zero fixed RVAs
+//! and no hardcoded register numbers. Site 3 derives the Keymaster stack
+//! offset from the boot-state store and assumes `IsUnlocked` immediately
+//! precedes `BootState` (the layout used by the stock loader):
 //! 1. `androidboot.vbmeta.device_state` selection (`CSEL` -> `MOV` `"locked"`).
 //! 2. `androidboot.verifiedbootstate=` boot-state store (`STR Wt, [Xn, #off]` -> `STR WZR, [Xn, #off]`).
 //! 3. Keymaster `SetBootState` unlock byte (`STRB Wt, [sp, #off]` -> `STRB WZR, [sp, #off]`).
@@ -14,6 +16,9 @@
 //! Every site must match strictly once across all executable PE sections and
 //! recognize both stock and already-patched encodings; any miss, ambiguity, or
 //! mixed partial state returns `Err(...)` so callers fail closed without writing.
+//!
+//! Statically validated against RedMagic 12 (SM8975) and Xiaomi 18 Pro Max
+//! stock `LinuxLoader` images; OnePlus 16 does not match and fails closed.
 
 const IMAGE_FILE_MACHINE_ARM64: u16 = 0xAA64;
 const PE32_PLUS_MAGIC: u16 = 0x020B;

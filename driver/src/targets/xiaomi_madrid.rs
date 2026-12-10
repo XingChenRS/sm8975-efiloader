@@ -5,6 +5,8 @@
 //! after hardware unlock. Uses PE parsing and ARM64 instruction/string
 //! signatures from `driver/src/fake_relock.rs` (zero hardcoded RVAs) and fails
 //! closed without writing on any signature miss, ambiguity, or partial state.
+//! Statically validated on RedMagic 12 (SM8975) and Xiaomi 18 Pro Max stock
+//! `LinuxLoader` images.
 
 #![no_main]
 #![no_std]
