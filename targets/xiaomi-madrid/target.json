@@ -1,0 +1,22 @@
+{
+  "target": "xiaomi-madrid",
+  "display_name": "Xiaomi 18 Pro Max (M154FF / madrid, SM8975)",
+  "product_name": "madrid",
+  "arch": "AARCH64",
+  "qmcs_image_bytes": 31457280,
+  "qmcs_bpb_template": "tools/templates/qmcs_bpb_4k.bin",
+  "driver": {
+    "enabled": true,
+    "feature": "target-xiaomi-madrid",
+    "bin": "xiaomi-madrid",
+    "stage_path": "efisp/MemPatchDrv.efi",
+    "patch_variants": [
+      "patch-fake-relock"
+    ]
+  },
+  "loader_options": {
+    "enable_pmic_wdog_disable": false,
+    "enable_nvram_persist": false
+  },
+  "notes": "Xiaomi 18 Pro Max (M154FF / madrid). Signature-based, fail-closed post-unlock fake-relock driver using reusable PE executable-section + ARM64 instruction/string matching (driver/src/fake_relock.rs, zero hardcoded RVAs). Requires patch-fake-relock."
+}

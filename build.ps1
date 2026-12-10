@@ -11,10 +11,11 @@
   .\build.ps1 -Target redmagic-sm8975 -Profile full
   .\build.ps1 -Target redmagic-sm8975 -Profile minimal
   .\build.ps1 -Target vivo-pd2606 -Profile full
+  .\build.ps1 -Target xiaomi-madrid -Profile full
 #>
 param(
     [Parameter(Mandatory = $false)]
-    [ValidateSet("redmagic-sm8975", "vivo-pd2606")]
+    [ValidateSet("redmagic-sm8975", "vivo-pd2606", "xiaomi-madrid")]
     [string]$Target = "redmagic-sm8975",
 
     [Parameter(Mandatory = $false)]

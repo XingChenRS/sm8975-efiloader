@@ -10,15 +10,16 @@
 格式：`<vendor>-<soc_or_model>`（全小写、连字符分隔），例如：
 - `redmagic-sm8975`
 - `vivo-pd2606`
+- `xiaomi-madrid`
 
 对应的三处映射必须严格一致：
 
-| 层级 | 路径 / 名称规范 | 示例（红魔） | 示例（vivo） |
-| :--- | :--- | :--- | :--- |
-| 目标描述文件 | `targets/<target>/target.json` | `targets/redmagic-sm8975/target.json` | `targets/vivo-pd2606/target.json` |
-| Cargo Feature | `target-<target>` | `target-redmagic-sm8975` | `target-vivo-pd2606` |
-| Cargo `[[bin]]` | `name = "<target>"` | `redmagic-sm8975` | `vivo-pd2606` |
-| 驱动源码文件 | `driver/src/targets/<target_snake>.rs` | `driver/src/targets/redmagic_sm8975.rs` | `driver/src/targets/vivo_pd2606.rs` |
+| 层级 | 路径 / 名称规范 | 示例（红魔） | 示例（vivo） | 示例（小米） |
+| :--- | :--- | :--- | :--- | :--- |
+| 目标描述文件 | `targets/<target>/target.json` | `targets/redmagic-sm8975/target.json` | `targets/vivo-pd2606/target.json` | `targets/xiaomi-madrid/target.json` |
+| Cargo Feature | `target-<target>` | `target-redmagic-sm8975` | `target-vivo-pd2606` | `target-xiaomi-madrid` |
+| Cargo `[[bin]]` | `name = "<target>"` | `redmagic-sm8975` | `vivo-pd2606` | `xiaomi-madrid` |
+| 驱动源码文件 | `driver/src/targets/<target_snake>.rs` | `driver/src/targets/redmagic_sm8975.rs` | `driver/src/targets/vivo_pd2606.rs` | `driver/src/targets/xiaomi_madrid.rs` |
 
 ---
 
@@ -73,5 +74,6 @@
    Push-Location driver
    cargo build --release --target aarch64-unknown-uefi --offline --features target-redmagic-sm8975 --bin redmagic-sm8975
    cargo build --release --target aarch64-unknown-uefi --offline --features target-vivo-pd2606 --bin vivo-pd2606
+   cargo build --release --target aarch64-unknown-uefi --offline --features target-xiaomi-madrid,patch-fake-relock --bin xiaomi-madrid
    Pop-Location
    ```
