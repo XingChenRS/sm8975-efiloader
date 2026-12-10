@@ -37,15 +37,19 @@ efiloader/
 ├── docs/                              # 架构、编译配置、Target 规范与 NVRAM/签名说明
 ├── targets/
 │   ├── redmagic-sm8975/target.json    # 红魔 SM8975 目标配置（patch_variants + loader_options）
-│   └── vivo-pd2606/target.json        # vivo PD2606 目标配置
+│   ├── vivo-pd2606/target.json        # vivo PD2606 目标配置
+│   └── xiaomi-madrid/target.json      # 小米 18 Pro Max (madrid) 目标配置
 ├── loader/                            # 轻量化主仓库跟踪的自研主引导源码覆盖与补丁
 │   ├── overlay/                       # 自研 C 模块快照（UiGop / PmicWdog / SfbLogFs / 统一 LinuxLoader）
 │   └── patches/                       # 相对上游 vendor/gbl_root_canoe 的完整 UTF-8 补丁
 ├── driver/                            # 按 Target 隔离编译的 Rust 驻留驱动仓库
 │   ├── Cargo.toml                     # features: target-*, patch-fake-relock, patch-no-unlock
-│   └── src/targets/
-│       ├── redmagic_sm8975.rs         # 红魔 SM8975 驱动（支持 patch-fake-relock / patch-no-unlock）
-│       └── vivo_pd2606.rs             # vivo PD2606 驱动骨架
+│   └── src/
+│       ├── fake_relock.rs             # 通用 PE/ARM64 特征定位模块（跨版本/跨 OEM，fail-closed）
+│       └── targets/
+│           ├── redmagic_sm8975.rs     # 红魔 SM8975 驱动（支持 patch-fake-relock / patch-no-unlock）
+│           ├── vivo_pd2606.rs         # vivo PD2606 驱动骨架
+│           └── xiaomi_madrid.rs       # 小米 18 Pro Max 驱动（基于特征定位，fail-closed）
 ├── linux/                             # 主线 Linux 7.4+ 设备树 (hawi-redmagic-nx819j.dts) 与首启指南
 ├── unixnu/nx819j/                     # UniXNU Format-2 配置、iOS 27 (24A446) 符号锚点、XNU 补丁栈与迁移脚本
 ├── tools/
