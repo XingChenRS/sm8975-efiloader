@@ -62,9 +62,14 @@
 # vivo PD2606 — 全功能版（自动开启 PMIC Watchdog 关闭）
 .\build.ps1 -Target vivo-pd2606 -Profile full
 
+# 小米 18 Pro Max (madrid) — 全功能版（动态特征 fake-relock 驱动）
+.\build.ps1 -Target xiaomi-madrid -Profile full
+
 # 仅编译主控 BootMenu.efi（跳过 Rust 驱动与打包）
 .\build.ps1 -Target redmagic-sm8975 -Profile full -SkipDriver -SkipPack
 ```
+
+> 精简跨 OEM Android 修补独立发布版（含荣耀兼容与预编译 `qmcs-release.img` / TA 补丁脚本）另见伴生仓 [XingChenRS/qc-hawi-customloader](https://github.com/XingChenRS/qc-hawi-customloader) 及其 GitHub Releases。
 
 产物统一输出到 `dist/<target>/<profile>/`（已加入 `.gitignore`，不污染源码树）：
 - `dist/<target>/<profile>/BootMenu.efi`

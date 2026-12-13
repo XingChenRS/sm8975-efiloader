@@ -4,8 +4,8 @@
 /dumps/
 /images/
 /driver/target/
-/release/out/
-/release/driver/target/
+/release/
+/_release_diag/
 *.efi
 *.img
 
